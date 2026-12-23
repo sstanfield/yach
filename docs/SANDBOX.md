@@ -1,8 +1,7 @@
 # yach: what its own agent may touch
 
-Status: step 3 of [HARNESS.md](HARNESS.md) is being built. Sections 1 and 5 are how it is now.
-Nothing of sections 2 and 3 is there yet. What the owner decided is marked, the rest is a
-proposal.
+Status: built, except `/project switch` and `back` in section 3. What the owner decided is
+marked.
 
 There are two different things here:
 
@@ -11,34 +10,33 @@ There are two different things here:
 - **`shell`** can do whatever you can do. No rule for paths in this document holds for it: in
   `auto`, `cat ~/.ssh/id_ed25519` runs. What limits it is a sandbox around it, section 5.
 
-## 1. Built-in tools now
+## 1. Built-in tools
 
-The project is the directory where yach was started, with everything below it. Paths are
-followed through links and `..` first, so what counts is where a file really is.
+A project is the directory where yach was started, with everything below it, and each one that
+was added (section 3). Paths are followed through links and `..` first, so what counts is where a
+file really is. The first line that fits counts:
 
-| Where | read | change, `ask` | change, `auto` |
-|---|---|---|---|
-| In the project | free | asks | free |
-| `.env`, `.env.*` (not `.example`, `.sample`, `.template`) | asks | asks | asks |
-| The directory for temporary files, `$TMPDIR` | free | free | free |
-| `.git` in any place | as its place | refused | refused |
-| yach's files with long output | free | asks | asks |
-| Everything else, also the rest of `/tmp` | asks | asks | asks |
+| Where | read | change in `plan` | `ask` | `edit`, `auto` |
+|---|---|---|---|---|
+| `.git` in any place | as its place | refused | refused | refused |
+| `.env`, `.env.*` (not `.example`, `.sample`, `.template`) | asks | refused | asks | asks |
+| `.agents` in a project | free | refused | asks | asks |
+| In a project | free | refused | asks | free |
+| The directory for temporary files, `$TMPDIR` | free | refused | free | free |
+| Places of section 2, and yach's files with long output | free | refused | asks | asks |
+| Everything else, also the rest of `/tmp` | asks | refused | asks | asks |
 
 **Decided: `auto` asks too,** and does not refuse. A question there waits for 10 minutes, then it
 counts as a no and the work goes on. After one without an answer the next ones are refused at
 once, until the user does something in the session.
 
-An answer can be for once, for this file, or for more until yach ends: reading everything, or
-changing all files of the project. For changes outside of the project there is no "all".
+An answer can be for once, or for more until yach ends: reading a directory or everything, one
+file, or all files of the projects. For changes outside of them there is no "all".
 
-What is not right yet:
+Accepted for now: `read`, `write` and `edit` say whether a file outside exists, before you are
+asked. A question for each file that is not there would be worse.
 
-- `read`, `write` and `edit` say whether a file outside exists, before you are asked. Accepted
-  for now: a question for each file that is not there would be worse.
-- Started in the home directory, the project is all of it, with `~/.ssh`. See section 2.
-
-## 2. Built-in tools in step 3
+## 2. The rules for places
 
 ### Places that are free to read, and ask before a change
 
@@ -74,8 +72,8 @@ never in one that comes with a project:
 "write": ["~/work/sl-liner"]
 ```
 
-A directory in `write` is treated as the project is: a change asks in `ask`, and is free in
-`auto`.
+A directory in `write` is a project as the first one is. It cannot be the home directory or above
+it.
 
 `.env` asks in these places too.
 
@@ -115,11 +113,12 @@ each one becomes free to read as well.
 
 ### Answers for a directory
 
-**Decided:** a question about reading outside has the answer "allow reading in this directory",
+**Decided:** a question about reading outside has the answer "Allow to read all of DIR",
 until yach ends. The directory is the root of the repository that the file is in, or else the
-one with the file. It is never the home directory or above it, and it is named in the answer.
+one with the file. It is never the home directory or above it: then there is no such answer, and
+none for a file with passwords either.
 
-For a change outside, the answer is "add it as a project", section 3. So there is one way to
+For a change outside, the answer is "Add DIR as a project", section 3. So there is one way to
 open a directory for changes, and the user sees which ones are open.
 
 ## 3. More than one project
@@ -137,11 +136,11 @@ Two needs, and both are wanted:
 
 | Command | |
 |---|---|
-| `/project` | Lists the projects of this session, and where `back` goes |
+| `/project` | Lists the projects of this session, later also where `back` goes |
 | `/project add DIR` | Work in a second one as well |
 | `/project remove DIR` | Undo that. Deletes no files, and says so. Never the first project. |
-| `/project switch DIR` | Go to another one, with a context of its own |
-| `/project back [TEXT]` | Return, and tell what was done |
+| `/project switch DIR` | *Not built.* Go to another one, with a context of its own |
+| `/project back [TEXT]` | *Not built.* Return, and tell what was done |
 
 ### Add and remove
 
@@ -160,7 +159,8 @@ Two needs, and both are wanted:
   already. For a clean context there is `/new`, which starts without added projects.
 - One from `write` in the configuration can be removed for the session, and is there again in a
   new one.
-- **The sandbox has to know it as well**, or `cargo test` in the second one fails. See section 5.
+- The sandbox knows it as well, from the next command on.
+- While a turn runs, `/project` waits for its end, as a prompt does.
 
 ### Switch and back
 
@@ -186,9 +186,9 @@ What is missing:
 
 ### Order
 
-1. Step 3: `read` and `write`, the answers for a directory, `/project add` and `remove`, and
-   the sandbox for several directories. They are the same rules, so they belong together.
-2. Then `switch` and `back` as a small step of its own. It is in `app` and mostly apart from
+1. Done in step 3: `read` and `write`, the answers for a directory, `/project add` and `remove`,
+   and the sandbox for several directories. They are the same rules, so they belong together.
+2. Next `switch` and `back` as a small step of its own. It is in `app` and mostly apart from
    the sandbox.
 
 ## 4. What others do
@@ -221,7 +221,7 @@ configuration gets no command without it.
 
 | A command can | `on` | `offline` | `off` |
 |---|---|---|---|
-| change the project, and the git repository that it is in | yes | yes | yes |
+| change the projects, and the git repositories that they are in | yes | yes | yes |
 | change `$TMPDIR` and caches | yes | yes | yes |
 | change `.git/hooks`: git runs them later, outside | no | no | yes |
 | change anything else, also `/tmp` | no | no | yes |

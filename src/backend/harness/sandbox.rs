@@ -4,12 +4,12 @@
 //! It stops accidents. Commands can read nearly everything, and change only the project,
 //! temporary files, and caches.
 
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
+use super::places;
 use super::tools::Place;
 use crate::model::{Choice, SessionOption};
 
@@ -198,13 +198,8 @@ struct Access {
 
 impl Access {
     fn of(place: &Place) -> Self {
-        let home = env::home_dir().unwrap_or_default();
-        let mut work = Vec::new();
-        // The home directory is no project: that would allow everything.
-        if !home.starts_with(&place.cwd) {
-            work.push(place.cwd.clone());
-        }
-        let git = git_directories(&place.cwd);
+        let mut work: Vec<PathBuf> = place.projects().map(Path::to_path_buf).collect();
+        let git: Vec<_> = work.iter().flat_map(|dir| git_directories(dir)).collect();
         let fixed = git.iter().map(|dir| dir.join("hooks")).collect();
         for dir in git {
             if !work.iter().any(|known| dir.starts_with(known)) {
@@ -214,7 +209,7 @@ impl Access {
         Self {
             work,
             temp: place.temp.clone(),
-            caches: caches(&home),
+            caches: places::caches(),
             fixed,
         }
     }
@@ -251,33 +246,6 @@ fn git_directories(cwd: &Path) -> Vec<PathBuf> {
     };
     let common = path_in(&dir.join("commondir"), &dir).filter(|dir| dir.join("objects").is_dir());
     [Some(dir), common].into_iter().flatten().collect()
-}
-
-/// Where tools keep what they have downloaded or built, and nothing that runs by itself.
-fn caches(home: &Path) -> Vec<PathBuf> {
-    let from = |name: &str, or: &str| match env::var_os(name) {
-        Some(dir) if Path::new(&dir).is_absolute() => PathBuf::from(dir),
-        _ => home.join(or),
-    };
-    let cargo = from("CARGO_HOME", ".cargo");
-    let names = [
-        "registry",
-        "git",
-        ".package-cache",
-        ".package-cache-mutate",
-        ".global-cache",
-        ".global-cache-journal",
-    ];
-    let mut all: Vec<PathBuf> = names.iter().map(|name| cargo.join(name)).collect();
-    all.extend([
-        from("XDG_CACHE_HOME", ".cache"),
-        from("GOMODCACHE", "go/pkg"),
-        home.join(".npm"),
-        home.join("Library/Caches"),
-    ]);
-    // Rules are about where something really is.
-    let real = |path: PathBuf| path.canonicalize().unwrap_or(path);
-    all.into_iter().map(real).collect()
 }
 
 /// A command of the user, with its marks replaced.
@@ -466,7 +434,7 @@ mod tests {
     fn what_the_builtin_one_does() {
         if let Err(why) = builtin::probe() {
             // One sandbox does not start in another, and yach is written with yach.
-            assert!(env::var_os("CI").is_none(), "{why}");
+            assert!(std::env::var_os("CI").is_none(), "{why}");
             eprintln!("skipped, there is no sandbox here: {why}");
             return;
         }
@@ -534,25 +502,28 @@ mod tests {
             "{text}"
         );
 
-        // A limit ends all of it, also what tried to get away.
-        let args = json!({"command": "(sleep 61.73 &) ; sleep 61.73", "timeout": 1});
+        // A limit ends all of it, also what tried to get away. Another run of the tests may
+        // do the same right now, so the time to sleep has our number.
+        let sleep = format!("sleep 61.{}", std::process::id());
+        let args = json!({"command": format!("({sleep} &) ; {sleep}"), "timeout": 1});
         assert!(run("shell", args, &p.place).unwrap().is_stopped);
         let ps = Command::new("ps").args(["-axo", "args="]).output().unwrap();
         let ps = String::from_utf8_lossy(&ps.stdout).into_owned();
-        assert!(
-            !ps.lines().any(|line| line.starts_with("sleep 61.73")),
-            "{ps}"
-        );
+        assert!(!ps.lines().any(|line| line == sleep), "{ps}");
     }
 
-    /// The home directory is no project, whatever is in it.
+    /// The home directory is no project, whatever is in it. Others that were added are.
     #[test]
-    fn at_home() {
+    fn what_is_work() {
         let mut p = Project::new();
-        p.place.cwd = env::home_dir().unwrap();
-        assert!(!Access::of(&p.place).work.contains(&p.place.cwd));
-        p.place.cwd = "/".into();
-        assert!(!Access::of(&p.place).work.contains(&p.place.cwd));
+        p.place.others = vec![p.base.join("other")];
+        let work = |place: &Place| Access::of(place).work;
+        assert_eq!(
+            work(&p.place),
+            [p.base.join("project"), p.base.join("other")]
+        );
+        p.place.is_home = true;
+        assert_eq!(work(&p.place), [p.base.join("other")]);
     }
 
     #[test]

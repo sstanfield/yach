@@ -41,6 +41,8 @@ pub enum Entry {
     Prompt(String),
     /// By yach, the user does not see it.
     Note(String),
+    /// The user added a project, or removed it. The model gets a note.
+    Project { dir: PathBuf, added: bool },
     Answer {
         text: String,
         thoughts: String,
@@ -65,6 +67,9 @@ impl Entry {
         match self {
             Self::Prompt(text) => json!({"type": "prompt", "text": text}),
             Self::Note(text) => json!({"type": "note", "text": text}),
+            Self::Project { dir, added } => {
+                json!({"type": "project", "text": dir.to_string_lossy(), "added": added})
+            }
             Self::Answer {
                 text,
                 thoughts,
@@ -91,6 +96,10 @@ impl Entry {
         Some(match value.get("type")?.as_str()? {
             "prompt" => Self::Prompt(text),
             "note" => Self::Note(text),
+            "project" => Self::Project {
+                dir: text.into(),
+                added: value.get("added")?.as_bool()?,
+            },
             "answer" => {
                 let call = |call: &Value| {
                     let arguments = of(call, "arguments")?;

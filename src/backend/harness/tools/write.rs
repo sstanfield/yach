@@ -59,8 +59,7 @@ pub fn need(given: &str, path: &Path, place: &Place) -> Result<Need, ToolError> 
         let text = "Files of git are not written here. Use git for that.";
         return Err(ToolError(text.into()));
     }
-    let why = files::why_secret(given, path).or_else(|| files::why_not_inside(path, place));
-    Ok(match why {
+    Ok(match files::why_not_change(given, path, place) {
         Some(why) => Need::WriteOutside(why),
         None if files::is_temp(path, place) => Need::Nothing,
         None => Need::Write,
@@ -114,6 +113,7 @@ impl Tool for Write {
                 is_part: false,
             }],
             input: Vec::new(),
+            dir: files::dir_to_open(&path, place),
             path,
         })
     }

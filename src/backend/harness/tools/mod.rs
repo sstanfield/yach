@@ -2,12 +2,12 @@
 //! may: a tool never asks.
 
 mod edit;
-mod files;
+pub mod files;
 mod read;
 mod shell;
 mod write;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -47,6 +47,12 @@ impl Cancel {
 pub struct Place {
     /// The project, without links in its path.
     pub cwd: PathBuf,
+    /// It is the home directory, or above it: then nothing in it is free.
+    pub is_home: bool,
+    /// Projects that the user added. As the first one, but commands do not start there.
+    pub others: Vec<PathBuf>,
+    /// More that may be read.
+    pub readable: Vec<PathBuf>,
     /// For output that is too long for the model. `None` keeps nothing.
     pub outputs: Option<PathBuf>,
     /// For temporary files of the model, without links in its path. Its own, so nothing in
@@ -58,6 +64,14 @@ pub struct Place {
     /// What the user has chosen of it, for the next command.
     pub sandboxed: State,
     pub seen: Seen,
+}
+
+impl Place {
+    /// The directories that the work is in.
+    pub fn projects(&self) -> impl Iterator<Item = &Path> {
+        let first = (!self.is_home).then_some(&self.cwd);
+        first.into_iter().chain(&self.others).map(PathBuf::as_path)
+    }
 }
 
 pub struct Spec {
@@ -96,6 +110,8 @@ pub struct Intent {
     pub edits: Vec<Diff>,
     /// The file, without links: what was allowed is what is opened.
     pub path: PathBuf,
+    /// The directory that the user can open instead of only this file.
+    pub dir: Option<PathBuf>,
 }
 
 /// A tool at work.
@@ -204,6 +220,9 @@ pub mod tests {
             Self {
                 place: Place {
                     cwd: base.join("project"),
+                    is_home: false,
+                    others: Vec::new(),
+                    readable: Vec::new(),
                     outputs: Some(base.join("outputs")),
                     temp: Some(base.join("temp")),
                     hidden: vec!["YACH_TEST_KEY".into()],

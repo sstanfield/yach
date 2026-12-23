@@ -3,17 +3,19 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::context::{Context, LOST};
+use super::context::{self, Context, LOST};
 use super::model::Model;
 use super::model::chat::{self, Delta, Parser, RawCall, Reply};
 use super::model::http::{self, Piece};
 use super::permission::{self, Decision, Mode, Rules};
+use super::places;
 use super::repair;
 use super::session::{self, Call, Entry, Journal};
 use super::tools::{self, Cancel, Intent, Job, Output, Place, TICK, Tool, ToolError};
@@ -78,6 +80,15 @@ pub struct Turns {
     pub has_worked: bool,
     /// The model knows that nothing may be changed.
     pub told_to_plan: bool,
+    /// Entries that wait until they can follow a prompt or the results of all calls.
+    pub pending: Vec<Entry>,
+}
+
+/// What follows `/project` in a prompt, if it is one. In the transcript it is the user's.
+pub fn own_command(prompt: &str) -> Option<&str> {
+    let rest = prompt.strip_prefix('/')?.strip_prefix(super::PROJECT)?;
+    let is_it = rest.is_empty() || rest.starts_with(' ');
+    (is_it && !rest.trim_end().contains('\n')).then(|| rest.trim())
 }
 
 impl Turns {
@@ -121,8 +132,10 @@ impl Turns {
         });
     }
 
-    /// Take in what was said before, and show it.
-    pub fn replay(&mut self, entries: Vec<Entry>, keep_thoughts: bool) {
+    /// Take in what was said before, and show it. The rest is what the user should know.
+    pub fn replay(&mut self, entries: Vec<Entry>, keep_thoughts: bool) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let configured = self.place.others.clone();
         let mut tools = HashMap::new();
         let mut used = None;
         for entry in entries {
@@ -136,6 +149,12 @@ impl Turns {
                 Entry::Note(text) if text == PLAN => self.told_to_plan = true,
                 Entry::Note(text) if text == PLAN_ENDS => self.told_to_plan = false,
                 Entry::Note(_) => {}
+                Entry::Project { dir, added } => {
+                    self.place.others.retain(|other| *other != dir);
+                    if added {
+                        self.place.others.push(dir);
+                    }
+                }
                 Entry::Answer {
                     text,
                     thoughts,
@@ -173,6 +192,18 @@ impl Turns {
         }
         let model = self.common.models.get(self.session.settings().model);
         self.usage(used, model.and_then(|model| model.context));
+        for dir in std::mem::take(&mut self.place.others) {
+            // As it is now: it may have become a link, or be gone.
+            if dir.canonicalize().is_ok_and(|real| real == dir) {
+                if !configured.contains(&dir) {
+                    warnings.push(format!("this session works in {} too", dir.display()));
+                }
+                self.place.others.push(dir);
+            } else {
+                warnings.push(format!("the project {} is gone", dir.display()));
+            }
+        }
+        warnings
     }
 
     /// A message of its own.
@@ -225,10 +256,22 @@ impl Turns {
                 session: self.id.clone(),
                 state: TurnState::Running,
             });
+            if let Some(command) = own_command(&text) {
+                self.take(before);
+                let said = self.project(command);
+                self.text(Role::Agent, said);
+                self.session.end_turn(false);
+                self.send(AgentEvent::Turn {
+                    session: self.id.clone(),
+                    state: TurnState::Idle(StopReason::Done),
+                });
+                continue;
+            }
             let mut tokens = Tokens::default();
             self.take(before);
             self.user(text);
             self.tell_mode();
+            self.flush();
             let reason = loop {
                 let reason = self.turn(&cancel, &mut tokens);
                 // Prompts that came with the last answer go on in the same turn.
@@ -254,6 +297,108 @@ impl Turns {
                 session: self.id.clone(),
                 state: TurnState::Idle(reason),
             });
+        }
+    }
+
+    // ----- projects -----
+
+    /// The answer to `/project`.
+    fn project(&mut self, command: &str) -> String {
+        let (what, dir) = command.split_once(' ').unwrap_or((command, ""));
+        let done = match (what, dir.trim()) {
+            ("", _) => Ok(self.projects()),
+            ("add", dir @ ("" | "/")) | ("remove", dir @ "") => {
+                Err(format!("{dir:?} is no directory to {what}"))
+            }
+            ("add", dir) => {
+                places::given(dir, &self.place.cwd).and_then(|dir| self.add_project(&dir))
+            }
+            ("remove", dir) => self.remove_project(dir),
+            _ => Err("use /project, /project add DIR or /project remove DIR".into()),
+        };
+        done.unwrap_or_else(|why| format!("Nothing was changed: {why}."))
+    }
+
+    fn projects(&self) -> String {
+        let mut out = format!("- {}, where commands start", self.place.cwd.display());
+        if self.place.is_home {
+            out.push_str(". It has your home directory, so its files need a yes");
+        }
+        for dir in &self.place.others {
+            out.push_str(&format!("\n- {}", dir.display()));
+        }
+        out
+    }
+
+    /// Work in this directory too. It has no links in its path.
+    fn add_project(&mut self, dir: &Path) -> Result<String, String> {
+        if places::has_home(dir) {
+            let dir = dir.display();
+            return Err(format!(
+                "{dir} has your home directory, that would allow everything"
+            ));
+        }
+        if self.place.projects().any(|known| dir.starts_with(known)) {
+            return Err(format!("{} is in a project already", dir.display()));
+        }
+        self.place.others.push(dir.into());
+        let (texts, warnings) = context::of_project(dir);
+        for text in warnings {
+            self.send(AgentEvent::Warning(text));
+        }
+        let dir = dir.to_path_buf();
+        let note = format!(
+            "[yach: the user added the project {}. You may work in it as in the first one. \
+             Commands still start in {}.]\n{texts}",
+            dir.display(),
+            self.place.cwd.display(),
+        );
+        let said = format!(
+            "Added {}. /project remove takes it away again.",
+            dir.display()
+        );
+        self.pending.extend([
+            Entry::Project { dir, added: true },
+            Entry::Note(note.trim_end().into()),
+        ]);
+        self.flush();
+        Ok(said)
+    }
+
+    fn remove_project(&mut self, given: &str) -> Result<String, String> {
+        // One that is gone can be removed too.
+        let real = places::given(given, &self.place.cwd).unwrap_or_else(|_| given.into());
+        let others = &mut self.place.others;
+        let Some(at) = others.iter().position(|dir| *dir == real) else {
+            return Err(if real == self.place.cwd {
+                "the first project stays".into()
+            } else {
+                format!("{given} was not added")
+            });
+        };
+        let dir = others.remove(at);
+        let note = format!(
+            "[yach: {} is no project any more. Its files need a yes of the user again.]",
+            dir.display()
+        );
+        let said = format!(
+            "Removed {} from this session. No file was deleted, and the model still knows what \
+             it has read there.",
+            dir.display()
+        );
+        self.pending
+            .extend([Entry::Project { dir, added: false }, Entry::Note(note)]);
+        self.flush();
+        Ok(said)
+    }
+
+    /// Write what waits, where it fits: not before the first prompt, which is the title,
+    /// and not between a call and its result.
+    fn flush(&mut self) {
+        if !self.context.is_empty() && self.context.open().is_empty() {
+            for entry in std::mem::take(&mut self.pending) {
+                self.record(&entry, true);
+            }
         }
     }
 
@@ -559,6 +704,7 @@ impl Turns {
             let id = call.id;
             self.record(&Entry::Result { id, text, failed }, true);
         }
+        self.flush();
     }
 
     /// Ask if needed, and run it.
@@ -613,6 +759,15 @@ impl Turns {
                 if !self.rules.answer(answer.as_deref(), &intent) {
                     let text = "The user did not allow this. It did not run.";
                     return Err(ToolError(text.into()));
+                }
+                match (answer.as_deref(), &intent.dir) {
+                    (Some(permission::DIR), Some(dir)) => self.place.readable.push(dir.clone()),
+                    (Some(permission::PROJECT), Some(dir)) => {
+                        if let Err(why) = self.add_project(dir) {
+                            self.send(AgentEvent::Warning(why));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

@@ -378,6 +378,210 @@ fn plan_and_edit() {
     server.bodies().iter().for_each(|body| check_history(body));
 }
 
+fn read(path: &str) -> Say {
+    Say::call("read", &json!({"path": path}).to_string())
+}
+
+/// What is free to read, and what always asks.
+#[test]
+fn places_that_are_free() {
+    let project = Project::new();
+    let dir = |name: &str| {
+        let dir = project.0.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), "text\n").unwrap();
+    };
+    for name in ["notes", "lib", ".git", "docs", "project/.agents"] {
+        dir(name);
+    }
+    fs::write(project.0.join("notes/.env"), "x").unwrap();
+    let calls = |dir: &str| {
+        // The rest of the repository, both lists of the configuration, a secret, and what
+        // steers agents.
+        vec![
+            read("../docs/f"),
+            read("../notes/f"),
+            edit("../lib/f", "text", "new"),
+            read("../notes/.env"),
+            edit("../docs/f", "text", "new"),
+            edit(".agents/f", "text", "new"),
+            read(dir),
+        ]
+    };
+    let server = steps(vec![calls("/usr/share")]);
+    let mut settings = server.settings();
+    let name = |dir: &str| project.0.join(dir).display().to_string();
+    (settings.read, settings.write) = (vec![name("notes"), "/no/such".into()], vec![name("lib")]);
+    let mut agent = project.agent(settings);
+    set_mode(&mut agent, "auto");
+    let (events, _) = work(&mut agent, "no");
+    let results = results(&server);
+    assert_eq!(count(&events, is_question), 3, "{results:?}");
+    assert!(
+        results[..2].iter().all(|text| text == "1\ttext\n"),
+        "{results:?}"
+    );
+    assert!(results[2].starts_with("Changed"));
+    assert!(
+        results[3..6]
+            .iter()
+            .all(|text| text.starts_with("The user did not"))
+    );
+    assert!(!results[6].starts_with("The user"));
+    assert!(format!("{events:?}").contains("in \\\"read\\\": cannot use /no/such"));
+}
+
+/// An answer can open a directory, and a session can have more than one project.
+#[test]
+fn more_projects() {
+    let project = Project::new();
+    let other = project.0.join("other");
+    fs::create_dir_all(other.join("a")).unwrap();
+    fs::create_dir(other.join(".git")).unwrap();
+    for name in ["f", "a/f", "g"] {
+        fs::write(other.join(name), "1\n").unwrap();
+    }
+    fs::write(other.join("AGENTS.md"), "Be brief.").unwrap();
+    let end = || vec![Say::Text("end")];
+    let server = steps(vec![
+        vec![read("../other/f"), read("../other/a/f")],
+        end(),
+        vec![edit("../other/f", "1", "2"), edit("../other/a/f", "1", "2")],
+        end(),
+        vec![edit("../other/g", "1", "2")],
+        end(),
+        vec![edit("../other/g", "2", "3")],
+    ]);
+    let settings = || {
+        let mut settings = server.settings();
+        settings.sessions = Some(project.0.join("sessions"));
+        settings
+    };
+    let mut agent = project.agent(settings());
+    let (events, _) = work(&mut agent, "dir");
+    assert_eq!(count(&events, is_question), 1, "the root of it is open");
+    set_mode(&mut agent, "edit");
+    let (events, _) = work(&mut agent, "project");
+    assert_eq!(count(&events, is_question), 1);
+    assert_eq!(fs::read(other.join("a/f")).unwrap(), b"2\n");
+    // The model knows, after the results and not between them.
+    let bodies = server.bodies();
+    check_history(&bodies[3]);
+    let all = messages(&bodies[3]);
+    let is_changed = |m: &&Value| {
+        let text = m["content"].as_str().unwrap_or_default();
+        m["role"] == "tool" && text.starts_with("Changed")
+    };
+    assert_eq!(all.iter().filter(is_changed).count(), 2, "{all:?}");
+    let note = all.last().unwrap()["content"].as_str().unwrap();
+    assert!(
+        note.contains("added the project") && note.contains("Be brief."),
+        "{note}"
+    );
+
+    // It comes back with the session.
+    let id = agent.session.clone();
+    drop(agent);
+    let mut agent = project.agent(settings());
+    let events = load(&mut agent, &id, project.cwd());
+    agent.session = id.clone();
+    let say = |agent: &mut Agent, text: &str| {
+        agent.prompt(text).unwrap();
+        format!("{:?}", agent.turn())
+    };
+    let first = say(&mut agent, "/project");
+    assert!(
+        first.contains(&format!("- {}", other.display())) && first.contains("where commands start"),
+        "{events:?}"
+    );
+    set_mode(&mut agent, "edit");
+    let (events, _) = work(&mut agent, "no");
+    assert_eq!(count(&events, is_question), 0);
+    assert_eq!(fs::read(other.join("g")).unwrap(), b"2\n");
+
+    // And goes with a word. No request is made for that.
+    let requests = server.bodies().len();
+    for (text, part) in [
+        ("/project add ../other/a", "is in a project already"),
+        ("/project add ~", "has your home directory"),
+        ("/project add /", "no directory to add"),
+        ("/project add ../nothing", "cannot use"),
+        ("/project remove .", "the first project stays"),
+        ("/project remove ../sessions", "was not added"),
+        ("/project what", "use /project"),
+        ("/project remove ../other", "No file was deleted"),
+    ] {
+        let said = say(&mut agent, text);
+        assert!(said.contains(part), "{text}: {said}");
+    }
+    assert_eq!(server.bodies().len(), requests);
+    let (events, _) = work(&mut agent, "no");
+    assert_eq!(count(&events, is_question), 1);
+    assert_eq!(fs::read(other.join("g")).unwrap(), b"2\n");
+    server.bodies().iter().for_each(|body| check_history(body));
+    let bodies: Vec<_> = server.bodies().iter().map(|body| messages(body)).collect();
+    assert!(
+        bodies
+            .last()
+            .unwrap()
+            .starts_with(&bodies[bodies.len() - 2]),
+        "H11"
+    );
+    drop(agent);
+    let mut agent = project.agent(settings());
+    load(&mut agent, &id, project.cwd());
+    agent.session = id;
+    let list = say(&mut agent, "/project");
+    assert!(!list.contains(other.to_str().unwrap()), "{list}");
+}
+
+/// Added before the first prompt: the session still has its title, and the model a note.
+#[test]
+fn a_project_before_the_first_prompt() {
+    let project = Project::new();
+    let other = project.0.join("other");
+    fs::create_dir(&other).unwrap();
+    let gate = Arc::new(AtomicUsize::new(0));
+    let opened = Arc::clone(&gate);
+    let server = ModelServer::start(move |_| {
+        while opened.load(Ordering::Relaxed) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        vec![Say::Text("end")]
+    });
+    let mut settings = server.settings();
+    settings.sessions = Some(project.0.join("sessions"));
+    let mut agent = project.agent(settings);
+    agent.prompt("/project add ../other").unwrap();
+    agent.turn();
+    agent.prompt("go").unwrap();
+    // While the model works it waits for its turn.
+    let session = agent.session.clone();
+    let steer = Command::Steer {
+        session,
+        id: SteerId(1),
+        text: "/project".into(),
+    };
+    assert_eq!(agent.backend.submit(steer), Err(BackendError::Unsupported));
+    gate.store(1, Ordering::Relaxed);
+    let events = agent.turn().0;
+    let title =
+        |event: &AgentEvent| matches!(event, AgentEvent::Title { title: Some(t), .. } if t == "go");
+    assert_eq!(count(&events, title), 1);
+    let sent = messages(&server.bodies()[0]);
+    let text = sent.last().unwrap()["content"].as_str().unwrap();
+    assert!(
+        text.starts_with("go") && text.contains("added the project"),
+        "{text}"
+    );
+    agent.submit(Command::ListSessions { cwd: None });
+    let list = agent.wait_for(|event| matches!(event, AgentEvent::Sessions(_)));
+    let Some(AgentEvent::Sessions(list)) = list.last() else {
+        unreachable!();
+    };
+    assert_eq!(list[0].title.as_deref(), Some("go"));
+}
+
 /// H15: work goes on when nobody answers, and a night is not lost with waiting.
 #[test]
 fn nobody_answers() {

@@ -10,6 +10,7 @@
 mod context;
 pub mod model;
 mod permission;
+mod places;
 mod repair;
 pub mod sandbox;
 mod session;
@@ -36,8 +37,9 @@ use self::tools::{Cancel, Place, Seen, TICK};
 use self::turn::Turns;
 use super::{Backend, BackendError, EventSink, Tap};
 use crate::model::{
-    AgentEvent, AgentInfo, Choice, CloseReason, Command, Fate, Features, PermissionAnswer,
-    PermissionId, Request, SessionId, SessionOption, SteerId, StopReason, TurnState,
+    AgentCommand, AgentEvent, AgentInfo, Choice, CloseReason, Command, Fate, Features,
+    PermissionAnswer, PermissionId, Request, SessionId, SessionOption, SteerId, StopReason,
+    TurnState,
 };
 
 /// How long files with long output are kept.
@@ -58,6 +60,10 @@ pub struct Settings {
     pub temp: PathBuf,
     /// Environment variables with keys.
     pub hidden: Vec<String>,
+    /// Directories that may be read without a question, and those to work in as in the
+    /// project. `~` is known.
+    pub read: Vec<String>,
+    pub write: Vec<String>,
     /// What limits commands. Off if nobody says something else.
     pub sandbox: sandbox::Setting,
     /// Requests to the model in a turn, while the user is there to go on.
@@ -82,6 +88,8 @@ impl Settings {
             sessions: None,
             temp: std::env::temp_dir(),
             hidden: Vec::new(),
+            read: Vec::new(),
+            write: Vec::new(),
             sandbox: sandbox::Setting::Off,
             max_steps: 100,
             auto_steps: None,
@@ -101,6 +109,8 @@ struct Common {
     journals: Option<PathBuf>,
     temp: Option<PathBuf>,
     hidden: Vec<String>,
+    read: Vec<String>,
+    write: Vec<String>,
     sandbox: Arc<Sandbox>,
     max_steps: u32,
     auto_steps: Option<u32>,
@@ -272,6 +282,8 @@ impl HarnessBackend {
             sessions: journals,
             temp,
             hidden,
+            read,
+            write,
             sandbox,
             max_steps,
             auto_steps,
@@ -322,6 +334,8 @@ impl HarnessBackend {
                 journals,
                 temp,
                 hidden,
+                read,
+                write,
                 sandbox: Arc::new(Sandbox::new(sandbox)),
                 max_steps,
                 auto_steps,
@@ -399,9 +413,21 @@ impl HarnessBackend {
             };
             session.lock().chosen = chosen;
             let keep_thoughts = common.models.get(chosen.model).is_none_or(|m| m.thoughts);
+            let is_home = places::has_home(&cwd);
+            if is_home {
+                warnings.push(format!(
+                    "{} has your home directory, so it is no project: every file needs a yes, and \
+                     commands in the sandbox cannot change it",
+                    cwd.display()
+                ));
+            }
+            let (others, readable) = open_directories(&common, &cwd, &mut warnings);
             let mut turns = Turns {
                 place: Place {
                     cwd,
+                    is_home,
+                    others,
+                    readable,
                     outputs: common.outputs.clone(),
                     temp: common.temp.clone(),
                     hidden: common.hidden.clone(),
@@ -416,16 +442,25 @@ impl HarnessBackend {
                 next_tool: 0,
                 has_worked: false,
                 told_to_plan: false,
+                pending: Vec::new(),
                 id: id.clone(),
                 session: Arc::clone(&session),
                 common,
                 events: events.clone(),
             };
-            turns.replay(entries, keep_thoughts);
+            warnings.extend(turns.replay(entries, keep_thoughts));
             turns.send(AgentEvent::SessionStarted {
                 session: id.clone(),
             });
             turns.send(options(&turns.common, &id, chosen));
+            turns.send(AgentEvent::Commands {
+                session: id.clone(),
+                commands: vec![AgentCommand {
+                    name: PROJECT.into(),
+                    description: "list, add or remove directories to work in".into(),
+                    hint: Some("[add|remove DIR]".into()),
+                }],
+            });
             warnings
                 .into_iter()
                 .for_each(|text| turns.send(AgentEvent::Warning(text)));
@@ -447,6 +482,36 @@ impl HarnessBackend {
             let _ = fs::remove_dir(dir);
         }
     }
+}
+
+/// The command that a session does itself.
+const PROJECT: &str = "project";
+
+/// The other projects and what may be read: from the configuration, and what yach knows.
+fn open_directories(
+    common: &Common,
+    cwd: &Path,
+    warnings: &mut Vec<String>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut open = |name: &str, list: &[String], may_be_home: bool| {
+        let mut dirs = Vec::new();
+        for text in list {
+            match places::given(text, cwd) {
+                Ok(dir) if !may_be_home && places::has_home(&dir) => warnings.push(format!(
+                    "{text} in \"{name}\" is not used, it has your home directory"
+                )),
+                Ok(dir) => dirs.push(dir),
+                Err(why) => warnings.push(format!("in \"{name}\": {why}")),
+            }
+        }
+        dirs
+    };
+    let others = open("write", &common.write, false);
+    let mut readable = open("read", &common.read, true);
+    readable.extend(places::readable());
+    // The rest of the repository that the project is in.
+    readable.extend(places::repository(cwd));
+    (others, readable)
 }
 
 /// Open the file of a session that belongs to this directory.
@@ -602,7 +667,9 @@ impl Backend for HarnessBackend {
                 let session = find(&id)?;
                 let mut state = session.lock();
                 // Too late, the turn has just ended. The user interface sends it again.
-                if state.running.as_ref().is_none_or(Cancel::is_cancelled) {
+                // Or it is no prompt for the model: that has to wait for the end.
+                let is_ours = turn::own_command(&text).is_some();
+                if is_ours || state.running.as_ref().is_none_or(Cancel::is_cancelled) {
                     return Err(BackendError::Unsupported);
                 }
                 state.is_away = false;

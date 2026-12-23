@@ -151,6 +151,8 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
             sandbox::Setting::Own(words.iter().map(word).collect())
         }
     };
+    settings.read.clone_from(&config.read);
+    settings.write.clone_from(&config.write);
     settings.auto_steps = config.auto_steps;
     let minutes = |n: u32| Duration::from_secs(60 * u64::from(n));
     settings.auto_time = config.auto_minutes.map(minutes);

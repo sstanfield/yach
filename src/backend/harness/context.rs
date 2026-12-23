@@ -54,6 +54,7 @@ impl Context {
                 self.close();
                 self.user(text);
             }
+            Entry::Project { .. } => {}
             Entry::Answer {
                 text,
                 thoughts,
@@ -179,6 +180,14 @@ pub fn instructions(cwd: &Path) -> (String, Vec<String>) {
         cwd.display(),
         std::env::consts::OS
     ));
+    let (texts, warnings) = of_project(cwd);
+    out.push_str(&texts);
+    (out, warnings)
+}
+
+/// What the files with instructions of a project say, and what the user should know.
+pub fn of_project(cwd: &Path) -> (String, Vec<String>) {
+    let mut out = String::new();
     let mut warnings = Vec::new();
     for path in project_files(cwd) {
         let mut text = Vec::new();

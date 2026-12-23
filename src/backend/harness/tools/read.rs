@@ -93,6 +93,7 @@ impl Tool for Read {
             title: shown,
             need,
             exact: path.display().to_string(),
+            dir: files::dir_to_open(&path, place),
             path,
             ..intent
         })

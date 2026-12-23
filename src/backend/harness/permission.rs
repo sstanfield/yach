@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use super::tools::{Intent, Need};
+use super::tools::{Intent, Need, files};
 use crate::model::{Choice, PermissionKind, PermissionOption, SessionOption};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -88,6 +88,10 @@ pub enum Decision {
 const ONCE: &str = "yes";
 const SAME: &str = "same";
 const ALL: &str = "all";
+/// To read all of a directory.
+pub const DIR: &str = "dir";
+/// To work in a directory as in the project.
+pub const PROJECT: &str = "project";
 const NO: &str = "no";
 
 /// What the user has allowed in this session.
@@ -129,13 +133,14 @@ impl Rules {
         }
     }
 
-    /// Take an answer, one of [`options`]. Whether it may run.
+    /// Take an answer, one of [`options`]. Whether it may run. What it opens is up to the
+    /// session.
     pub fn answer(&mut self, option: Option<&str>, intent: &Intent) -> bool {
         let Some(group) = group(&intent.need) else {
             return true;
         };
         match option {
-            Some(ONCE) => true,
+            Some(ONCE | DIR | PROJECT) => true,
             Some(SAME) => {
                 self.same.insert((group, intent.exact.clone()));
                 true
@@ -151,6 +156,10 @@ impl Rules {
 
 /// The answers to choose from.
 pub fn options(intent: &Intent) -> Vec<PermissionOption> {
+    let dir = intent.dir.as_ref().map(|dir| dir.display());
+    // A secret stays one in a directory that is open.
+    let is_secret = files::why_secret("", &intent.path).is_some();
+    let dir = dir.filter(|_| !is_secret);
     let (same, all) = match intent.need {
         Need::Run => ("Allow exactly this command", Some("Allow every command")),
         Need::Write => (
@@ -167,10 +176,17 @@ pub fn options(intent: &Intent) -> Vec<PermissionOption> {
     };
     let always = PermissionKind::AllowAlways;
     let until = |text: &str| format!("{text} until yach ends");
-    let mut options = vec![
-        (ONCE, "Allow once".to_string(), PermissionKind::AllowOnce),
-        (SAME, until(same), always),
-    ];
+    let mut options = vec![(ONCE, "Allow once".to_string(), PermissionKind::AllowOnce)];
+    match (&intent.need, dir) {
+        (Need::ReadOutside(_), Some(dir)) => {
+            options.push((DIR, until(&format!("Allow to read all of {dir}")), always));
+        }
+        (Need::WriteOutside(_), Some(dir)) => options.extend([
+            (SAME, until(same), always),
+            (PROJECT, format!("Add {dir} as a project"), always),
+        ]),
+        _ => options.push((SAME, until(same), always)),
+    }
     options.extend(all.map(|all| (ALL, until(all), always)));
     options.push((NO, "Reject".into(), PermissionKind::RejectOnce));
     let option = |(id, name, kind): (&str, String, _)| PermissionOption {
@@ -259,7 +275,7 @@ mod tests {
         assert_eq!(rules.decide(Mode::Ask, &outside("/a")), Decision::Run);
         assert_eq!(rules.decide(Mode::Ask, &outside("/b")), Decision::Ask);
 
-        let ids = |intent| {
+        let ids = |intent: &Intent| -> Vec<String> {
             options(intent)
                 .into_iter()
                 .map(|o| o.id)
@@ -267,5 +283,17 @@ mod tests {
         };
         assert_eq!(ids(&ls), ["yes", "same", "all", "no"]);
         assert_eq!(ids(&outside("/a")), ["yes", "same", "no"]);
+        // With a directory, unless it is a file with passwords.
+        let with_dir = |need, path: &str| Intent {
+            dir: Some("/d".into()),
+            path: path.into(),
+            ..intent(need, path)
+        };
+        let read = with_dir(Need::ReadOutside(String::new()), "/d/a");
+        assert_eq!(ids(&read), ["yes", "dir", "all", "no"]);
+        let write = with_dir(Need::WriteOutside(String::new()), "/d/a");
+        assert_eq!(ids(&write), ["yes", "same", "project", "no"]);
+        let secret = with_dir(Need::ReadOutside(String::new()), "/d/.env");
+        assert_eq!(ids(&secret), ["yes", "same", "all", "no"]);
     }
 }

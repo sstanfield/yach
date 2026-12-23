@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use super::{Place, ToolError};
+use crate::backend::harness::places;
 
 /// The largest text that is shown as a whole, to see a change with its line numbers.
 pub const MAX_SHOWN: usize = 1024 * 1024;
@@ -97,8 +98,29 @@ pub fn why_not_read(given: &str, path: &Path, place: &Place) -> Option<String> {
         .and_then(|dir| dir.canonicalize().ok());
     if let Some(why) = why_secret(given, path) {
         Some(why)
-    } else if outputs.is_some_and(|dir| path.starts_with(dir)) {
+    } else if place
+        .readable
+        .iter()
+        .chain(&outputs)
+        .any(|dir| path.starts_with(dir))
+    {
         None
+    } else {
+        why_not_inside(path, place)
+    }
+}
+
+/// Why a file that is really at this path is not free to change, even in a project.
+pub fn why_not_change(given: &str, path: &Path, place: &Place) -> Option<String> {
+    let mut rest = place
+        .projects()
+        .filter_map(|dir| path.strip_prefix(dir).ok());
+    let is_for_agents =
+        rest.any(|rest| rest.components().any(|part| part.as_os_str() == ".agents"));
+    if let Some(why) = why_secret(given, path) {
+        Some(why)
+    } else if is_for_agents {
+        Some(format!("{given} tells later sessions what to do"))
     } else {
         why_not_inside(path, place)
     }
@@ -110,7 +132,7 @@ pub fn is_temp(path: &Path, place: &Place) -> bool {
 }
 
 pub fn why_not_inside(path: &Path, place: &Place) -> Option<String> {
-    let is_inside = path.starts_with(&place.cwd) || is_temp(path, place);
+    let is_inside = place.projects().any(|dir| path.starts_with(dir)) || is_temp(path, place);
     (!is_inside).then(|| format!("{} is outside of the project", path.display()))
 }
 
@@ -133,6 +155,12 @@ pub fn shown(path: &Path, place: &Place) -> String {
 /// The same for a path as the model gave it, without a look at what is there.
 pub fn as_given(given: &str, place: &Place) -> String {
     shown(Path::new(given), place)
+}
+
+/// What the user can open instead of this file, if it asks because of its place.
+pub fn dir_to_open(path: &Path, place: &Place) -> Option<PathBuf> {
+    why_not_inside(path, place)?;
+    places::around(path)
 }
 
 /// Tells two states of a file apart without reading it.

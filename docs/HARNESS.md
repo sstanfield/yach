@@ -519,6 +519,9 @@ tested by the local model. Killed in the middle, the session loads and goes on.
 **Step 3. Sandbox and modes.** The prefix, `plan`, `edit` and `auto`, the limits for `auto` of
 4.6, `docs/SANDBOX.md` with examples for macOS and Linux. Exit: in `auto` with the example for macOS, `cargo test` runs
 without a question, and nothing is written outside of the project.
+*Done on 2026-12-23*, with the rules for places and `/project add` and `remove` of
+[SANDBOX.md](SANDBOX.md). On by default, not only as an example. `/project switch` and `back`
+come next, as a small step of their own.
 
 **Step 4. Context.** Compaction, `/compact`, loop detection. Exit: a task that needs three times
 the window ends well. *From here it can be used for daily work.*
@@ -664,6 +667,12 @@ it from a failing test, fix it and run the test. yach was killed with `kill -9` 
 about the first edit, and started again with `--resume`. The model looked whether that edit was
 there, as it was told, and went on. It took two wrong ideas and one more resume, then the bug
 was fixed, its other changes were undone, and the test passed.
+
+**`auto` in the sandbox (step 3)**, on macOS with the same model at `low`, in a scratch copy of
+yach. It ran `cargo test` without a question in 51 s and all tests passed. A command that wrote to
+the home directory failed, the file was not there afterwards, and the model said why and did not
+try to get around it. After `/sandbox offline` `curl` found no host. It read and changed a file in
+a second repository after the answer for its directory and `/project add`.
 
 **Not tried:** other models and servers, and a long history.
 

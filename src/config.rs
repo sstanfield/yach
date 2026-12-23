@@ -61,6 +61,9 @@ pub struct Config {
     pub model: Option<String>,
     /// `None` if the file says nothing about it.
     pub sandbox: Option<Sandbox>,
+    /// Directories that the agent that is built in may read, and those it works in too.
+    pub read: Vec<String>,
+    pub write: Vec<String>,
     /// The most requests and minutes of a turn in the mode `auto`.
     pub auto_steps: Option<u32>,
     pub auto_minutes: Option<u32>,
@@ -80,6 +83,8 @@ impl Default for Config {
             models: BTreeMap::new(),
             model: None,
             sandbox: None,
+            read: Vec::new(),
+            write: Vec::new(),
             auto_steps: None,
             auto_minutes: None,
             vi: false,
@@ -198,6 +203,19 @@ impl Config {
                         wrong("\"on\", \"offline\", \"off\" or a program and its arguments")
                     })?);
                 }
+                "read" | "write" => {
+                    // One from here would be another one for each project.
+                    let is_whole =
+                        |dir: &String| dir.starts_with('/') || dir == "~" || dir.starts_with("~/");
+                    let list = words_of(value).filter(|list| list.iter().all(is_whole));
+                    let list = list.ok_or_else(|| {
+                        wrong("a list of directories, each with / or ~/ at its start")
+                    })?;
+                    match key.as_str() {
+                        "read" => config.read = list,
+                        _ => config.write = list,
+                    }
+                }
                 "auto" => {
                     let example = "an object such as {\"steps\": 500, \"minutes\": 480}";
                     for (name, value) in value.as_object().ok_or_else(|| wrong(example))? {
@@ -223,7 +241,8 @@ impl Config {
                 }
                 _ => {
                     let text = "is not known, there are \"agent\", \"agents\", \"auto\", \"editor\", \
-                                \"model\", \"models\", \"sandbox\" and \"thinking\"";
+                                \"model\", \"models\", \"read\", \"sandbox\", \"thinking\" \
+                                and \"write\"";
                     return Err(error(&[key], format!("{key:?} {text}")));
                 }
             }
@@ -500,6 +519,16 @@ mod tests {
         ] {
             let error = Config::parse(&format!("{{\n\"auto\": {wrong}}}")).unwrap_err();
             assert!(error.line == 2 && error.message.contains(part), "{error}");
+        }
+    }
+
+    #[test]
+    fn directories() {
+        let config = Config::parse(r#"{"read": ["~/a", "/b"], "write": ["~"]}"#).unwrap();
+        assert_eq!((config.read.len(), config.write[0].as_str()), (2, "~"));
+        for wrong in ["1", "\"/a\"", "[1]", "[\"a\"]", "[\"~a\"]", "[\"\"]"] {
+            let error = Config::parse(&format!("{{\"write\": {wrong}}}")).unwrap_err();
+            assert!(error.message.contains("list of directories"), "{wrong}");
         }
     }
 

@@ -152,6 +152,7 @@ impl Tool for Edit {
             }],
             edits,
             input: Vec::new(),
+            dir: files::dir_to_open(&path, place),
             path,
         })
     }
