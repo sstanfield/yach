@@ -1,0 +1,44 @@
+HTTP/1.1 200 OK
+date: Wed, 23 Dec 2026 18:51:48 GMT
+server: uvicorn
+x-accel-buffering: no
+cache-control: no-cache
+x-omlx-request-id: 84890cb0-29b3-43cf-9234-a52cae1317c6
+content-type: text/event-stream; charset=utf-8
+vary: Origin
+Transfer-Encoding: chunked
+
+d4
+data: {"id":"chatcmpl-32f64d3b","object":"chat.completion.chunk","created":1798051908,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+
+b2
+data: {"id":"chatcmpl-32f64d3b","object":"chat.completion.chunk","created":1798051908,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+
+bd
+data: {"id":"chatcmpl-32f64d3b","object":"chat.completion.chunk","created":1798051908,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"reasoning_content":"\nWrite"}}]}
+
+
+c7
+data: {"id":"chatcmpl-32f64d3b","object":"chat.completion.chunk","created":1798051908,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"reasoning_content":" 40 lines to poem"}}]}
+
+
+bb
+data: {"id":"chatcmpl-32f64d3b","object":"chat.completion.chunk","created":1798051909,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"reasoning_content":".txt."}}]}
+
+
+b9
+data: {"id":"chatcmpl-32f64d3b","object":"chat.completion.chunk","created":1798051909,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+
+
+226
+data: {"id":"chatcmpl-32f64d3b","object":"chat.completion.chunk","created":1798051909,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[],"usage":{"prompt_tokens":614,"completion_tokens":60,"total_tokens":674,"input_tokens":614,"output_tokens":60,"prompt_tokens_details":{"cached_tokens":610},"completion_tokens_details":{"reasoning_tokens":9},"time_to_first_token":0.16,"time_to_first_visible_token":0.16,"total_time":1.19,"prompt_eval_duration":0.16,"generation_duration":1.04,"prompt_tokens_per_second":25.45,"generation_tokens_per_second":57.88}}
+
+
+e
+data: [DONE]
+
+
+0
+

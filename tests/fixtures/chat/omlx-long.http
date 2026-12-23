@@ -1,0 +1,44 @@
+HTTP/1.1 200 OK
+date: Wed, 23 Dec 2026 18:51:40 GMT
+server: uvicorn
+x-accel-buffering: no
+cache-control: no-cache
+x-omlx-request-id: cd8580b3-36c3-48f5-a2e8-6a8a102c1af4
+content-type: text/event-stream; charset=utf-8
+vary: Origin
+Transfer-Encoding: chunked
+
+d4
+data: {"id":"chatcmpl-1d650e39","object":"chat.completion.chunk","created":1798051901,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+
+b2
+data: {"id":"chatcmpl-1d650e39","object":"chat.completion.chunk","created":1798051901,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+
+bd
+data: {"id":"chatcmpl-1d650e39","object":"chat.completion.chunk","created":1798051901,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"reasoning_content":"\nWrite"}}]}
+
+
+c6
+data: {"id":"chatcmpl-1d650e39","object":"chat.completion.chunk","created":1798051901,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"reasoning_content":" a 40-line poem."}}]}
+
+
+715
+data: {"id":"chatcmpl-1d650e39","object":"chat.completion.chunk","created":1798051908,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_b0203ad6","type":"function","function":{"name":"write","arguments":"{\"content\": \"The morning arrives without a sound,\\na slow hand lifting off the hills,\\nand every blade of grass, unbound,\\nshivers awake to what it wills.\\n\\nThe river carries nothing of its own,\\nonly the light it borrows each day,\\nthe seeds of clouds it has outgrown,\\nthe dust of roads it slides away.\\n\\nSomewhere a door is opening wide\\non rooms that no one enters now,\\nwhere photographs stand in quiet pride\\nand summer light forgets to bow.\\n\\nI used to think the years were thrown\\nlike coins into a wishing well,\\nthat every wish I'd ever sown\\nwould rise, unburdened, ringing well.\\n\\nBut time is more a quiet tide\\nthat takes the sand and calls it sea,\\nthat leaves the shells it cannot hide\\nand asks us, gently, to agree.\\n\\nSo here I stand beneath the trees,\\na little less and more than I,\\ncarried along by evening breeze\\nthat does not ask me why or why.\\n\\nThe stars will come. They always do.\\nThey keep their ancient, patient place,\\nand every eye that looks askew\\nfinds, in their small unyielding face,\\n\\nthe shape of something true and old,\\na promise older than the tongue\\nthat stammers out the words, \\\"be told\\nagain the stories I have sung.\\\"\\n\\nAnd when the morning comes around,\\nunbound and lifting off the hills,\\nI'll meet it on the quiet ground\\nand count, at last, the little thrills:\\n\\nthe bread, the bird, the open door,\\nthe friend who calls, the warming tea,\\nthe ordinary, sweet restore\\nof simply being, wild and free.\", \"path\": \"poem.txt\"}"}}]}}]}
+
+
+bd
+data: {"id":"chatcmpl-1d650e39","object":"chat.completion.chunk","created":1798051908,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+
+225
+data: {"id":"chatcmpl-1d650e39","object":"chat.completion.chunk","created":1798051908,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[],"usage":{"prompt_tokens":614,"completion_tokens":410,"total_tokens":1024,"input_tokens":614,"output_tokens":410,"prompt_tokens_details":{"cached_tokens":610},"completion_tokens_details":{"reasoning_tokens":8},"time_to_first_token":0.1,"time_to_first_visible_token":0.1,"total_time":7.54,"prompt_eval_duration":0.1,"generation_duration":7.44,"prompt_tokens_per_second":40.49,"generation_tokens_per_second":55.1}}
+
+
+e
+data: [DONE]
+
+
+0
+

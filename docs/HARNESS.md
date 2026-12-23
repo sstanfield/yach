@@ -217,8 +217,26 @@ from pi's list of switches:
 - whether usage comes while streaming, and needs `stream_options`;
 - whether results need the name of the tool, and whether thoughts have to be sent back.
 
-These are fields in the configuration with defaults that suit omlx, not names of servers in
-the code. Anthropic's API is a second format, later and only if wanted.
+**yach works with any model and any server of this kind.** Qwen4 on omlx is only what it is
+tried with first. So that others are easy to add:
+
+- No name of a model or server in the code. What comes in many forms is accepted in all of
+  them at any time: names of the field for thoughts, `<think>`, calls in one piece or in many,
+  with or without `index`, usage in its own event or with the last one, or never.
+- What has to be sent in another way is a field in the configuration of that server. The
+  field `request` is JSON that is added to each request, so a new switch needs no new code:
+
+```json
+"models": {
+  "local": { "url": "http://127.0.0.1:8000/v1", "model": "some-model:low",
+             "key_env": "LOCAL_KEY", "context": 262144,
+             "request": { "chat_template_kwargs": { "enable_thinking": true } } }
+}
+```
+
+- The instructions and the descriptions of tools are the same for all models.
+- A new server or model is first tried with `cargo run --example probe`. Its recordings become
+  fixtures, and the parser has to read all of them.
 
 **The start of the prompt never changes in a session:** the tools in a fixed order, the
 instructions, no time of day. The server's cache of the prompt depends on it, and on a local
@@ -449,9 +467,8 @@ and shell tools with their helpers are about 4,000 lines of TypeScript, its loop
 
 Each is usable at its end, and has its exit condition.
 
-**Step 0. Try the model.** A small example program, not part of yach: one request with four
-tools to the local server, raw stream recorded as a fixture. Exit: we know how omlx streams
-thoughts, calls and usage, and what Qwen gets wrong. *Everything after this depends on it.*
+**Step 0. Try the model.** Done on 2026-12-23, see section 9. `examples/probe.rs` sends requests
+with the four tools to any server and reports what comes back. Its recordings are fixtures.
 
 **Step 1. Loop, `read` and `shell`.** `http.rs`, `chat.rs`, loop, repair, limits, modes `ask` and
 `auto`, `AGENTS.md`. Started with `yach --agent yach`. Exit: contract tests pass with a
@@ -551,7 +568,28 @@ writing outside of the project and the temporary directories:
   `cargo` has to write to `~/.cargo` to fetch crates, so a new dependency asks.
 - Not tried: the tests that need tmux, and other languages.
 
-**Not tried:** any request to the local model. That is step 0.
+**The local model (step 0).** omlx with Qwen4-35B-A3B, its four levels of thinking, with the
+schemas of the four tools:
+
+- Every call was valid JSON with the right names and types. No repair was needed. That says
+  little about others: 4.3 stays.
+- 63 of 66 small edits were right: other quotes, the same line twice, a rename. In the other 3,
+  all with the most thinking, the model looked at the file in the shell first, which is no
+  mistake. These tasks are easy, so this only shows that the format of `edit` is understood.
+- **omlx sends a call when it is complete.** While the model writes a file nothing comes: 7 s for
+  a poem of 40 lines, so minutes for a large file. A short limit for silence would end good
+  answers. yach shows that it waits, and has no limit under 10 minutes by default.
+- **A call that is cut off by `max_tokens` is missing** without a trace, only with
+  `finish_reason: length`. The model has to be told, or the turn ends with nothing.
+- The first event comes at once, before the prompt was read. It says nothing about progress.
+- Thoughts are in `reasoning_content`, and are often only a line end: not worth showing.
+- Usage comes in an event without `choices`, with the cached part of the prompt. The same start
+  took 0.3 s in place of 1.5 s, so H11 pays off.
+- A history with a call and no result was accepted. Others are said to refuse it: H2 stays.
+- Errors have a status and `{"error": {"message": ...}}`.
+- Instructions and four tools are about 600 tokens, H12 allows 1,500.
+
+**Not tried:** other models and servers, a long history, and many steps in a row.
 
 ## 10. Sources
 

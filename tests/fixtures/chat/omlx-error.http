@@ -1,0 +1,8 @@
+HTTP/1.1 404 Not Found
+date: Wed, 23 Dec 2026 18:53:20 GMT
+server: uvicorn
+content-length: 138
+content-type: application/json
+vary: Origin
+
+{"error":{"message":"Model 'nope' not found. Available models: Qwen4-35B-A3B-oQ4e-mtp","type":"not_found_error","param":null,"code":null}}

@@ -1,0 +1,2 @@
+# Recorded bytes: the line ends of HTTP matter.
+*.http -text

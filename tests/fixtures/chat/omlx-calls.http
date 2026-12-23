@@ -1,0 +1,52 @@
+HTTP/1.1 200 OK
+date: Wed, 23 Dec 2026 18:51:39 GMT
+server: uvicorn
+x-accel-buffering: no
+cache-control: no-cache
+x-omlx-request-id: ba09f2e1-9b9b-4793-8795-df4040eaa71e
+content-type: text/event-stream; charset=utf-8
+vary: Origin
+Transfer-Encoding: chunked
+
+d4
+data: {"id":"chatcmpl-3d37d4c5","object":"chat.completion.chunk","created":1798051899,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+
+b2
+data: {"id":"chatcmpl-3d37d4c5","object":"chat.completion.chunk","created":1798051899,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+
+bb
+data: {"id":"chatcmpl-3d37d4c5","object":"chat.completion.chunk","created":1798051900,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"reasoning_content":"\nLet"}}]}
+
+
+d1
+data: {"id":"chatcmpl-3d37d4c5","object":"chat.completion.chunk","created":1798051900,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"reasoning_content":" me verify that by checking"}}]}
+
+
+cd
+data: {"id":"chatcmpl-3d37d4c5","object":"chat.completion.chunk","created":1798051900,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"reasoning_content":" with diff or the like."}}]}
+
+
+120
+data: {"id":"chatcmpl-3d37d4c5","object":"chat.completion.chunk","created":1798051901,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_816368ce","type":"function","function":{"name":"read","arguments":"{\"path\": \"a.txt\"}"}}]}}]}
+
+
+120
+data: {"id":"chatcmpl-3d37d4c5","object":"chat.completion.chunk","created":1798051901,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_02d549f3","type":"function","function":{"name":"read","arguments":"{\"path\": \"b.txt\"}"}}]}}]}
+
+
+bd
+data: {"id":"chatcmpl-3d37d4c5","object":"chat.completion.chunk","created":1798051901,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+
+223
+data: {"id":"chatcmpl-3d37d4c5","object":"chat.completion.chunk","created":1798051901,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[],"usage":{"prompt_tokens":611,"completion_tokens":61,"total_tokens":672,"input_tokens":611,"output_tokens":61,"prompt_tokens_details":{"cached_tokens":607},"completion_tokens_details":{"reasoning_tokens":12},"time_to_first_token":0.1,"time_to_first_visible_token":0.1,"total_time":1.13,"prompt_eval_duration":0.1,"generation_duration":1.03,"prompt_tokens_per_second":38.92,"generation_tokens_per_second":59.5}}
+
+
+e
+data: [DONE]
+
+
+0
+

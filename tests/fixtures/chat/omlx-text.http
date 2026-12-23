@@ -1,0 +1,52 @@
+HTTP/1.1 200 OK
+date: Wed, 23 Dec 2026 18:51:38 GMT
+server: uvicorn
+x-accel-buffering: no
+cache-control: no-cache
+x-omlx-request-id: 225e2939-bb9a-416b-a6dd-02b6a5f42e8f
+content-type: text/event-stream; charset=utf-8
+vary: Origin
+Transfer-Encoding: chunked
+
+d4
+data: {"id":"chatcmpl-922a4299","object":"chat.completion.chunk","created":1798051898,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+
+b2
+data: {"id":"chatcmpl-922a4299","object":"chat.completion.chunk","created":1798051898,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+
+bb
+data: {"id":"chatcmpl-922a4299","object":"chat.completion.chunk","created":1798051899,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"reasoning_content":"\nThe"}}]}
+
+
+e0
+data: {"id":"chatcmpl-922a4299","object":"chat.completion.chunk","created":1798051899,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"reasoning_content":" user wants a three-word greeting, no tool"}}]}
+
+
+bd
+data: {"id":"chatcmpl-922a4299","object":"chat.completion.chunk","created":1798051899,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"reasoning_content":" calls."}}]}
+
+
+bf
+data: {"id":"chatcmpl-922a4299","object":"chat.completion.chunk","created":1798051899,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"content":"Hello there, friend"}}]}
+
+
+ad
+data: {"id":"chatcmpl-922a4299","object":"chat.completion.chunk","created":1798051899,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{"content":"."}}]}
+
+
+b7
+data: {"id":"chatcmpl-922a4299","object":"chat.completion.chunk","created":1798051899,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+
+227
+data: {"id":"chatcmpl-922a4299","object":"chat.completion.chunk","created":1798051899,"model":"Qwen4-35B-A3B-oQ4e-mtp:low","choices":[],"usage":{"prompt_tokens":612,"completion_tokens":18,"total_tokens":630,"input_tokens":612,"output_tokens":18,"prompt_tokens_details":{"cached_tokens":608},"completion_tokens_details":{"reasoning_tokens":12},"time_to_first_token":0.15,"time_to_first_visible_token":0.15,"total_time":0.48,"prompt_eval_duration":0.15,"generation_duration":0.33,"prompt_tokens_per_second":26.47,"generation_tokens_per_second":54.46}}
+
+
+e
+data: [DONE]
+
+
+0
+
