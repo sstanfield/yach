@@ -1,0 +1,509 @@
+# yach: plan for the built-in harness and its tools
+
+Status: a plan, nothing of it is built. It expands milestones 6 (MCP) and 7 (built-in
+harness) of [DESIGN.md](DESIGN.md), section 9. Requirement ids here start with H.
+
+Facts about other programs come from reading their source on 2026-12-22 and 23, at the
+commits in section 10. What was tried here is in section 9. The rest is judgement, and
+says so.
+
+## 1. Summary
+
+1. **Four tools are enough to start:** `read`, `write`, `edit`, `shell`. That is pi's
+   default set. goose has the same without a text `read` (it uses the shell).
+2. **The tools are the small part.** The larger part is around them: the loop, model
+   streaming, repairing bad calls, limits on output, permissions, compaction, and stopping
+   processes. It has to be there from the first version.
+3. **Use standards at every edge:** OpenAI chat completions to the model, MCP for tools
+   from outside, JSON Schema for arguments, `AGENTS.md` for instructions, Agent Skills for
+   knowledge, and ACP's kinds of tools towards our own interface, which has them already.
+4. **A new tool should rarely be Rust.** In this order: a program that the shell can run,
+   described by a skill; a command in the configuration; an MCP server; a built-in tool.
+5. **It can be done with no new crate**, including HTTPS, by running `curl`. Six decisions
+   for the owner are in section 8.
+6. **`ui` does not change** for the first version. Everything needed is in `AgentEvent`:
+   tools, diffs, plans, permissions, options, usage, steering.
+
+## 2. What others have
+
+### Built-in tools
+
+"yes" is a tool of its own. "shell" means that the prompt tells the model to use the shell.
+
+| | pi | goose | opencode | codex | crush | gemini-cli | mini-swe |
+|---|---|---|---|---|---|---|---|
+| Read a file | yes | shell | yes | shell | yes | yes | shell |
+| Write a file | yes | yes | yes | in the patch | yes | yes | shell |
+| Edit a file | yes, several at once | yes, one | yes, one or all | `apply_patch` | yes, one or several | yes | shell |
+| Shell | yes | yes | yes | yes, with a terminal | yes | yes | **the only one** |
+| Search text | optional | shell | yes | shell | yes | yes | shell |
+| Find files | optional | `tree` | yes | shell | yes | yes | shell |
+| Look at images | in `read` | yes | in `read` | yes | in `read` | in `read` | no |
+| Background commands | no | no | yes | yes | yes | yes | no |
+| Todo list or plan | no | off by default | yes | yes | yes | yes | no |
+| Ask the user | no | no | yes | yes | yes | yes | no |
+| Subagents | no | yes | yes | yes | yes | yes | no |
+| Skills | through `read` | yes | yes | yes | yes | yes | no |
+| Fetch from the web | no | shell | yes | search by the provider | yes | yes | shell |
+| Language server | no | no | no | no | yes, 8 tools | no | no |
+| MCP client | yes | yes | yes | yes | yes | yes | no |
+| Scripts that call tools | yes | yes, off | yes | yes | no | no | no |
+
+"Optional" for pi: `grep`, `find` and `ls` exist and are off by default. For goose and pi
+the "no" for some rows means that an extension can add it.
+
+What this shows:
+
+- Everybody has read, write, edit and shell in some form. mini-swe-agent shows the lower
+  limit: one tool and a loop of about 200 lines.
+- Search is split. pi, goose and codex rely on `rg` in the shell. The others have tools,
+  which gives limits, `.gitignore` and permission without a question.
+- **Scripts that call tools** ("code mode") are the trend of 2026: four of these seven have
+  it. They need a JavaScript engine inside the harness, so it does not fit yach. The aim
+  behind it, keeping bulky results out of the context, is reached by limits and files.
+
+### The Rust ports of pi
+
+| | Lines of Rust | Crates in the lock file |
+|---|---|---|
+| qhkm/pi-rs (last commit March 2026) | 47,000 | no lock file |
+| xmonader/pirs | 92,000 | 442 |
+| nowa/ri | 114,000 | 221 |
+| Dicklesworthstone/pi_agent_rust | 1,740,000 | 824 |
+
+Lines include tests and generated code. None is something to build on: yach has 14,000
+lines and 16 crates. They are useful for cases to test. qhkm/pi-rs is the readable one, its
+file tools are 80 to 730 lines each.
+
+### Details worth copying
+
+| Topic | What they do | For yach |
+|---|---|---|
+| Output limit | pi and opencode: 2,000 lines or 50 KiB. crush: 30,000 characters. codex: 10,000 tokens. pi keeps the start of files and the end of commands, crush both ends. A note says how to get the rest. | 2,000 lines or 50 KiB |
+| Cut output | Saved to a file whose path is in the note (pi, opencode, goose, crush) | Same, in the state directory |
+| Edit | Exact text that must be there once. `\r\n`, BOM, typographic quotes and spaces at line ends are forgiven, in that order. | Same |
+| Failed edit | goose adds a similar place from the file, and the lines of the matches when there are several | Same: the next try costs less |
+| Two edits of one file | pi, opencode: a queue or lock for each file | Run them one after another |
+| Several calls at once | pi: at the same time, unless one of them says it must be alone | Later. In order at first. |
+| Long commands | opencode: 2 min, then background. crush: 60 s, then background. pi: no limit. | 2 min, then stopped, at first |
+| Bad arguments | opencode repairs them with the schema: `"20"` for 20, a list as a string, null for a missing field. crush repairs broken JSON and names of tools. | Both, see 4.3 |
+| Call written as text | crush finds an answer that is only a call in text, and asks again | Same: local models do this |
+| Loops | crush stops when more than 5 of the last 10 steps are the same call with the same result | Same |
+| Full context | pi keeps 16,384 tokens free and the last 20,000 as they are, the rest becomes a summary with fixed headings. opencode: 15% free, at least 16,000. | As pi, for windows that are large enough |
+| Secrets | opencode's search agent asks before reading `*.env` | Same, for all |
+| Tools by model | opencode gives GPT-5 `patch` and all others `edit` and `write` | `edit` and `write` for all |
+
+### Which edit format
+
+This is the choice with the most opinions and little data for our models:
+
+- Can Bölük's benchmark (16 models, 180 tasks, 3 runs) finds that codex's patch format is
+  the worst for nearly every model, and that lines marked with hashes are as good as or
+  better than exact replacement for most. No open Qwen model from the last year is in it.
+- nwyin's test has qwen3.5-397b: exact replacement 90, 85 and 85% (Python, TypeScript,
+  Rust), hashes 85, 85 and 90%. With 20 tasks each, one task is 5 points, so this is a tie.
+- In that test the forgiving match was never what made an edit succeed. Most failed edits
+  had line numbers in the text to find, or text that was not in the file.
+
+**Decision:** exact replacement. **Consequence:** `read` shows no line numbers inside the
+text, since models copy them into edits. The note at the end says which lines were shown.
+
+### Safety
+
+There are three schools:
+
+- **None, on purpose:** pi runs everything and tells the user to use a container. It only
+  asks once whether a project's own extensions may load.
+- **Ask:** opencode, crush, goose. Rules for each tool, with allow, ask and deny. crush
+  parses the command to know harmless ones, and its list shows how hard that is: `git diff
+  --ext-diff` runs a program, `git status` can too with a hostile configuration.
+- **Sandbox:** codex. macOS Seatbelt or Linux Landlock limit writing to the project and
+  block the network. It asks when a command needs more than that.
+
+A program that asks for everything trains people to say yes. A parser of shell commands is
+a security border made of string matching. **A sandbox plus asking for what leaves it is
+the better design**, and it is small on macOS (section 9).
+
+## 3. Tools
+
+### Layer 1: the core
+
+Names are short and the most common ones, since models know them. Wrong names from other
+harnesses (`bash`, `read_file`, `str_replace`) are mapped.
+
+| Tool | Arguments | Result | ACP kind | Permission |
+|---|---|---|---|---|
+| `read` | `path`, `offset?`, `limit?` | Text from that line. The list of names for a directory. | read | free in the project, ask outside and for `.env` |
+| `write` | `path`, `content` | "Created src/a.rs (12 lines)" | edit | ask, or free in mode `edit` |
+| `edit` | `path`, `edits: [{old, new}]`, all or none | "Changed 2 places in src/a.rs, lines 10 and 40" | edit | as `write` |
+| `shell` | `command`, `timeout?` (seconds) | Output of both streams in order, exit code | execute | ask, or free in the sandbox |
+
+Rules:
+
+- **read:** at most 2,000 lines or 50 KiB, the note gives the next `offset`. One line that
+  is longer is cut. Files that are not text give their size and type.
+- **write** makes directories. It writes a temporary file next to the real one and renames
+  it, keeps the mode, and follows a symbolic link to its target.
+- **edit** compares every `old` with the file as it was, not with the result of the edit
+  before. They must not overlap. Line ends and BOM of the file stay.
+- **write and edit** refuse if the file changed since the model last read it. This protects
+  what the user types in an editor at the same time. The error says to read it again.
+- **shell** starts a new process group each time in the project directory, without a
+  terminal and with stdin closed, so that a question for a password fails at once.
+  `PAGER=cat` and `GIT_TERMINAL_PROMPT=0` are set. What is left of its processes is stopped
+  when it ends. `process.rs` does this for a whole session already.
+- `edits` is a list, but one edit without a list is accepted too.
+
+### Layer 2: the next step up
+
+In the order of what they give for the work, by my judgement:
+
+| | What | Why | Size |
+|---|---|---|---|
+| 1 | `grep`, `find` | No question for a harmless search. Bounded results. They run `rg` if it is there, else `git grep` and `git ls-files`, else `grep -r` and `find`. | small |
+| 2 | `plan` | The interface shows plans already. Helps weaker models to stay on a long task. | small |
+| 3 | Skills | A list in the prompt and `read`: no tool needed. Shared with other agents. | small |
+| 4 | Commands from the configuration as tools | A tool without Rust and without a server | small |
+| 5 | MCP client over stdio | All other tools of the world. `rpc.rs` and `process.rs` are used again. | medium |
+| 6 | Background commands: `shell` with `background`, and `job` to read, wait and stop | Servers, watchers, long builds | medium |
+| 7 | `ask` | A question with choices. Needs a new event and a new dialog: **the first change in `ui`**. | medium |
+| 8 | Images in `read` | Screenshots, for models that can see. Base64 by hand is short. | small |
+| 9 | `agent` | A subagent with an empty context, for searches. Read-only at first. The local server may do one request at a time, so it saves context and not time. | medium |
+
+### Layer 3: probably not
+
+| | Why not |
+|---|---|
+| Web search and fetch | `curl` in the shell does the simple case. Search needs a service and a key: an MCP server is the place for it. |
+| Language server | Large. `cargo check` in the shell gives the same errors, a little later. |
+| Scripts that call tools | Needs a JavaScript engine |
+| A real terminal for the model | codex and crush have it. Rarely needed, much work. |
+| `apply_patch` | Only for GPT models |
+| Memory, schedules, artifacts, image generation | Not what yach is for |
+
+## 4. The machinery around them
+
+### 4.1 The loop
+
+One thread for each session:
+
+```
+prompt -> context -> model stream -> text and thought events
+                         |
+                         v  calls
+   repair -> check the schema -> permission -> run -> limit -> result in the context
+                         ^                                         |
+                         +------- waiting prompts are added -------+
+```
+
+- It ends when the model answers without a call, at a limit, on an error, or on a cancel.
+- **Steer** is easy here: a waiting prompt is added after the results of a step. It is the
+  same feature that goose and opencode needed methods of their own for.
+- **Every call gets a result**, also when cancelled, refused or lost in a crash. Model
+  servers refuse a history in which one is missing.
+- A turn stops after 100 steps, and sooner in a loop (same call and result 5 times in 10).
+- What an answer that was cut off has in it as calls is not run.
+
+### 4.2 The model
+
+**OpenAI chat completions with streaming**, since every local server has it: omlx, llama.cpp,
+vLLM, Ollama, LM Studio, and OpenRouter for hosted ones. Known differences between servers,
+from pi's list of switches:
+
+- how thoughts come (`reasoning_content`, `reasoning`, or `<think>` in the text) and are
+  turned on (`reasoning_effort`, `enable_thinking`, `chat_template_kwargs`);
+- `max_tokens` or `max_completion_tokens`;
+- whether usage comes while streaming, and needs `stream_options`;
+- whether results need the name of the tool, and whether thoughts have to be sent back.
+
+These are fields in the configuration with defaults that suit omlx, not names of servers in
+the code. Anthropic's API is a second format, later and only if wanted.
+
+**The start of the prompt never changes in a session:** the tools in a fixed order, the
+instructions, no time of day. The server's cache of the prompt depends on it, and on a local
+model this is the difference between an instant and many seconds for each step.
+
+### 4.3 Calls that are not right
+
+Local models make more of these mistakes, so this belongs to the first version:
+
+1. Text that is not JSON: close what is open, remove a comma at the end. Nothing else.
+2. A wrong name: other case, or a known name from another harness.
+3. A wrong type, only where the schema leaves one reading: `"20"` for a number, a list as a
+   string, one thing for a list, null for something optional.
+4. Still wrong: an error for the model that says which field and what was expected.
+5. An answer that is only a call in the text: say that nothing ran. Once in a turn.
+
+A repair is **before** the permission question, and the user sees what will run. **A
+command or a path is never repaired.**
+
+### 4.4 Context
+
+- The size of the context comes from the server's usage, plus an estimate for what is new.
+- Above the limit (window minus 16,384 tokens, or minus a quarter for small windows): first
+  old results of tools are replaced by one line, then a summary replaces all but the last
+  20,000 tokens. Never between a call and its result.
+- Instructions are never part of a summary. `/compact` does it at any time.
+- If the server says that the context is too long: once more after compacting, then an error.
+
+### 4.5 Permissions and sandbox
+
+Four modes, offered as a `SessionOption` of the category `mode`, which the status line shows
+and changes already:
+
+| Mode | read, search | write, edit | shell |
+|---|---|---|---|
+| `plan` | free | refused | in the sandbox, nothing can be written |
+| `ask` (default) | free | ask | ask |
+| `edit` | free | free in the project | free in the sandbox, ask to leave it |
+| `all` | free | free | free, no sandbox. Said clearly on the screen. |
+
+- "Free" is for paths in the project, after links and `..` are resolved.
+- `.git` and yach's own files cannot be written by tools in mode `edit`: a hook in `.git`
+  runs code later, outside of any sandbox. So a commit asks.
+- "Always" is for a session, and for the first words of a command: `cargo test`, not `cargo`.
+  It is never offered for a command with `;`, `|`, `&`, `$(`, `` ` ``, `>` or a new line.
+- Without a sandbox (Linux before Landlock is there) mode `edit` asks for every command.
+- **Project files that run something** (commands, MCP servers) load only after the user has
+  trusted the directory. `AGENTS.md` loads always, as in all of them.
+
+This is a border against accidents. It limits a model that is misled by a text in a file, but
+reading is not limited, so with the network allowed it can still send files away.
+
+### 4.6 Sessions
+
+One file for each session with one JSON object on a line, only ever appended to: `meta`,
+`message`, `call`, `result`, `summary`. A line that is cut off by a crash is ignored, and a
+call without a result gets one that says so. Loading sends the usual events, so
+`/sessions` and `--resume` work as they are. Mode 0600, as the log.
+
+## 5. How a new tool is made
+
+**First that fits:**
+
+| | When | What to write | Standard |
+|---|---|---|---|
+| A | A program does it already | `SKILL.md` that says when and how to use it | [Agent Skills](https://agentskills.io/specification) |
+| B | A command with checked arguments, or without a question each time | An entry in the configuration | JSON Schema |
+| C | It keeps a state or a connection, or others have made it | An MCP server, in any language | [MCP](https://modelcontextprotocol.io/specification/2026-07-28) |
+| D | It needs the loop, the context, or yach's interface | Rust | the trait below |
+
+**A. Skills.** Directories `.agents/skills/` in the project and in the home directory, as
+the guide for clients recommends. The name, description and path of each are in the prompt,
+and the model reads the file with `read`. No YAML crate: only `name` and `description` are
+needed, and the guide asks for forgiving parsers anyway. Lines `key: value`, with quotes and
+`>` or `|` blocks. A skill that cannot be read is skipped with a warning.
+
+**B. Commands.** In `config.json`, or `.agents/yach.json` of a trusted project:
+
+```json
+"tools": {
+  "issue": {
+    "description": "Show an issue of this project by its number",
+    "input": {
+      "type": "object",
+      "properties": { "number": { "type": "integer" } },
+      "required": ["number"]
+    },
+    "command": ["gh", "issue", "view", "{number}"],
+    "kind": "fetch",
+    "ask": false
+  }
+}
+```
+
+A list and not a line for a shell, so an argument is never more than one word. All of the
+arguments are on stdin as JSON too. A value that starts with `-` is refused for `{…}`, unless
+the entry has `--` before it. crush and gemini-cli have something similar, and there is no
+standard for it. The schema and the names of the fields are those of MCP, so moving to a
+server later is easy.
+
+**C. MCP.** `mcpServers` in the form that all clients share (`command`, `args`, `env`). Tools
+are named `mcp__server__tool`. They always ask, unless allowed by name: what a server says
+about its own tools is only a hint. Output goes through the same limits.
+
+The protocol **changed a lot on 2026-07-28**: no handshake and no session, the version is in
+every request, a server never sends requests, and Roots, Sampling and Logging are deprecated.
+So:
+
+- Support both. Most servers will speak the older one (2025-11-25 and before) for a long time.
+- The specification says to try `server/discover` first and fall back. pi does it the other
+  way round: `initialize` first, because older Python servers stop answering after a request
+  they do not know. **Do as pi**, with a field in the configuration for the new one only.
+- Tools only: no resources, prompts, Sampling or Roots. A result `input_required` becomes an
+  error, until `ask` is there.
+- With more than about 20 tools their schemas fill a small context. Others load them on
+  demand through a search. First version: a field for the tools to use, and a warning with
+  the estimated tokens.
+
+**D. Built in.**
+
+```rust
+pub trait Tool: Send + Sync {
+    fn spec(&self) -> &Spec;                       // name, description, JSON Schema, kind
+    /// What it would do, for the question and the title. No side effects.
+    fn plan(&self, args: &Value, at: &Place) -> Result<Intent, ToolError>;
+    /// Do it. Looks at `job.cancelled()` and sends output while it runs.
+    fn run(&self, args: &Value, job: &Job) -> Result<Output, ToolError>;
+}
+```
+
+- `Intent` has the title, places, diffs, and what it needs: `Read(path)`, `Write(path)`,
+  `Run(command)`, `Other`. **Only the loop decides about permission**, never the tool.
+- `Output` has the text for the model, and content for the interface (diffs) apart from it.
+- `ToolError` is text for the model, and says what to do next.
+- Commands from the configuration and MCP tools implement it too: three real users of the
+  trait, as the rule about abstractions wants.
+- The schema is a JSON text in the source, checked by a test. No derive.
+
+Checklist for a built-in tool: description of at most three sentences; the schema refuses
+unknown fields; limits; cancel within a second; a test for each error that a model can cause;
+a row in section 3; the size of all specs in tokens has a limit in a test (H12).
+
+## 6. Where it goes
+
+```
+backend/
+  harness/
+    mod.rs        Backend: commands in, events out
+    turn.rs       the loop
+    context.rs    messages, estimate, compaction, prompt
+    session.rs    the file of a session
+    permission.rs modes, rules, what "always" covers
+    repair.rs     bad calls
+    prompt.md     the instructions
+    model/
+      http.rs     request and stream (curl)
+      chat.rs     OpenAI chat completions
+    tools/
+      mod.rs      Tool, registry, limits
+      read.rs write.rs edit.rs shell.rs search.rs plan.rs
+      command.rs  from the configuration
+      mcp.rs      MCP servers
+sandbox.rs        the profile for Seatbelt, later Landlock through sys.rs
+```
+
+`harness` does not know `acp`, and the other way round. `tests/architecture.rs` checks this.
+`serde_json` is allowed in `backend` already. `ui/diff.rs` makes diffs for the screen. The
+harness only sends old and new text, as goose does.
+
+**Used again as it is:** `Backend`, the events, `process.rs` (stopping everything a command
+started), `rpc.rs` (framing for MCP), `config.rs`, the contract tests, `examples/demo.rs`.
+
+**Estimate:** 4,500 to 6,000 lines with tests for steps 1 to 4, against 14,000 now. This is
+a guess from the sizes above. pi's file
+and shell tools with their helpers are about 4,000 lines of TypeScript, its loop 950.
+
+## 7. Steps
+
+Each is usable at its end, and has its exit condition.
+
+**Step 0. Try the model.** A small example program, not part of yach: one request with four
+tools to the local server, raw stream recorded as a fixture. Exit: we know how omlx streams
+thoughts, calls and usage, and what Qwen gets wrong. *Everything after this depends on it.*
+
+**Step 1. Loop, `read` and `shell`.** `http.rs`, `chat.rs`, loop, repair, limits, modes `ask` and
+`all`, `AGENTS.md`. Started with `yach --agent yach`. Exit: contract tests pass with a
+scripted model server. A question about this repository is answered with the local model.
+
+**Step 2. `write` and `edit`, sessions.** Exit: a small bug in a scratch copy of yach is fixed and
+tested by the local model. Killed in the middle, the session loads and goes on.
+
+**Step 3. Sandbox and modes** for macOS: `plan` and `edit`. Exit: `cargo test` runs without a
+question, and cannot write outside of the project.
+
+**Step 4. Context.** Compaction, `/compact`, loop detection. Exit: a task that needs three times
+the window ends well. *From here it can be used for daily work.*
+
+**Step 5. Layer 2, first half:** `grep`, `find`, `plan`, skills, commands from the configuration.
+
+**Step 6. MCP** over stdio, both versions. Exit: works with a server of each version, and with
+one that hangs, floods or dies.
+
+**Step 7. Layer 2, second half:** background commands, `ask`, images, `agent`, Landlock. Each on
+its own, when missed in daily use.
+
+### Requirements
+
+| ID | Requirement | Check |
+|---|---|---|
+| H1 | No change in `ui` or `model` up to step 6. | `git diff` over the milestones |
+| H2 | Every call in the history has exactly one result, whatever happens. | random test: cancel, crash, refusal and bad calls at every step |
+| H3 | Cancel ends the turn within 1 s, and no process of a command is left. | test with a command that ignores `SIGTERM` |
+| H4 | A tool that needs permission does nothing before the answer. Not by a repair, a link, `..`, or a second call in the same step. | tests for each |
+| H5 | In the sandbox nothing is written outside of the project and the temporary directory, and `.git` stays as it is. | test on macOS that tries 10 ways |
+| H6 | `edit` changes nothing but the places it names: line ends, BOM, mode and the last newline stay. | random test against a simple reference |
+| H7 | A file that changed after it was read is not overwritten. | test |
+| H8 | Any bytes from the model or a tool give an error for the model or the user, never a panic or endless memory. | random bytes at the stream, the arguments and the output |
+| H9 | A result is at most 50 KiB in the context, and all of it is in a file. | test with 100 MB of output |
+| H10 | The key of a server is never in arguments of a process, the log, the session or the environment of a tool. | test that looks for it |
+| H11 | The start of the request stays the same bytes for the whole session. | test that compares requests |
+| H12 | Tools and instructions of layer 1 are at most 1,500 tokens (estimated as bytes / 4). | test |
+| H13 | A project that is not trusted starts nothing by itself. | test |
+| H14 | A session loads after a crash at any byte of its file. | test that cuts the file at every byte |
+
+## 8. Decisions for the owner
+
+| | Question | Recommendation | Instead |
+|---|---|---|---|
+| 1 | HTTPS for hosted models | **Run `curl`.** No crate, and proxies, certificates and HTTP/2 come with it. It was tried (section 9). The cost: a program that must be there, and one process for each request. | `ureq` with rustls: 20 crates. `rustls` alone: 12, and HTTP by hand. |
+| 2 | Local server | **The same `curl`**, so that there is one way | HTTP over `std::net` by hand, as DESIGN.md section 7 says: about 300 lines by my estimate, only without TLS |
+| 3 | Search in layer 2 | **Run `rg`**, else `git grep` | crates `grep` and `ignore`: 33 |
+| 4 | First to be safe | **Sandbox on macOS, questions on Linux** until Landlock | Questions everywhere, simpler and more annoying |
+| 5 | Default mode | **`ask`** | `edit`, once the sandbox has proved itself |
+| 6 | Order | **Steps 0 to 4 before MCP.** goose keeps working all the time. | MCP first is of no use without a loop: with goose the servers are goose's |
+
+Crate counts are from `cargo tree -e normal` on 2026-12-23, on macOS.
+
+## 9. What was tried
+
+On macOS 15, on 2026-12-22 and 23, by hand and once. These are not tests.
+
+**`curl` as the client.** Against a small server that sends an event every 0.3 s:
+
+- With `-N` each event arrived when it was sent. A request of 300 kB was no problem.
+- The key was given on stdin as a configuration (`-K -`) and was not in the list of
+  processes. The body was in a file, which has to have mode 0600 and be removed.
+- `-w` gives the status at the end. `--fail-with-body` should give the text of an error.
+- Not tried: an answer with an error, a hosted server, a slow or broken connection, stopping in the middle.
+
+**`sandbox-exec`** with a profile of one line, which allows everything but the network and
+writing outside of the project and the temporary directories:
+
+- Unit tests of yach were built and passed in it (118), without the network.
+- Writing to the home directory and connecting to a server failed, as they should.
+- With one more rule `git commit` could not write to `.git`.
+- It adds about 10 ms to a command.
+- Known limits: Apple calls the program deprecated, though codex builds on the same thing.
+  A sandbox cannot start in another one, so programs that use one themselves fail.
+  `cargo` has to write to `~/.cargo` to fetch crates, so a new dependency asks.
+- Not tried: the tests that need tmux, and other languages.
+
+**Not tried:** any request to the local model. That is step 0.
+
+## 10. Sources
+
+| Program | Commit | Read |
+|---|---|---|
+| [pi](https://github.com/earendil-works/pi) | 2411087 | tools, loop, prompt, MCP, code mode, safety, switches for servers |
+| [opencode](https://github.com/anomalyco/opencode) | 176e95d3 | tools, repair, permissions, compaction |
+| [goose](https://github.com/aaif-goose/goose) | 2c15ebd | `developer` tools, extensions, large results |
+| [codex](https://github.com/openai/codex) | 254fb63 | tool trait, shell, patch format, sandbox, command rules |
+| [crush](https://github.com/charmbracelet/crush) | 77c07a8 | tools, commands as tools, repair, loops, safe commands |
+| [gemini-cli](https://github.com/google-gemini/gemini-cli) | 2c4e541 | list of tools, tools from commands |
+| [mini-swe-agent](https://github.com/SWE-agent/mini-swe-agent) | eea7bc9 | all |
+
+The larger ones were read in part: the tools and what is around them, not all of the code.
+Aider was only looked at, it edits through text formats and has no tool calls of this kind.
+Claude Code is not here, since its source is not public.
+
+- MCP: [changes of 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog),
+  [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio),
+  [tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
+- Agent Skills: [format](https://agentskills.io/specification), and the guide for clients in
+  [its repository](https://github.com/agentskills/agentskills)
+- Edit formats: [Bölük](https://stencil.so/blog/the-harness-problem),
+  [nwyin](https://dev.to/nwyin/hashline-vs-replace-does-the-edit-format-matter-15n2)
+- Ports: [pi-rs](https://github.com/qhkm/pi-rs), [pirs](https://github.com/xmonader/pirs),
+  [ri](https://github.com/nowa/ri),
+  [pi_agent_rust](https://github.com/Dicklesworthstone/pi_agent_rust)

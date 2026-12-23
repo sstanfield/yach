@@ -633,7 +633,8 @@ and pins the exact commits.
 **Known future cost.** Hosted model APIs and remote MCP servers need HTTPS, and
 TLS is not something to write ourselves. That will be the largest dependency
 decision in the project. It can wait: a first built-in harness can talk to a
-local model server over plain HTTP using `std::net`.
+local model server over plain HTTP using `std::net`. [HARNESS.md](HARNESS.md) proposes
+running `curl` for both, which is not decided yet.
 
 Rules for adding a dependency are in `AGENTS.md`.
 
@@ -777,7 +778,8 @@ configured.
 
 ### Later
 
-Each gets its own design first.
+Each gets its own design first. The plan for 6 and 7, with a survey of what other
+harnesses do, is in [HARNESS.md](HARNESS.md).
 
 - **5. ACP v2**, once goose supports it or v2 leaves preview.
 - **6. MCP client** over stdio, on the same `rpc` and `process` code. Before
