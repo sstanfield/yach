@@ -1,22 +1,34 @@
 //! Connects an agent with the outside.
 
-use std::io;
-use std::path::Path;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Mutex, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::backend::{Backend, EventSink};
-use crate::model::state::{Level, State};
-use crate::model::{AgentEvent, Command};
+use crate::backend::{Backend, BackendError, EventSink};
+use crate::config;
+use crate::log::{self, Log};
+use crate::model::state::{Kind, Level, Open, Phase, State};
+use crate::model::{
+    AgentEvent, CloseReason, Command, Request, SessionId, SessionOption, SessionSummary,
+};
 use crate::sys;
 use crate::ui::clipboard::Copy;
 use crate::ui::editor::{EditorBox, Parts};
+use crate::ui::picker::{Item, Picker};
+use crate::ui::sanitize::SafeText;
 use crate::ui::terminal::{self, Input, Terminal};
-use crate::ui::{Action, Ui};
+use crate::ui::{Action, Ui, duration};
 
+mod commands;
+mod export;
 pub mod print;
+
+use commands::Own;
 
 /// Events that may wait. A fast agent has to wait for the screen, not fill memory.
 const QUEUE: usize = 1024;
@@ -30,81 +42,91 @@ const WORK: Duration = Duration::from_millis(8);
 /// How long the agent has to clean up.
 const GRACE: Duration = Duration::from_secs(3);
 
+/// Starts the agent, also again after it ended. The error is for the user.
+pub type Start = Box<dyn FnMut(EventSink) -> Result<Box<dyn Backend>, String>>;
+
+/// How to run the interface.
+#[derive(Debug, Default)]
+pub struct Options {
+    /// The directory to work in.
+    pub cwd: PathBuf,
+    /// Load this session and do not start a new one.
+    pub resume: Option<SessionId>,
+    /// Where the history, the log and rescued transcripts go. `None` keeps nothing.
+    pub state_dir: Option<PathBuf>,
+    /// The command of the agent if it is not the default one, for the exit summary.
+    pub agent: Vec<String>,
+}
+
 /// What wakes the main thread.
 enum Wake {
-    Agent(AgentEvent),
+    /// From the agent with this number.
+    Agent(u64, AgentEvent),
     /// `None` when the terminal is gone.
     Input(Option<Input>),
     Signal(u8),
 }
 
-/// Run the user interface until the user quits. Start makes the agent. The error is
-/// a message for the user.
-pub fn run(
-    start: impl FnOnce(EventSink) -> Result<Box<dyn Backend>, String>,
-    cwd: &Path,
-) -> Result<(), String> {
+/// Run the user interface until the user quits. The error is a message for the user.
+pub fn run(start: Start, options: Options) -> Result<(), String> {
     if let Some(why) = terminal::missing() {
         return Err(format!(
             "{why}. For one answer without the interface use yach --print"
         ));
     }
     keep_panic_message();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_inside(start, cwd)));
-    // The terminal is normal again here.
-    let message = PANIC.lock().unwrap_or_else(PoisonError::into_inner).take();
-    match (result, message) {
-        (Ok(result), None) => result,
-        (Ok(Err(err)), Some(_)) => Err(err),
-        (_, message) => Err(format!(
-            "internal error, please report it: {}",
-            message.unwrap_or_default()
-        )),
-    }
-}
-
-/// What a panic said. The screen is the wrong place while the interface runs.
-static PANIC: Mutex<Option<String>> = Mutex::new(None);
-
-fn keep_panic_message() {
-    std::panic::set_hook(Box::new(|info| {
-        let mut message = PANIC.lock().unwrap_or_else(PoisonError::into_inner);
-        // The first one is the cause.
-        message.get_or_insert_with(|| info.to_string());
-    }));
-}
-
-fn run_inside(
-    start: impl FnOnce(EventSink) -> Result<Box<dyn Backend>, String>,
-    cwd: &Path,
-) -> Result<(), String> {
     let (sender, events) = mpsc::sync_channel(QUEUE);
-    let to_agent = sender.clone();
-    let sink = Box::new(move |event| drop(to_agent.send(Wake::Agent(event))));
+    let mut agents = Agents {
+        start,
+        events: sender.clone(),
+        number: 0,
+        current: None,
+        stopping: Vec::new(),
+    };
     // Before the terminal changes, so that its error can be read.
-    let backend = start(sink)?;
+    agents.start()?;
     let terminal = watch_signals(sender.clone())
         .and_then(|()| Terminal::start(move |input| drop(sender.send(Wake::Input(input)))));
     let terminal = match terminal {
         Ok(terminal) => terminal,
         Err(err) => {
             drop(events);
-            backend.shutdown(GRACE);
+            agents.stop_all();
             return Err(format!("cannot use the terminal: {err}"));
         }
     };
+    let mut parts = Parts::default();
+    let (log, warnings) = open_files(options.state_dir.as_deref(), &mut parts);
+    let mut state = State::new(options.cwd.clone());
+    if let Some(id) = options.resume.clone() {
+        state.want(Open::Load(id, options.cwd.clone(), None));
+    }
+    for warning in warnings {
+        state.notice(Level::Error, &warning);
+    }
     let mut app = App {
         events,
-        state: State::new(cwd.to_path_buf()),
+        state,
         ui: Ui::new(terminal::look()),
         terminal,
-        backend,
+        agents,
+        log,
+        list: None,
+        give_back: false,
+        quit: false,
+        saved: None,
     };
-    let ended = app.run();
+    app.log.line("started");
+    let started = Instant::now();
+    let ended = panic::catch_unwind(AssertUnwindSafe(|| app.run(&mut parts)));
+
     let App {
         events,
         terminal,
-        backend,
+        state,
+        mut agents,
+        mut log,
+        saved,
         ..
     } = app;
     // In this order: the input thread may wait for a place in the queue, and the
@@ -112,8 +134,66 @@ fn run_inside(
     // agent cleans up.
     drop(events);
     drop(terminal);
-    backend.shutdown(GRACE);
-    ended.map_err(|err| format!("cannot write to the terminal: {err}"))
+    let message = PANIC.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let was_asked = matches!(ended, Ok(Ok(End::Quit))) && message.is_none();
+    // After a panic the state may be odd, that must not end in another one.
+    let summary = panic::catch_unwind(AssertUnwindSafe(|| {
+        let is_new = saved != Some(progress(&state));
+        let rescue = (!was_asked && is_new).then_some(options.state_dir.as_deref());
+        summary(&state, started.elapsed(), &options, rescue.flatten())
+    }));
+    // Nothing to do when stdout is gone.
+    let _ = io::stdout().write_all(summary.unwrap_or_default().as_bytes());
+    agents.stop_all();
+    log.line("ended");
+
+    let error = match ended {
+        Ok(Ok(_)) => None,
+        Ok(Err(err)) => Some(format!("cannot write to the terminal: {err}")),
+        Err(_) => Some(String::new()),
+    };
+    match (error, message) {
+        (None, None) => Ok(()),
+        (Some(error), None) if !error.is_empty() => Err(error),
+        (_, message) => {
+            let message = message.unwrap_or_default();
+            log.line(&format!("panic: {message}"));
+            Err(format!("internal error, please report it: {message}"))
+        }
+    }
+}
+
+/// What a panic said. The screen is the wrong place while the interface runs.
+static PANIC: Mutex<Option<String>> = Mutex::new(None);
+
+fn keep_panic_message() {
+    panic::set_hook(Box::new(|info| {
+        let mut message = PANIC.lock().unwrap_or_else(PoisonError::into_inner);
+        // The first one is the cause.
+        message.get_or_insert_with(|| info.to_string());
+    }));
+}
+
+/// The log and the history. What does not work is said, but it is no reason not to
+/// run.
+fn open_files(dir: Option<&Path>, parts: &mut Parts) -> (Log, Vec<String>) {
+    let Some(dir) = dir else {
+        return (Log::default(), Vec::new());
+    };
+    let mut warnings = Vec::new();
+    if let Err(err) = config::make_private_dir(dir) {
+        let dir = dir.display();
+        warnings.push(format!("no history and no log, cannot make {dir}: {err}"));
+        return (Log::default(), warnings);
+    }
+    if let Err(err) = parts.use_file(&dir.join("history")) {
+        warnings.push(format!("cannot use {}/history: {err}", dir.display()));
+    }
+    let log = Log::open(dir).unwrap_or_else(|err| {
+        warnings.push(format!("cannot use {}/log: {err}", dir.display()));
+        Log::default()
+    });
+    (log, warnings)
 }
 
 fn watch_signals(sender: SyncSender<Wake>) -> io::Result<()> {
@@ -130,24 +210,104 @@ fn watch_signals(sender: SyncSender<Wake>) -> io::Result<()> {
     Ok(())
 }
 
-/// The order of the fields matters after a panic, see the end of [`run_inside`].
+/// The agent that runs, and those before it that have not ended yet.
+struct Agents {
+    start: Start,
+    events: SyncSender<Wake>,
+    /// Counts the agents, so that nobody listens to an old one.
+    number: u64,
+    current: Option<Box<dyn Backend>>,
+    stopping: Vec<JoinHandle<()>>,
+}
+
+impl Agents {
+    /// Start an agent, in place of the one that runs.
+    fn start(&mut self) -> Result<(), String> {
+        self.stop();
+        self.number += 1;
+        let (number, events) = (self.number, self.events.clone());
+        let sink = Box::new(move |event| drop(events.send(Wake::Agent(number, event))));
+        self.current = Some((self.start)(sink)?);
+        Ok(())
+    }
+
+    /// Stop the agent without waiting for it.
+    fn stop(&mut self) {
+        self.stopping.retain(|thread| !thread.is_finished());
+        if let Some(backend) = self.current.take() {
+            let stop = move || backend.shutdown(GRACE);
+            self.stopping.push(thread::spawn(stop));
+        }
+    }
+
+    /// Stop everything and wait until it is gone.
+    fn stop_all(&mut self) {
+        self.stop();
+        for thread in self.stopping.drain(..) {
+            let _ = thread.join();
+        }
+    }
+
+    fn submit(&mut self, command: Command) -> Result<(), BackendError> {
+        match &mut self.current {
+            Some(backend) => backend.submit(command),
+            None => Err(BackendError::Closed),
+        }
+    }
+}
+
+/// Why the event loop ended.
+enum End {
+    Quit,
+    /// By a signal, or the terminal is gone.
+    Outside,
+}
+
+/// What the list on the screen is about.
+enum List {
+    Sessions(Vec<SessionSummary>),
+    /// The sessions are not here yet.
+    NoSessions,
+    Options(Vec<SessionOption>),
+    Choices(SessionOption),
+    /// Whether to overwrite this file.
+    Overwrite(PathBuf),
+}
+
+/// How much there is to save.
+type Progress = (u32, usize, u64);
+
+fn progress(state: &State) -> Progress {
+    (state.epoch, state.blocks.len(), state.lines)
+}
+
 struct App {
     events: Receiver<Wake>,
     state: State,
     ui: Ui,
     terminal: Terminal,
-    backend: Box<dyn Backend>,
+    agents: Agents,
+    log: Log,
+    list: Option<List>,
+    /// The prompts that wait go back to the editor.
+    give_back: bool,
+    quit: bool,
+    /// How much was in the transcript when it was saved.
+    saved: Option<Progress>,
 }
 
 impl App {
-    fn run(&mut self) -> io::Result<()> {
-        let mut parts = Parts::default();
-        let mut editor = EditorBox::new(&mut parts, "> ")?;
+    fn run(&mut self, parts: &mut Parts) -> io::Result<End> {
+        let mut editor = EditorBox::new(parts, "> ")?;
         let mut size = self.terminal.size();
         let mut last_frame: Option<Instant> = None;
         let mut dirty = true;
         loop {
             let now = Instant::now();
+            if self.state.ignores_cancel(now) {
+                let text = "the agent does not stop, /restart kills it";
+                self.state.notice(Level::Error, text);
+            }
             // A frame now, or as soon as the last one is old enough.
             let rest = last_frame.map_or(Duration::ZERO, |last| {
                 (last + FRAME).saturating_duration_since(now)
@@ -173,56 +333,55 @@ impl App {
             let mut next = match first {
                 Ok(wake) => Some(wake),
                 Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(RecvTimeoutError::Disconnected) => return Ok(End::Outside),
             };
             let begin = Instant::now();
             while let Some(wake) = next {
                 let now = Instant::now();
                 match wake {
-                    Wake::Agent(event) => {
-                        self.state.apply(event, now);
-                        self.send_next(now);
+                    Wake::Agent(number, event) if number == self.agents.number => {
+                        self.agent_event(event, now);
                     }
+                    Wake::Agent(..) => {}
                     Wake::Signal(signal) if i32::from(signal) == sys::SIGWINCH => {
                         size = self.terminal.size();
                         // Also if it is the same: it may have been another one
                         // for a moment, and the terminal cut off what did not fit.
                         self.ui.redraw();
                     }
-                    Wake::Signal(_) | Wake::Input(None) => return Ok(()),
+                    Wake::Signal(signal) => {
+                        self.log.line(&format!("signal {signal}"));
+                        return Ok(End::Outside);
+                    }
+                    Wake::Input(None) => return Ok(End::Outside),
                     Wake::Input(Some(input)) => {
                         for (event, more) in Ui::input(input) {
                             let action =
                                 self.ui.event(event, more, &self.state, &mut editor, now)?;
-                            match action {
-                                None => {}
-                                Some(Action::Quit) => return Ok(()),
-                                Some(Action::Submit(text)) => {
-                                    drop(editor);
-                                    parts.remember(&text);
-                                    editor = EditorBox::new(&mut parts, "> ")?;
-                                    self.state.queue.push_back(text);
-                                    self.send_next(now);
+                            let used = matches!(action, Some(Action::Submit(_)));
+                            if used || action == Some(Action::ClearPrompt) {
+                                drop(editor);
+                                if let Some(Action::Submit(text)) = &action {
+                                    parts.remember(text);
                                 }
-                                Some(Action::ClearPrompt) => {
-                                    drop(editor);
-                                    editor = EditorBox::new(&mut parts, "> ")?;
-                                }
-                                Some(Action::Cancel) => {
-                                    if let Some(command) = self.state.cancel() {
-                                        self.submit(command);
-                                    }
-                                    // They were meant to follow an answer.
-                                    for text in self.state.queue.drain(..) {
-                                        if !editor.is_empty() {
-                                            editor.paste("\n")?;
-                                        }
-                                        editor.paste(&text)?;
-                                    }
-                                }
-                                Some(action) => self.act(action, now)?,
+                                editor = EditorBox::new(parts, "> ")?;
+                            }
+                            if let Some(action) = action {
+                                self.act(action, now)?;
+                            }
+                            if self.quit {
+                                return Ok(End::Quit);
                             }
                         }
+                    }
+                }
+                if std::mem::take(&mut self.give_back) {
+                    // They were meant to follow something that did not happen.
+                    for text in self.state.queue.drain(..) {
+                        if !editor.is_empty() {
+                            editor.paste("\n")?;
+                        }
+                        editor.paste(&text)?;
                     }
                 }
                 next = if begin.elapsed() < WORK {
@@ -234,22 +393,61 @@ impl App {
         }
     }
 
-    /// The actions that do not change the editor.
+    fn agent_event(&mut self, event: AgentEvent, now: Instant) {
+        match &event {
+            AgentEvent::Log(text) => self.log.line(text),
+            AgentEvent::Ready { agent, .. } => {
+                let version = agent.version.as_deref().unwrap_or("without a version");
+                self.log.line(&format!("agent {} {version}", agent.name));
+            }
+            AgentEvent::Closed(CloseReason::Failed { message, .. }) => {
+                self.log.line(&format!("agent failed: {message}"));
+            }
+            AgentEvent::Failed { request, message } => {
+                self.log.line(message);
+                if *request == Request::ListSessions && self.waits_for_sessions() {
+                    self.ui.stop_picking();
+                }
+            }
+            AgentEvent::Sessions(sessions) if self.waits_for_sessions() => {
+                self.show_sessions(sessions.clone());
+            }
+            _ => {}
+        }
+        let is_closed = matches!(event, AgentEvent::Closed(_));
+        let is_failure = matches!(event, AgentEvent::Failed { .. });
+        self.state.apply(event, now);
+        if is_closed {
+            let text = "Enter starts the agent again. What you typed is kept.";
+            self.state.notice(Level::Info, text);
+            self.give_back = true;
+        }
+        self.send_next(now);
+        // Without a session they would wait forever.
+        self.give_back |= is_failure && self.state.is_without_session();
+    }
+
     fn act(&mut self, action: Action, now: Instant) -> io::Result<()> {
         match action {
+            Action::Submit(text) => match commands::parse(&text) {
+                Some(Ok(own)) => self.own(own, now)?,
+                Some(Err(why)) => self.ui.say(why, now),
+                None => self.prompt(text, now),
+            },
+            Action::Cancel => {
+                if let Some(command) = self.state.cancel(now) {
+                    self.submit(command, now);
+                }
+                self.give_back = true;
+            }
             Action::Answer(answer) => {
                 if let Some(command) = self.state.answer(answer) {
-                    self.submit(command);
+                    self.submit(command, now);
                 }
             }
-            Action::Copy(text) => {
-                let copy = Copy::new(&text);
-                if let Some(sequence) = &copy.sequence {
-                    self.terminal.write(sequence)?;
-                }
-                copy.run_program(text);
-                self.ui.say(copy.message, now);
-            }
+            Action::Picked(index) => self.picked(index, now),
+            Action::Restart => self.restart(now),
+            Action::Copy(text) => self.copy(text, now)?,
             Action::ToggleMouse => {
                 let on = !self.terminal.has_mouse();
                 self.terminal.set_mouse(on)?;
@@ -260,32 +458,412 @@ impl App {
             }
             Action::UseKitty => self.terminal.use_kitty()?,
             Action::Redraw => self.ui.redraw(),
-            // The event loop has done these.
-            Action::Quit | Action::Submit(_) | Action::ClearPrompt | Action::Cancel => {}
+            Action::Quit => self.quit = true,
+            // The event loop has a new editor.
+            Action::ClearPrompt => {}
         }
         Ok(())
     }
 
-    /// Start a session when the agent is ready, and send the next prompt when it is
-    /// free.
-    fn send_next(&mut self, now: Instant) {
-        if self.state.needs_session() {
-            let cwd = self.state.cwd.clone();
-            self.submit(Command::NewSession { cwd });
+    fn prompt(&mut self, text: String, now: Instant) {
+        self.state.queue.push_back(text);
+        if matches!(self.state.phase, Phase::Closed(_)) {
+            self.restart(now);
+        } else if self.state.is_without_session() {
+            // Perhaps it works now, the user may have signed in.
+            self.state.want(Open::Resume);
         }
-        if let Some(command) = self.state.next_prompt(now) {
-            self.submit(command);
+        self.send_next(now);
+    }
+
+    fn own(&mut self, own: Own, now: Instant) -> io::Result<()> {
+        match own {
+            Own::Help => {
+                let help = commands::help(&self.state);
+                self.state.notice(Level::Info, &help);
+            }
+            Own::Quit => self.quit = true,
+            Own::New => self.open(Open::New, now),
+            Own::Sessions { all } => {
+                let cwd = (!all).then(|| self.state.cwd.clone());
+                if self.submit(Command::ListSessions { cwd }, now) {
+                    self.show("Sessions, loading them", Vec::new(), 0, List::NoSessions);
+                }
+            }
+            Own::Option(category, value) => self.option(category, value, now),
+            Own::Options => {
+                let options = self.state.options.clone();
+                if options.is_empty() {
+                    self.ui.say("the agent has no settings", now);
+                    return Ok(());
+                }
+                let items = options.iter().map(|option| {
+                    let current = option.choices.iter().find(|c| c.value == option.current);
+                    item(&option.name, current.map_or(&option.current, |c| &c.name))
+                });
+                self.show("Settings", items.collect(), 0, List::Options(options));
+            }
+            Own::Copy { code } => {
+                let text = if code {
+                    export::last_code(&self.state)
+                } else {
+                    export::last_answer(&self.state)
+                };
+                match text {
+                    Some(text) => self.copy(text, now)?,
+                    None if code => self.ui.say("there is no code block", now),
+                    None => self.ui.say("there is no answer", now),
+                }
+            }
+            Own::Save(name) => {
+                let path = self.save_path(name);
+                self.save(path, false, now);
+            }
+            Own::Restart => self.restart(now),
+        }
+        Ok(())
+    }
+
+    /// Change to another session.
+    fn open(&mut self, open: Open, now: Instant) {
+        if self.state.turn.is_some() {
+            self.ui
+                .say("the agent is working, stop it first with Ctrl-C", now);
+        } else if matches!(self.state.phase, Phase::Closed(_)) {
+            self.restart(now);
+            self.state.want(open);
+        } else {
+            self.state.want(open);
+            self.send_next(now);
         }
     }
 
-    fn submit(&mut self, command: Command) {
-        let is_prompt = matches!(command, Command::Prompt { .. });
-        if let Err(err) = self.backend.submit(command) {
-            if is_prompt {
-                self.state.turn = None;
-            }
-            self.state.notice(Level::Error, &err.to_string());
+    fn restart(&mut self, now: Instant) {
+        self.log.line("starting the agent again");
+        // The new one decides, the old one may still say something.
+        self.state.restarted(now);
+        if let Err(why) = self.agents.start() {
+            self.log.line(&why);
+            let reason = CloseReason::Failed {
+                message: why,
+                stderr: Vec::new(),
+            };
+            self.state.apply(AgentEvent::Closed(reason), now);
+            self.give_back = true;
         }
+    }
+
+    fn option(&mut self, category: &str, value: Option<String>, now: Instant) {
+        let is_it = |o: &&SessionOption| o.category.as_deref() == Some(category);
+        let Some(option) = self.state.options.iter().find(is_it).cloned() else {
+            self.ui
+                .say(format!("the agent has no {category} to change"), now);
+            return;
+        };
+        let Some(value) = value else {
+            self.show_choices(option);
+            return;
+        };
+        let fits = |c: &&crate::model::Choice| c.value == value || c.name == value;
+        match option.choices.iter().find(fits) {
+            Some(choice) => {
+                let value = choice.value.clone();
+                self.set_option(option.id, value, now);
+            }
+            None => {
+                let text = format!("there is no {category} {value}, /{category} shows all");
+                self.ui.say(SafeText::one_line(&text).as_str(), now);
+            }
+        }
+    }
+
+    fn set_option(&mut self, option: String, value: String, now: Instant) {
+        let Some(session) = self.state.session.clone() else {
+            self.ui.say("there is no session", now);
+            return;
+        };
+        let command = Command::SetOption {
+            session,
+            option,
+            value,
+        };
+        self.submit(command, now);
+    }
+
+    // ----- lists -----
+
+    fn show(&mut self, title: &str, items: Vec<Item>, chosen: usize, list: List) {
+        self.ui.pick(Picker::new(title, items, chosen));
+        self.list = Some(list);
+    }
+
+    fn show_choices(&mut self, option: SessionOption) {
+        let items = option.choices.iter().map(|choice| {
+            let detail = choice.description.as_deref();
+            item(&choice.name, detail.unwrap_or_default())
+        });
+        let current = option
+            .choices
+            .iter()
+            .position(|c| c.value == option.current);
+        let title = option.name.clone();
+        self.show(
+            &title,
+            items.collect(),
+            current.unwrap_or(0),
+            List::Choices(option),
+        );
+    }
+
+    fn waits_for_sessions(&self) -> bool {
+        self.ui.is_picking() && matches!(self.list, Some(List::NoSessions))
+    }
+
+    fn show_sessions(&mut self, sessions: Vec<SessionSummary>) {
+        let ours = &self.state.cwd;
+        let items = sessions.iter().map(|session| {
+            // To the minute, the rest is noise.
+            let updated = session.updated.as_deref().unwrap_or_default();
+            let time = updated.get(..16).unwrap_or(updated).replace('T', " ");
+            let mut detail = time;
+            if session.cwd != *ours {
+                detail.push_str(&format!("  {}", session.cwd.display()));
+            }
+            if Some(&session.id) == self.state.session_id() {
+                detail.push_str("  this one");
+            }
+            item(session.title.as_deref().unwrap_or(&session.id.0), &detail)
+        });
+        let items = items.collect();
+        self.show("Sessions", items, 0, List::Sessions(sessions));
+    }
+
+    /// The user chose something from the list.
+    fn picked(&mut self, index: usize, now: Instant) {
+        match self.list.take() {
+            Some(List::Sessions(sessions)) => {
+                if let Some(session) = sessions.into_iter().nth(index) {
+                    self.open(Open::Load(session.id, session.cwd, session.title), now);
+                }
+            }
+            Some(List::Options(options)) => {
+                if let Some(option) = options.into_iter().nth(index) {
+                    self.show_choices(option);
+                }
+            }
+            Some(List::Choices(option)) => {
+                if let Some(choice) = option.choices.into_iter().nth(index) {
+                    self.set_option(option.id, choice.value, now);
+                }
+            }
+            Some(List::Overwrite(path)) => {
+                if index == 1 {
+                    self.save(path, true, now);
+                }
+            }
+            Some(List::NoSessions) | None => {}
+        }
+    }
+
+    // ----- files and the clipboard -----
+
+    fn copy(&mut self, text: String, now: Instant) -> io::Result<()> {
+        let copy = Copy::new(&text);
+        if let Some(sequence) = &copy.sequence {
+            self.terminal.write(sequence)?;
+        }
+        copy.run_program(text);
+        self.ui.say(copy.message, now);
+        Ok(())
+    }
+
+    /// The file for `/save`, in the directory of the session.
+    fn save_path(&self, name: Option<String>) -> PathBuf {
+        let Some(name) = name else {
+            let id = self.state.session_id().map_or("session", |id| &id.0);
+            // The id comes from the agent.
+            let is_safe = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+            let id: String = id.chars().filter(is_safe).take(64).collect();
+            return self.state.cwd.join(format!("yach-{id}.md"));
+        };
+        match (name.strip_prefix("~/"), std::env::home_dir()) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ => self.state.cwd.join(name),
+        }
+    }
+
+    fn save(&mut self, path: PathBuf, overwrite: bool, now: Instant) {
+        let text = export::markdown(&self.state);
+        match write_private(&path, &text, overwrite) {
+            Ok(()) => {
+                self.saved = Some(progress(&self.state));
+                let short = path.strip_prefix(&self.state.cwd).unwrap_or(&path);
+                let text = format!("saved to {}", short.display());
+                self.ui.say(SafeText::one_line(&text).as_str(), now);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let title = format!("{} exists", path.display());
+                let items = vec![item("Keep it", ""), item("Overwrite it", "")];
+                self.show(&title, items, 0, List::Overwrite(path));
+            }
+            Err(err) => {
+                let text = format!("cannot save to {}: {err}", path.display());
+                self.state.notice(Level::Error, &text);
+            }
+        }
+    }
+
+    // ----- commands to the agent -----
+
+    /// Start or load a session if one is wanted, and send the next prompt when the
+    /// agent is free.
+    fn send_next(&mut self, now: Instant) {
+        if let Some(command) = self.state.next_session() {
+            self.submit(command, now);
+        }
+        if let Some(command) = self.state.next_prompt(now) {
+            self.submit(command, now);
+        }
+    }
+
+    /// Whether the agent took it.
+    fn submit(&mut self, command: Command, now: Instant) -> bool {
+        let prompt = match &command {
+            Command::Prompt { text, .. } => Some(text.clone()),
+            _ => None,
+        };
+        let opens = matches!(
+            command,
+            Command::NewSession { .. } | Command::LoadSession { .. }
+        );
+        let Err(err) = self.agents.submit(command) else {
+            return true;
+        };
+        if let Some(text) = prompt {
+            self.state.not_sent(text);
+            self.give_back = true;
+        }
+        if opens {
+            self.state.not_opened(&err.to_string());
+            self.give_back = true;
+        } else if err != BackendError::Closed || !self.is_closing() {
+            self.ui.say(err.to_string(), now);
+        }
+        false
+    }
+
+    /// The agent is gone, but that event is still on its way.
+    fn is_closing(&self) -> bool {
+        !matches!(self.state.phase, Phase::Closed(_))
+    }
+}
+
+fn item(name: &str, detail: &str) -> Item {
+    Item {
+        name: name.into(),
+        detail: detail.into(),
+    }
+}
+
+/// Write a file that only the user can read. The old one stays until the new one is
+/// complete.
+fn write_private(path: &Path, text: &str, overwrite: bool) -> io::Result<()> {
+    if !overwrite {
+        let mut file = log::create_private(path)?;
+        return file.write_all(text.as_bytes());
+    }
+    // A link stays a link.
+    let path = path.canonicalize()?;
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let new = path.with_file_name(name);
+    let mut options = std::fs::OpenOptions::new();
+    let options = options.write(true).create_new(true).mode(0o600);
+    let written = options
+        .open(&new)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|()| std::fs::rename(&new, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    written
+}
+
+/// What is printed at the end. With a directory in rescue the transcript is written
+/// there.
+fn summary(state: &State, time: Duration, options: &Options, rescue: Option<&Path>) -> String {
+    let mut lines = Vec::new();
+    if !state.blocks.iter().any(|b| b.kind == Kind::Prompt) {
+        // Nothing was said.
+        return String::new();
+    }
+    if let Some(title) = &state.title {
+        lines.push(title.clone());
+    }
+    let prompts = match state.turns {
+        0 => "No new prompts".into(),
+        1 => "1 prompt".into(),
+        n => format!("{n} prompts"),
+    };
+    let mut work = format!("{prompts} in {}", duration(time, false));
+    if let Some(used) = state.usage.used {
+        work.push_str(&format!(", {used} tokens in the context"));
+    }
+    if let Some(cost) = &state.usage.cost {
+        work.push_str(&format!(", {:.2} {}", cost.amount, cost.currency));
+    }
+    lines.push(work);
+    if !state.changed.is_empty() {
+        const MOST: usize = 20;
+        lines.push("Files the agent says it changed:".into());
+        let names = state.changed.iter().take(MOST);
+        lines.extend(names.map(|name| format!("  {name}")));
+        if state.changed.len() > MOST {
+            lines.push(format!("  and {} more", state.changed.len() - MOST));
+        }
+    }
+    if let Some(id) = state.session_id() {
+        lines.push(format!("Session {}", id.0));
+        if state.features.load_session {
+            let mut command = format!("yach --resume {}", quoted(&id.0));
+            if !options.agent.is_empty() {
+                command.push_str(" --");
+                for part in &options.agent {
+                    command.push_str(&format!(" {}", quoted(part)));
+                }
+            }
+            if state.cwd != options.cwd {
+                let cwd = quoted(&state.cwd.to_string_lossy());
+                command = format!("cd {cwd} && {command}");
+            }
+            lines.push(format!("Go on with: {command}"));
+        }
+    }
+    if let Some(dir) = rescue {
+        let path = dir.join(format!("transcript-{}.md", log::unique()));
+        lines.push(
+            match write_private(&path, &export::markdown(state), false) {
+                Ok(()) => format!("The transcript is in {}", path.display()),
+                Err(err) => format!("cannot write the transcript to {}: {err}", path.display()),
+            },
+        );
+    }
+    let mut out = String::new();
+    for line in lines {
+        // Titles, names and ids come from the agent.
+        out.push_str(SafeText::one_line(&line).as_str());
+        out.push('\n');
+    }
+    out
+}
+
+/// A word for the shell.
+fn quoted(word: &str) -> String {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c);
+    if !word.is_empty() && word.chars().all(is_plain) {
+        word.into()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
     }
 }
 
@@ -293,4 +871,124 @@ impl App {
 pub fn cannot_start(command: &[String], err: &io::Error) -> String {
     let program = command.first().map_or("", String::as_str);
     format!("cannot start the agent {program:?}: {err}. Install it, or name another one after --")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Cost, Features, MessageId, Role, ToolId, ToolKind, ToolPatch, Usage};
+    use crate::model::{Location, ToolStatus};
+
+    #[test]
+    fn words_for_the_shell() {
+        for word in ["abc", "a b", "it's", "", "$(x)", "-r", "a;b", "\\"] {
+            let mut sh = std::process::Command::new("sh");
+            let script = format!("printf %s {}", quoted(word));
+            let out = sh.args(["-c", &script]).output().unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), word);
+        }
+        assert_eq!(quoted("20261223_1"), "20261223_1");
+    }
+
+    /// Requirement M7: what an agent says cannot do anything to the shell's screen.
+    #[test]
+    fn what_is_printed_at_the_end() {
+        let now = Instant::now();
+        let session = SessionId("s 1\x1b[2J".into());
+        let mut state = State::new("/work".into());
+        let options = Options {
+            cwd: "/home".into(),
+            agent: vec!["my agent".into(), "acp".into()],
+            ..Options::default()
+        };
+        let show = |state: &State| summary(state, Duration::from_secs(75), &options, None);
+        state.apply(
+            AgentEvent::Ready {
+                agent: Default::default(),
+                features: Features {
+                    load_session: true,
+                    list_sessions: false,
+                },
+            },
+            now,
+        );
+        assert!(state.next_session().is_some());
+        let started = AgentEvent::SessionStarted {
+            session: session.clone(),
+        };
+        state.apply(started, now);
+        assert_eq!(show(&state), "", "nothing was said");
+        state.queue.push_back("hi".into());
+        assert!(state.next_prompt(now).is_some());
+        for event in [
+            AgentEvent::Title {
+                session: session.clone(),
+                title: Some("Fix\n\x1b]0;x\x07it".into()),
+            },
+            AgentEvent::Text {
+                session: session.clone(),
+                role: Role::Agent,
+                message: Some(MessageId("m".into())),
+                text: "x".into(),
+            },
+            AgentEvent::Tool {
+                session: session.clone(),
+                id: ToolId("t".into()),
+                patch: ToolPatch {
+                    kind: Some(ToolKind::Edit),
+                    status: Some(ToolStatus::Completed),
+                    locations: Some(vec![Location {
+                        path: "a\x1bb.rs".into(),
+                        line: None,
+                    }]),
+                    ..ToolPatch::default()
+                },
+            },
+            AgentEvent::Usage {
+                session: session.clone(),
+                usage: Usage {
+                    used: Some(5),
+                    size: None,
+                    cost: Some(Cost {
+                        amount: 1.0,
+                        currency: "USD\x07".into(),
+                    }),
+                },
+            },
+        ] {
+            state.apply(event, now);
+        }
+        let shown = show(&state);
+        assert!(
+            shown.chars().all(|c| !c.is_control() || c == '\n'),
+            "{shown}"
+        );
+        for part in [
+            "1 prompt in 1m15s, 5 tokens in the context, 1.00 USD",
+            "  a\u{fffd}b.rs",
+            "Go on with: cd /work && yach --resume 's 1\u{fffd}[2J' -- 'my agent' acp",
+        ] {
+            assert!(shown.contains(part), "{part:?} in\n{shown}");
+        }
+    }
+
+    #[test]
+    fn overwriting_keeps_links_and_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yach-save-{}", log::unique()));
+        std::fs::create_dir(&dir).unwrap();
+        let (file, link) = (dir.join("a.md"), dir.join("link.md"));
+        write_private(&file, "one", false).unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let err = write_private(&link, "two", false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
+        write_private(&link, "two", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        let mode = file.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing left");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

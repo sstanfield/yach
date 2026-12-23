@@ -6,6 +6,7 @@
     reason = "a panic is one more way for an agent to fail"
 )]
 
+use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -14,6 +15,11 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+thread_local! {
+    /// The session of the prompt.
+    static SESSION: RefCell<String> = RefCell::default();
+}
+
 fn send(message: Value) {
     let mut out = io::stdout().lock();
     writeln!(out, "{message}").unwrap();
@@ -21,7 +27,8 @@ fn send(message: Value) {
 }
 
 fn update(update: Value) {
-    let params = json!({"sessionId": "s1", "update": update});
+    let session = SESSION.with_borrow(Clone::clone);
+    let params = json!({"sessionId": session, "update": update});
     send(json!({"jsonrpc": "2.0", "method": "session/update", "params": params}));
 }
 
@@ -63,7 +70,7 @@ fn prompt(text: &str, input: &Receiver<Value>) -> Value {
             ]);
             send(
                 json!({"jsonrpc": "2.0", "id": "ask-1", "method": "session/request_permission",
-                "params": {"sessionId": "s1", "options": options,
+                "params": {"sessionId": SESSION.with_borrow(Clone::clone), "options": options,
                 "toolCall": {"toolCallId": "t", "title": "rm -rf /tmp/x"}}}),
             );
             loop {
@@ -96,6 +103,11 @@ fn prompt(text: &str, input: &Receiver<Value>) -> Value {
             }
         }
         // Nothing of this is in the protocol.
+        "edit" => update(json!({"sessionUpdate": "tool_call", "toolCallId": "e",
+            "title": "edit", "kind": "edit", "status": "completed",
+            "locations": [{"path": "src/a.rs"}]})),
+        "code" => say("Like this:\n\n```rust\nfn a() {}\n```\n"),
+        "where" => say(&format!("in {}", SESSION.with_borrow(Clone::clone))),
         "unknown" => {
             update(json!({"sessionUpdate": "from_the_future", "x": 1}));
             update(json!([1]));
@@ -139,6 +151,17 @@ fn prompt(text: &str, input: &Receiver<Value>) -> Value {
     done
 }
 
+/// The settings, for the modes that need them.
+fn options(mode: &str, current: &str) -> Value {
+    if !["options", "forgets", "no-list"].contains(&mode) {
+        return Value::Null;
+    }
+    let choice = |v: &str, what: &str| json!({"value": v, "name": v, "description": what});
+    json!([{"id": "m", "name": "Mode", "category": "mode", "type": "select",
+        "currentValue": current,
+        "options": [choice("ask", "Ask first"), choice("trust", "Never ask")]}])
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
     // Small, so that an agent that does not work through its input stops reading.
@@ -157,6 +180,8 @@ fn main() {
             thread::sleep(Duration::from_secs(1));
         }
     });
+    let mut sessions = 0;
+    let mut mode_now = "ask".to_string();
     while let Ok(message) = input.recv() {
         let id = message["id"].clone();
         let params = &message["params"];
@@ -173,7 +198,50 @@ fn main() {
                 send(json!({"jsonrpc": "2.0", "id": id, "error": error}));
                 continue;
             }
-            "session/new" => json!({"sessionId": "s1"}),
+            "session/new" => {
+                sessions += 1;
+                mode_now = "ask".to_string();
+                json!({"sessionId": format!("s{sessions}"), "configOptions": options(&mode, &mode_now)})
+            }
+            "session/list" if mode == "no-list" => {
+                let error = json!({"code": -32603, "message": "the disk is gone"});
+                send(json!({"jsonrpc": "2.0", "id": id, "error": error}));
+                continue;
+            }
+            "session/list" => json!({"sessions": [
+                {"sessionId": "old", "cwd": params["cwd"].as_str().unwrap_or("/elsewhere"),
+                 "title": "an old one", "updatedAt": "2026-12-01T10:20:30Z"},
+                {"sessionId": "gone", "cwd": "/elsewhere", "title": "a lost one"},
+            ]}),
+            "session/load" if params["sessionId"] == "gone" || mode == "forgets" => {
+                let error = json!({"code": -32602, "message": "no such session"});
+                send(json!({"jsonrpc": "2.0", "id": id, "error": error}));
+                continue;
+            }
+            "session/load" => {
+                let session = params["sessionId"].as_str().unwrap();
+                let say = |kind: &str, text: &str| {
+                    let content = json!({"type": "text", "text": text});
+                    let update = json!({"sessionUpdate": kind, "content": content});
+                    let params = json!({"sessionId": session, "update": update});
+                    send(json!({"jsonrpc": "2.0", "method": "session/update", "params": params}));
+                };
+                say("user_message_chunk", "old question");
+                say("agent_message_chunk", "old answer");
+                if session != "old" {
+                    // Late words of another session are nobody's business.
+                    let content = json!({"type": "text", "text": "stray words"});
+                    let update =
+                        json!({"sessionUpdate": "agent_message_chunk", "content": content});
+                    let params = json!({"sessionId": "stray", "update": update});
+                    send(json!({"jsonrpc": "2.0", "method": "session/update", "params": params}));
+                }
+                json!({"configOptions": options(&mode, &mode_now)})
+            }
+            "session/set_config_option" => {
+                mode_now = params["value"].as_str().unwrap().to_string();
+                json!({"configOptions": options(&mode, &mode_now)})
+            }
             "session/prompt" => {
                 let text = params["prompt"][0]["text"].as_str().unwrap().to_string();
                 if text == "error" {
@@ -182,6 +250,7 @@ fn main() {
                     send(json!({"jsonrpc": "2.0", "id": id, "error": error}));
                     continue;
                 }
+                SESSION.with_borrow_mut(|s| *s = params["sessionId"].as_str().unwrap().into());
                 prompt(&text, &input)
             }
             // Notifications that come too late, and answers.

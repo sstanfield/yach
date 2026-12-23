@@ -545,6 +545,14 @@ fn typing_ahead_approves_nothing() {
     t.keys(&["Enter"]);
     std::thread::sleep(Duration::from_millis(400));
     assert!(t.screen().contains("needs approval"), "Enter is no answer");
+    // A number in a text that somebody types, long after the question came.
+    for _ in 0..5 {
+        t.typed("step 1 ");
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let screen = t.wait_for("wait a moment and press one number");
+    assert!(screen.contains("needs approval"), "typed text is no answer");
+    std::thread::sleep(Duration::from_millis(800));
     t.keys(&["2"]);
     t.wait_for("thank you");
 
@@ -676,15 +684,13 @@ fn plain_terminal() {
 #[test]
 fn yach_with_an_agent() {
     skip_without_tmux!();
-    let yach = env!("CARGO_BIN_EXE_yach");
-    let agent = common::example("fake_agent");
-    let t = Tmux::new(SIZE, &format!("{yach} -- {agent}; echo code $?; sleep 60"));
+    let t = Tmux::yach(SIZE, "", "");
     t.wait_for("idle");
     t.prompt("hello");
     t.wait_for("hello there");
     t.prompt("ask");
     t.wait_for("Allow this?");
-    std::thread::sleep(Duration::from_millis(350));
+    std::thread::sleep(Duration::from_millis(800));
     t.keys(&["2"]);
     t.wait_for("answer: no");
     t.prompt("slow");

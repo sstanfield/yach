@@ -673,8 +673,9 @@ impl Transcript {
         if let Some(Kind::Tool(tool)) = state.blocks.get(block).map(|b| &b.kind) {
             parts.push(state_mark(tool, look).to_string());
             let end = tool.ended.unwrap_or(now);
-            let time = end.saturating_duration_since(tool.started);
-            if tool.state != ToolState::Pending && time.as_millis() >= 100 {
+            let time = tool.started.map(|t| end.saturating_duration_since(t));
+            let time = time.filter(|t| t.as_millis() >= 100);
+            if let Some(time) = time.filter(|_| tool.state != ToolState::Pending) {
                 parts.push(super::duration(time, tool.ended.is_some()));
             }
         }

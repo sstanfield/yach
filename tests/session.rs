@@ -1,0 +1,467 @@
+//! Working with sessions, in the real program with a fake agent, in tmux. The names
+//! in the comments are the requirements in docs/DESIGN.md.
+#![allow(clippy::unwrap_used, reason = "a panic is how a test fails")]
+
+mod common;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use common::tmux::Tmux;
+
+const SIZE: (usize, usize) = (100, 30);
+
+macro_rules! skip_without_tmux {
+    () => {
+        if std::env::var_os("YACH_NO_TMUX").is_some() {
+            eprintln!("skipped, YACH_NO_TMUX is set: {}", module_path!());
+            return;
+        }
+    };
+}
+
+fn start(args: &str, mode: &str) -> Tmux {
+    let t = Tmux::yach(SIZE, args, mode);
+    t.wait_for("idle");
+    t
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// The processes of the agent.
+fn agents(t: &Tmux) -> Vec<String> {
+    let shell = t.variable("pane_pid");
+    let children = |pid: &str| {
+        let out = Command::new("pgrep").args(["-P", pid]).output().unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        out.lines().map(str::to_string).collect::<Vec<_>>()
+    };
+    children(&shell).iter().flat_map(|y| children(y)).collect()
+}
+
+fn count(screen: &str, text: &str) -> usize {
+    screen.matches(text).count()
+}
+
+/// A3: it exits, by itself or by a signal. The typed text stays, and Enter goes on.
+#[test]
+fn the_agent_dies() {
+    skip_without_tmux!();
+    let t = start("", "");
+    t.prompt("hello");
+    t.wait_for("hello there");
+    t.prompt("exit 3");
+    let screen = t.wait_for("disconnected");
+    assert!(screen.contains("exit status: 3"), "{screen}");
+    assert!(screen.contains("last words"), "stderr:\n{screen}");
+    t.wait_for("Enter starts the agent again");
+    t.keys(&["Enter"]);
+    t.wait_for("idle");
+    let screen = t.screen();
+    // The transcript is ours, not a second one from the agent's history.
+    assert!(screen.contains("hello there") && !screen.contains("old answer"));
+    assert!(!screen.contains("stray words"), "{screen}");
+
+    // Killed while text is typed and a prompt waits.
+    t.prompt("slow");
+    t.wait_for("tick tick");
+    t.prompt("where");
+    t.wait_for("queued 1");
+    t.typed("half a thought");
+    t.wait_for("> half a thought");
+    let agent = agents(&t);
+    assert_eq!(agent.len(), 1);
+    let killed = Command::new("kill").args(["-9", &agent[0]]).status();
+    assert!(killed.unwrap().success());
+    let screen = t.wait_for("disconnected");
+    assert!(screen.contains("half a thought"), "{screen}");
+    let screen = t.wait("the queued prompt", |s| count(s, "where") == 1);
+    assert!(!screen.contains("❯ where"), "it was not sent:\n{screen}");
+    // Only the queued one is sent again.
+    t.keys(&["C-c"]);
+    t.wait("an empty prompt", |s| !s.contains("half a thought"));
+    t.prompt("where");
+    t.wait_for("in s1");
+    t.wait_for("idle");
+}
+
+/// It dies before it was ready: what was typed until then comes back.
+#[test]
+fn the_agent_dies_while_starting() {
+    skip_without_tmux!();
+    let t = Tmux::yach(SIZE, "", "mute");
+    t.wait_for("starting");
+    t.prompt("early");
+    t.wait_for("queued 1");
+    let killed = Command::new("kill").arg("-9").args(agents(&t)).status();
+    assert!(killed.unwrap().success());
+    t.wait_for("disconnected");
+    t.wait_for("> early");
+    t.keys(&["C-c"]);
+    t.keys(&["C-d"]);
+    t.wait_for("code 0");
+}
+
+/// A2 and A3: it does not react to anything, also not to a cancel.
+#[test]
+fn the_agent_hangs() {
+    skip_without_tmux!();
+    let t = start("", "stubborn");
+    t.prompt("silent");
+    t.wait_for("working");
+    let old = agents(&t);
+    t.keys(&["C-c"]);
+    t.wait_for("cancelling");
+    t.typed("I can type");
+    t.wait_for("> I can type");
+    t.keys(&["C-c"]);
+    t.wait("the hint", |s| s.contains("/restart kills it"));
+    t.keys(&["C-u"]);
+    t.prompt("/restart");
+    t.wait_for("idle");
+    t.prompt("hello");
+    // At once, while the old one is still being stopped.
+    t.wait_for("hello there");
+    let new = agents(&t);
+    assert!(new.iter().any(|pid| !old.contains(pid)));
+    // The end of the old one is not the end of this one.
+    t.wait("the old one to end", |_| {
+        old.iter().all(|pid| !common::is_running(pid))
+    });
+    std::thread::sleep(Duration::from_millis(1300));
+    t.prompt("where");
+    let screen = t.wait_for("in s1");
+    assert!(!screen.contains("Enter starts the agent again"), "{screen}");
+    t.keys(&["C-d"]);
+    t.wait_for("code 0");
+    // A4: also the one that was replaced is gone.
+    for pid in old.iter().chain(&new) {
+        assert!(!common::is_running(pid), "{pid} is still there");
+    }
+}
+
+/// The agent can be stopped while it asks.
+#[test]
+fn cancel_a_question() {
+    skip_without_tmux!();
+    let t = start("", "");
+    t.prompt("ask");
+    t.wait_for("Allow this?");
+    t.keys(&["C-c"]);
+    t.wait_for("cancelled");
+    let screen = t.wait_for("idle");
+    assert!(!screen.contains("Allow this?"), "{screen}");
+}
+
+#[test]
+fn no_session_after_a_restart() {
+    skip_without_tmux!();
+    let t = start("", "forgets");
+    t.prompt("hello");
+    t.wait_for("hello there");
+    t.prompt("/restart");
+    let screen = t.wait_for("no session");
+    assert!(screen.contains("cannot load the session: no such session"));
+    // What is typed now is not lost, and the transcript is still there.
+    t.prompt("where");
+    t.wait("it to come back", |s| {
+        s.contains("> where") && count(s, "no such session") == 2
+    });
+    t.keys(&["C-u"]);
+    t.prompt("/new");
+    t.wait_for("idle");
+    t.prompt("where");
+    t.wait_for("in s1");
+}
+
+#[test]
+fn not_signed_in() {
+    skip_without_tmux!();
+    let t = Tmux::yach(SIZE, "", "signed-out");
+    let screen = t.wait_for("no session");
+    assert!(screen.contains("Run `fake login`"), "{screen}");
+    t.prompt("hello");
+    t.wait("the prompt to come back", |s| {
+        s.contains("> hello") && count(s, "not signed in") == 2
+    });
+    t.keys(&["C-c"]);
+    t.keys(&["C-d"]);
+    t.wait_for("code 0");
+}
+
+/// Listing and loading, with keys and with the mouse.
+#[test]
+fn sessions() {
+    skip_without_tmux!();
+    let t = start("", "options");
+    t.prompt("hello");
+    t.wait_for("hello there");
+    t.prompt("/sessions");
+    let screen = t.wait_for("an old one");
+    assert!(screen.contains("2026-12-01 10:20"), "{screen}");
+    assert!(screen.contains("a lost one  "), "{screen}");
+    // Esc leaves it as it was.
+    t.keys(&["Escape"]);
+    t.wait("the editor", |s| !s.contains("an old one"));
+    assert!(t.screen().contains("hello there"));
+
+    // One that cannot be loaded costs nothing.
+    t.prompt("/sessions all");
+    t.wait_for("a lost one");
+    t.typed("lost");
+    t.wait("the search", |s| !s.contains("an old one"));
+    t.keys(&["Enter"]);
+    let screen = t.wait_for("cannot load the session: no such session");
+    assert!(
+        screen.contains("hello there") && screen.contains("idle"),
+        "{screen}"
+    );
+    t.prompt("where");
+    t.wait_for("in s1");
+
+    t.prompt("/sessions");
+    let screen = t.wait_for("an old one");
+    let row = screen
+        .lines()
+        .position(|r| r.contains("an old one"))
+        .unwrap();
+    t.click((8, row));
+    let screen = t.wait_for("old answer");
+    assert!(screen.contains("❯ old question"), "{screen}");
+    assert!(!screen.contains("hello there"), "{screen}");
+    t.prompt("where");
+    t.wait_for("in old");
+    t.prompt("/new");
+    t.wait("an empty transcript", |s| {
+        !s.contains("old answer") && s.contains("idle")
+    });
+    t.prompt("where");
+    t.wait_for("in s2");
+}
+
+#[test]
+fn a_list_that_fails() {
+    skip_without_tmux!();
+    let t = start("", "no-list");
+    t.prompt("/sessions");
+    let screen = t.wait_for("cannot list the sessions: the disk is gone");
+    assert!(!screen.contains("type to search"), "{screen}");
+}
+
+#[test]
+fn settings() {
+    skip_without_tmux!();
+    let t = start("", "options");
+    t.wait_for("│ ask │");
+    t.prompt("/mode trust");
+    t.wait_for("│ trust │");
+    t.prompt("/mode");
+    let screen = t.wait_for("Never ask");
+    assert!(
+        screen.contains("> trust"),
+        "the current one is chosen:\n{screen}"
+    );
+    t.keys(&["Up", "Enter"]);
+    t.wait_for("│ ask │");
+    t.prompt("/options");
+    t.wait_for("Settings");
+    t.keys(&["Enter"]);
+    t.wait_for("Never ask");
+    t.keys(&["Down", "Enter"]);
+    t.wait_for("│ trust │");
+    t.prompt("/mode nonsense");
+    t.wait_for("there is no mode nonsense");
+    t.prompt("/model");
+    t.wait_for("no model to change");
+}
+
+/// A question is more important than a list, and the list comes back.
+#[test]
+fn a_question_while_choosing() {
+    skip_without_tmux!();
+    let t = start("", "options");
+    t.prompt("slow");
+    t.wait_for("tick");
+    t.prompt("/mode");
+    t.wait_for("Never ask");
+    // Ctrl-C stops the agent, the list stays open.
+    t.keys(&["C-c"]);
+    t.wait_for("cancelled");
+    assert!(t.screen().contains("Never ask"));
+    t.keys(&["C-c"]);
+    t.wait("the editor", |s| !s.contains("Never ask"));
+    // Not possible while the agent works.
+    t.prompt("slow");
+    t.wait_for("working");
+    t.prompt("/new");
+    t.wait_for("stop it first");
+    t.keys(&["C-c"]);
+    t.wait_for("idle");
+}
+
+#[test]
+fn copy_and_save() {
+    skip_without_tmux!();
+    let t = start("", "");
+    t.prompt("/copy");
+    t.wait_for("there is no answer");
+    t.prompt("code");
+    t.wait_for("fn a() {}");
+    t.wait_for("idle");
+    t.prompt("/copy code");
+    t.wait("the code", |_| {
+        t.has_buffer() && t.clipboard() == "fn a() {}"
+    });
+    t.prompt("/copy");
+    t.wait("the answer", |_| t.clipboard().starts_with("Like this:"));
+
+    t.prompt("/save");
+    t.wait_for("saved to yach-s1.md");
+    let file = t.state.join("yach-s1.md");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains("```rust\nfn a() {}\n```"), "{text}");
+    assert_eq!(mode_of(&file), 0o600);
+    // It asks before it overwrites, and Enter alone does not.
+    fs::write(&file, "mine").unwrap();
+    t.prompt("/save");
+    t.wait_for("Keep it");
+    t.keys(&["Enter"]);
+    t.wait("the editor", |s| !s.contains("Keep it"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
+    t.prompt("/save");
+    t.wait_for("Keep it");
+    t.keys(&["Down", "Enter"]);
+    t.wait("the new text", |_| {
+        fs::read_to_string(&file).unwrap() == text
+    });
+    t.prompt("/save no/such/dir.md");
+    t.wait_for("cannot save to");
+}
+
+#[test]
+fn help_and_unknown_commands() {
+    skip_without_tmux!();
+    let t = start("", "");
+    t.prompt("/help");
+    t.wait_for("stop the agent, start it again");
+    t.prompt("/quit now");
+    t.wait_for("takes nothing after it");
+    t.prompt("/unknown thing");
+    t.wait_for("you said: /unknown thing");
+    // With a space in front it is not ours.
+    t.prompt(" /quit");
+    t.wait_for("you said:  /quit");
+    t.prompt("/quit");
+    t.wait_for("code 0");
+}
+
+/// The history is kept in a file, also prompts with several lines.
+#[test]
+fn history() {
+    skip_without_tmux!();
+    let t = Tmux::yach(SIZE, "", "");
+    t.wait_for("idle");
+    t.typed("one");
+    t.bytes(b"\n");
+    t.typed("# two");
+    t.prompt("");
+    t.wait_for("you said: one");
+    t.keys(&["C-d"]);
+    t.wait_for("code 0");
+    let dir = t.state.join("yach");
+    assert_eq!(mode_of(&dir), 0o700);
+    assert_eq!(mode_of(&dir.join("history")), 0o600);
+    assert_eq!(mode_of(&dir.join("log")), 0o600);
+
+    // The same files, in another run.
+    let yach = env!("CARGO_BIN_EXE_yach");
+    let agent = common::example("fake_agent");
+    let state = t.state.display();
+    let second = Tmux::new(SIZE, &format!("XDG_STATE_HOME='{state}' {yach} -- {agent}"));
+    second.wait_for("idle");
+    second.keys(&["Up"]);
+    second.wait("the old prompt", |s| {
+        s.contains("> one") && s.contains("  # two")
+    });
+}
+
+/// The summary, and the command in it works.
+#[test]
+fn exit_summary() {
+    skip_without_tmux!();
+    let t = start("", "options");
+    t.prompt("edit");
+    t.wait_for("edit ");
+    t.wait_for("idle");
+    t.keys(&["C-d"]);
+    let screen = t.wait_for("code 0");
+    assert!(screen.contains("1 prompt in"), "{screen}");
+    assert!(screen.contains("  src/a.rs"), "{screen}");
+    assert!(screen.contains("Session s1"), "{screen}");
+    assert!(!screen.contains("The transcript is in"), "{screen}");
+    assert!(
+        screen.contains("Go on with: yach --resume s1 -- "),
+        "{screen}"
+    );
+
+    let t = start("--resume old", "options");
+    let screen = t.screen();
+    assert!(screen.contains("old answer"), "{screen}");
+    t.prompt("where");
+    t.wait_for("in old");
+}
+
+/// A signal: what was said is not lost. With --log-protocol there is a log of it,
+/// without it there is not (S4).
+#[test]
+fn rescue_and_logs() {
+    skip_without_tmux!();
+    for args in ["", "--log-protocol"] {
+        let t = start(args, "");
+        t.prompt("hello");
+        t.wait_for("hello there");
+        std::thread::sleep(Duration::from_millis(50));
+        let shell = t.variable("pane_pid");
+        let mut pkill = Command::new("pkill");
+        assert!(
+            pkill
+                .args(["-TERM", "-P", &shell])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let screen = t.wait_for("code 0");
+        assert!(screen.contains("The transcript is in"), "{screen}");
+        let files = fs::read_dir(t.state.join("yach")).unwrap();
+        let files: Vec<_> = files.map(|f| f.unwrap().path()).collect();
+        let named = |part: &str| {
+            let name = |p: &Path| p.file_name().unwrap().to_str().unwrap().contains(part);
+            files.iter().find(|p| name(p))
+        };
+        let transcript = named("transcript-").unwrap();
+        assert!(
+            fs::read_to_string(transcript)
+                .unwrap()
+                .contains("hello there")
+        );
+        assert_eq!(mode_of(transcript), 0o600);
+        let log = fs::read_to_string(named("log").unwrap()).unwrap();
+        assert!(!log.contains("hello there"), "{log}");
+        let protocol = named("protocol-");
+        assert_eq!(protocol.is_some(), !args.is_empty());
+        if let Some(protocol) = protocol {
+            assert!(screen.contains("the protocol log is"), "{screen}");
+            assert_eq!(mode_of(protocol), 0o600);
+            let text = fs::read_to_string(protocol).unwrap();
+            assert!(
+                text.contains("session/prompt") && text.contains("there"),
+                "{text}"
+            );
+        }
+    }
+}

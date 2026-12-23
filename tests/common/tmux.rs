@@ -1,6 +1,7 @@
 //! A terminal for tests: a tmux server of its own, without the user's
 //! configuration.
 
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -9,6 +10,8 @@ pub const LIMIT: Duration = Duration::from_secs(20);
 
 pub struct Tmux {
     socket: String,
+    /// XDG_STATE_HOME: never the files of the person who runs the tests.
+    pub state: PathBuf,
 }
 
 impl Tmux {
@@ -16,9 +19,11 @@ impl Tmux {
     pub fn new((width, height): (usize, usize), command: &str) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        let tmux = Self {
-            socket: format!("yach-test-{}-{number}", std::process::id()),
-        };
+        let socket = format!("yach-test-{}-{number}", std::process::id());
+        // With links resolved, as the program sees it.
+        let state = std::env::temp_dir().canonicalize().unwrap().join(&socket);
+        std::fs::create_dir(&state).unwrap();
+        let tmux = Self { socket, state };
         let (width, height) = (width.to_string(), height.to_string());
         // As over ssh: never the clipboard of the person who runs the tests.
         tmux.run(&[
@@ -30,6 +35,8 @@ impl Tmux {
             &height,
             "-e",
             "SSH_CONNECTION=test",
+            "-e",
+            &format!("XDG_STATE_HOME={}", tmux.state.display()),
             "-e",
             "LC_ALL=en_US.UTF-8",
             "-e",
@@ -57,6 +64,18 @@ impl Tmux {
             "manual",
         ]);
         tmux
+    }
+
+    /// The real program with the fake agent in a mode, in a directory of its own.
+    /// Then the shell prints the exit code.
+    pub fn yach(size: (usize, usize), args: &str, mode: &str) -> Self {
+        let yach = env!("CARGO_BIN_EXE_yach");
+        let agent = super::example("fake_agent");
+        let run = format!("{yach} {args} -- {agent} {mode}");
+        Self::new(
+            size,
+            &format!("cd $XDG_STATE_HOME; {run}; echo code $?; sleep 60"),
+        )
     }
 
     /// The demo agent, ready for a prompt.
@@ -163,6 +182,10 @@ impl Tmux {
             .to_string()
     }
 
+    pub fn has_buffer(&self) -> bool {
+        !self.run(&["list-buffers"]).is_empty()
+    }
+
     /// What was copied with OSC 52.
     pub fn clipboard(&self) -> String {
         self.run(&["show-buffer"])
@@ -178,6 +201,7 @@ impl Drop for Tmux {
     fn drop(&mut self) {
         let mut command = Command::new("tmux");
         let _ = command.args(["-L", &self.socket, "kill-server"]).output();
+        let _ = std::fs::remove_dir_all(&self.state);
     }
 }
 

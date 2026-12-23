@@ -21,6 +21,7 @@ pub fn draw(
     let mut line = Line::new(width, look);
     let (name, mark, style) = match state.activity() {
         Activity::Starting => ("starting", look.symbol("◌", "."), Style::DIM),
+        Activity::NoSession => ("no session", "!", Style::color(Color::Red)),
         Activity::Idle => ("idle", look.symbol("●", "*"), Style::color(Color::Green)),
         Activity::Working => ("working", look.symbol("◐", "~"), Style::color(Color::Cyan)),
         Activity::NeedsApproval => ("needs approval", "?", Style::color(Color::Yellow)),
@@ -43,11 +44,13 @@ pub fn draw(
         line.text(&format!(" {}", duration(time, false)), style);
     }
     let separator = look.symbol(" │ ", " | ");
-    for field in fields(state, message, mouse) {
-        let field = SafeText::one_line(&field);
+    for (index, field) in fields(state, message, mouse).iter().enumerate() {
+        let field = SafeText::one_line(field);
         let wide = |text| text::clusters(text).map(|c| c.width).sum::<usize>();
-        // Whole fields only, and none after one that is missing.
-        if wide(separator) + wide(field.as_str()) > line.left() {
+        // Whole fields only, and none after one that is missing. But the beginning
+        // of a message is better than no message.
+        let is_message = index == 0 && message.is_some();
+        if wide(separator) + wide(field.as_str()) > line.left() && !is_message {
             break;
         }
         line.text(separator, Style::DIM);
@@ -141,6 +144,7 @@ mod tests {
             },
         ] {
             state.apply(event, now);
+            state.next_session();
         }
         state.queue.extend(["a".into(), "b".into()]);
         assert!(state.next_prompt(now).is_some());
@@ -149,8 +153,11 @@ mod tests {
         assert_eq!(show(&state, 40), "◐ working 0s │ agents 1 │ queued 1");
         assert_eq!(show(&state, 20), "◐ working 0s");
         assert_eq!(show(&state, 6), "◐ work");
+        let long = draw(&state, now, Some("a long message"), true, 24, LOOK);
+        assert!(long.contains("a long m"), "{long}");
+        assert!(!long.contains("agents"), "{long}");
         // The agent has not said yet that it stopped.
-        assert!(state.cancel().is_some());
+        assert!(state.cancel(now).is_some());
         assert!(show(&state, 100).contains("cancelling 0s"));
     }
 

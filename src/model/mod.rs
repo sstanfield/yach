@@ -119,6 +119,30 @@ pub enum AgentEvent {
     Closed(CloseReason),
 }
 
+impl AgentEvent {
+    /// The session it belongs to, for those that belong to one.
+    pub fn session(&self) -> Option<&SessionId> {
+        match self {
+            Self::SessionStarted { session }
+            | Self::Turn { session, .. }
+            | Self::Text { session, .. }
+            | Self::Tool { session, .. }
+            | Self::Plan { session, .. }
+            | Self::Permission { session, .. }
+            | Self::Options { session, .. }
+            | Self::Commands { session, .. }
+            | Self::Usage { session, .. }
+            | Self::Title { session, .. } => Some(session),
+            Self::Ready { .. }
+            | Self::Sessions(_)
+            | Self::Failed { .. }
+            | Self::Warning(_)
+            | Self::Log(_)
+            | Self::Closed(_) => None,
+        }
+    }
+}
+
 /// The commands that can lead to [`AgentEvent::Failed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
@@ -259,7 +283,8 @@ pub struct PermissionOption {
     pub kind: PermissionKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// In the order the user sees them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PermissionKind {
     AllowOnce,
     AllowAlways,

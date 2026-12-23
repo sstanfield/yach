@@ -1,18 +1,21 @@
 //! The state of a session: what happened so far, and what the agent does now.
 //! Time comes from the caller.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{
-    AgentCommand, AgentEvent, AgentInfo, CloseReason, Command, MessageId, PermissionAsk,
-    PermissionId, PlanEntry, Role, SessionId, SessionOption, StopReason, ToolContent, ToolId,
-    ToolPatch, ToolStatus, TurnState, Usage,
+    AgentCommand, AgentEvent, AgentInfo, CloseReason, Command, Features, Location, MessageId,
+    PermissionAsk, PermissionId, PlanEntry, Request, Role, SessionId, SessionOption, StopReason,
+    ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState, Usage,
 };
 
 /// The most text a block keeps.
 pub const MAX_TEXT: usize = 1024 * 1024;
+
+/// How long an agent may take to stop its work before the user hears about it.
+pub const CANCEL_LIMIT: Duration = Duration::from_secs(10);
 
 /// One piece of the transcript.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,7 +52,10 @@ pub struct Tool {
     pub state: ToolState,
     pub input: Vec<(String, String)>,
     pub content: Vec<ToolContent>,
-    pub started: Instant,
+    pub kind: Option<ToolKind>,
+    pub locations: Vec<Location>,
+    /// `None` when it ran before the session was loaded.
+    pub started: Option<Instant>,
     pub ended: Option<Instant>,
 }
 
@@ -117,6 +123,8 @@ pub enum Phase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activity {
     Starting,
+    /// The agent runs, but starting or loading a session did not work.
+    NoSession,
     Idle,
     Working,
     NeedsApproval,
@@ -127,7 +135,30 @@ pub enum Activity {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Turn {
     pub started: Instant,
-    pub cancelling: bool,
+    /// Since when the agent is asked to stop.
+    pub cancelling: Option<Instant>,
+    /// The user was told that it does not stop.
+    told: bool,
+}
+
+/// A session to start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Open {
+    New,
+    /// Also the title, if it is known: agents may not send it again.
+    Load(SessionId, PathBuf, Option<String>),
+    /// The one we had, in a new agent.
+    Resume,
+}
+
+/// A session that the agent is starting or loading. What it sends about it is
+/// collected here, so that nothing is lost if that fails.
+#[derive(Debug)]
+struct Opening {
+    id: Option<SessionId>,
+    /// The transcript we have goes on.
+    keep: bool,
+    state: Box<State>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,10 +171,22 @@ pub struct Ask {
 pub struct State {
     pub phase: Phase,
     pub agent: AgentInfo,
+    pub features: Features,
     pub cwd: PathBuf,
     pub session: Option<SessionId>,
-    /// A session was asked for.
-    asked_session: bool,
+    /// The session before the agent failed to load it again.
+    lost: Option<SessionId>,
+    /// To do when the agent is ready.
+    wanted: Option<Open>,
+    opening: Option<Opening>,
+    /// Another transcript took the place of the old one when this changes.
+    pub epoch: u32,
+    /// Prompts sent since yach runs.
+    pub turns: usize,
+    /// Files the agent said it changed since yach runs.
+    pub changed: BTreeSet<String>,
+    /// What arrives is history.
+    replay: bool,
     pub title: Option<String>,
     pub blocks: Vec<Block>,
     pub turn: Option<Turn>,
@@ -166,9 +209,16 @@ impl State {
         Self {
             phase: Phase::Starting,
             agent: AgentInfo::default(),
+            features: Features::default(),
             cwd,
             session: None,
-            asked_session: false,
+            lost: None,
+            wanted: Some(Open::New),
+            opening: None,
+            epoch: 0,
+            turns: 0,
+            changed: BTreeSet::new(),
+            replay: false,
             title: None,
             blocks: Vec::new(),
             turn: None,
@@ -187,9 +237,11 @@ impl State {
         match (&self.phase, &self.turn) {
             (Phase::Closed(_), _) => Activity::Disconnected,
             _ if !self.asks.is_empty() => Activity::NeedsApproval,
-            (_, Some(turn)) if turn.cancelling => Activity::Cancelling,
+            (_, Some(turn)) if turn.cancelling.is_some() => Activity::Cancelling,
             (_, Some(_)) => Activity::Working,
-            _ if self.session.is_none() => Activity::Starting,
+            (Phase::Starting, _) => Activity::Starting,
+            _ if self.opening.is_some() || self.wanted.is_some() => Activity::Starting,
+            _ if self.session.is_none() => Activity::NoSession,
             _ => Activity::Idle,
         }
     }
@@ -236,33 +288,166 @@ impl State {
         self.push(Kind::Notice(level), text);
     }
 
-    /// Whether it is time to ask for a session. True once.
-    pub fn needs_session(&mut self) -> bool {
-        let needs = self.phase == Phase::Ready && !self.asked_session;
-        self.asked_session |= needs;
-        needs
+    /// Start or load a session when the agent is ready.
+    pub fn want(&mut self, open: Open) {
+        self.wanted = Some(open);
+    }
+
+    /// The command for the session that is wanted, if the agent is ready for it.
+    pub fn next_session(&mut self) -> Option<Command> {
+        if self.phase != Phase::Ready || self.turn.is_some() || self.opening.is_some() {
+            return None;
+        }
+        let mut title = None;
+        let (id, cwd, keep) = match self.wanted.take()? {
+            Open::New => (None, self.cwd.clone(), false),
+            Open::Load(id, cwd, known) => {
+                title = known;
+                (Some(id), cwd, false)
+            }
+            Open::Resume => {
+                let id = self.session_id().cloned();
+                if id.is_some() && !self.features.load_session {
+                    self.notice(
+                        Level::Info,
+                        "this agent cannot load sessions, it does not know what was said before",
+                    );
+                }
+                let id = id.filter(|_| self.features.load_session);
+                (id, self.cwd.clone(), true)
+            }
+        };
+        let mut state = Box::new(Self::new(cwd.clone()));
+        state.replay = true;
+        state.title = title;
+        self.opening = Some(Opening {
+            id: id.clone(),
+            keep,
+            state,
+        });
+        Some(match id {
+            Some(id) => Command::LoadSession { id, cwd },
+            None => Command::NewSession { cwd },
+        })
+    }
+
+    /// The agent did not take the command for a session.
+    pub fn not_opened(&mut self, why: &str) {
+        let failed = AgentEvent::Failed {
+            request: Request::LoadSession,
+            message: why.into(),
+        };
+        // It has no session, and no time matters here.
+        self.record(failed, Instant::now());
+    }
+
+    /// Whether prompts cannot be sent before the user does something.
+    pub fn is_without_session(&self) -> bool {
+        self.activity() == Activity::NoSession
+    }
+
+    /// The session that the user can come back to.
+    pub fn session_id(&self) -> Option<&SessionId> {
+        self.session.as_ref().or(self.lost.as_ref())
+    }
+
+    /// Another agent runs from now on. It goes on with the same session.
+    pub fn restarted(&mut self, now: Instant) {
+        if self.turn.is_some() {
+            let why = "the agent was restarted".into();
+            self.turn_ended(&StopReason::Error(why), now);
+        }
+        self.asks.clear();
+        self.opening = None;
+        self.phase = Phase::Starting;
+        self.wanted = Some(Open::Resume);
+    }
+
+    /// Whether the user should hear that the agent does not stop its work. Once for
+    /// a turn.
+    pub fn ignores_cancel(&mut self, now: Instant) -> bool {
+        let Some(turn) = &mut self.turn else {
+            return false;
+        };
+        let since = turn.cancelling.filter(|_| !turn.told);
+        let is_late = since.is_some_and(|t| now.saturating_duration_since(t) >= CANCEL_LIMIT);
+        turn.told |= is_late;
+        is_late
+    }
+
+    /// The prompt that [`State::next_prompt`] gave could not be sent.
+    pub fn not_sent(&mut self, text: String) {
+        self.turn = None;
+        self.turns = self.turns.saturating_sub(1);
+        if self.blocks.last().is_some_and(|b| b.kind == Kind::Prompt) {
+            self.blocks.pop();
+        }
+        self.queue.push_front(text);
+    }
+
+    /// The session is there: what was collected takes the place of what we had.
+    fn opened(&mut self, session: SessionId, now: Instant) {
+        self.session = Some(session);
+        self.lost = None;
+        let Some(Opening { keep, state, .. }) = self.opening.take() else {
+            return;
+        };
+        let mut new = *state;
+        new.interrupt_tools(now);
+        self.cwd = new.cwd;
+        self.options = new.options;
+        self.commands = new.commands;
+        self.plan = None;
+        self.tools.clear();
+        if keep {
+            // It has the history already.
+            self.title = new.title.or(self.title.take());
+            if new.usage != Usage::default() {
+                self.usage = new.usage;
+            }
+            return;
+        }
+        self.title = new.title;
+        self.usage = new.usage;
+        // Without a transcript there are only messages about the start.
+        if self
+            .blocks
+            .iter()
+            .all(|b| matches!(b.kind, Kind::Notice(_)))
+            && self.epoch == 0
+        {
+            self.lines += new.lines;
+            self.blocks.append(&mut new.blocks);
+        } else {
+            self.lines = new.lines;
+            self.blocks = new.blocks;
+        }
+        self.epoch += 1;
     }
 
     /// The next prompt to send, if the agent is free. It counts as sent.
     pub fn next_prompt(&mut self, now: Instant) -> Option<Command> {
-        if self.phase != Phase::Ready || self.turn.is_some() {
+        let is_free = self.turn.is_none() && self.opening.is_none() && self.wanted.is_none();
+        if self.phase != Phase::Ready || !is_free {
             return None;
         }
         let session = self.session.clone()?;
         let text = self.queue.pop_front()?;
         self.push(Kind::Prompt, &text);
         self.plan = None;
+        self.turns += 1;
         self.turn = Some(Turn {
             started: now,
-            cancelling: false,
+            cancelling: None,
+            told: false,
         });
         Some(Command::Prompt { session, text })
     }
 
     /// The command to cancel the turn, if there is one.
-    pub fn cancel(&mut self) -> Option<Command> {
-        let turn = self.turn.as_mut().filter(|t| !t.cancelling)?;
-        turn.cancelling = true;
+    pub fn cancel(&mut self, now: Instant) -> Option<Command> {
+        let turn = self.turn.as_mut().filter(|t| t.cancelling.is_none())?;
+        turn.cancelling = Some(now);
         self.asks.clear();
         self.session
             .clone()
@@ -276,12 +461,34 @@ impl State {
     }
 
     pub fn apply(&mut self, event: AgentEvent, now: Instant) {
+        if let AgentEvent::SessionStarted { session } = event {
+            self.opened(session, now);
+            return;
+        }
+        if let Some(id) = event.session() {
+            let is_ours = self.session.as_ref() == Some(id);
+            if let Some(opening) = &mut self.opening
+                && (opening.id.as_ref() == Some(id) || (opening.id.is_none() && !is_ours))
+            {
+                opening.state.record(event, now);
+                return;
+            }
+            // Late words of a session that we left, or work for another one.
+            if !is_ours && self.session.is_some() {
+                return;
+            }
+        }
+        self.record(event, now);
+    }
+
+    fn record(&mut self, event: AgentEvent, now: Instant) {
         match event {
-            AgentEvent::Ready { agent, .. } => {
+            AgentEvent::Ready { agent, features } => {
                 self.phase = Phase::Ready;
                 self.agent = agent;
+                self.features = features;
             }
-            AgentEvent::SessionStarted { session } => self.session = Some(session),
+            AgentEvent::SessionStarted { .. } => {}
             AgentEvent::Turn {
                 state: TurnState::Idle(reason),
                 ..
@@ -304,7 +511,11 @@ impl State {
                     None => self.plan = Some(self.push(Kind::Plan(entries), "")),
                 }
             }
-            AgentEvent::Permission { request, ask, .. } => {
+            AgentEvent::Permission {
+                request, mut ask, ..
+            } => {
+                // The same number for the same thing, whatever the agent puts first.
+                ask.options.sort_by_key(|option| option.kind);
                 // The same details go to the tool in the transcript.
                 self.tool(ask.tool.clone(), ask.details.clone(), now);
                 self.asks.push_back(Ask { request, ask });
@@ -317,7 +528,22 @@ impl State {
                 self.usage = Usage { cost, ..usage };
             }
             AgentEvent::Title { title, .. } => self.title = title,
-            AgentEvent::Failed { message, .. } => self.notice(Level::Error, &message),
+            AgentEvent::Failed { request, message } => {
+                let what = match request {
+                    Request::NewSession => "cannot start a session",
+                    Request::LoadSession => "cannot load the session",
+                    Request::ListSessions => "cannot list the sessions",
+                    Request::SetOption => "cannot change the setting",
+                };
+                if matches!(request, Request::NewSession | Request::LoadSession)
+                    && let Some(opening) = self.opening.take()
+                    && opening.keep
+                {
+                    // This agent does not know the session we had.
+                    self.lost = self.session.take().or(self.lost.take());
+                }
+                self.notice(Level::Error, &format!("{what}: {message}"));
+            }
             AgentEvent::Warning(text) => self.notice(Level::Info, &text),
             AgentEvent::Closed(reason) => {
                 if let CloseReason::Failed { message, stderr } = &reason {
@@ -329,6 +555,7 @@ impl State {
                     self.notice(Level::Error, &text);
                 }
                 self.asks.clear();
+                self.opening = None;
                 self.phase = Phase::Closed(reason);
             }
         }
@@ -337,18 +564,7 @@ impl State {
     fn turn_ended(&mut self, reason: &StopReason, now: Instant) {
         self.turn = None;
         self.asks.clear();
-        for at in self.tools.values() {
-            if let Some(block) = self.blocks.get_mut(*at)
-                && let Kind::Tool(tool) = &mut block.kind
-                && matches!(tool.state, ToolState::Pending | ToolState::Running)
-            {
-                tool.state = ToolState::Interrupted;
-                tool.ended = Some(now);
-                block.revision += 1;
-            }
-        }
-        // Later updates for old tools still find them by a new block.
-        self.tools.clear();
+        self.interrupt_tools(now);
         match reason {
             StopReason::Done => {}
             StopReason::Cancelled => self.notice(Level::Info, "cancelled"),
@@ -362,6 +578,22 @@ impl State {
             StopReason::Other(why) => self.notice(Level::Info, &format!("stopped: {why}")),
             StopReason::Error(why) => self.notice(Level::Error, why),
         }
+    }
+
+    /// Tools that did not end never will.
+    fn interrupt_tools(&mut self, now: Instant) {
+        for at in self.tools.values() {
+            if let Some(block) = self.blocks.get_mut(*at)
+                && let Kind::Tool(tool) = &mut block.kind
+                && matches!(tool.state, ToolState::Pending | ToolState::Running)
+            {
+                tool.state = ToolState::Interrupted;
+                tool.ended = Some(now);
+                block.revision += 1;
+            }
+        }
+        // Later updates for old tools still find them by a new block.
+        self.tools.clear();
     }
 
     fn text(&mut self, role: Role, message: Option<MessageId>, text: &str) {
@@ -396,7 +628,9 @@ impl State {
                     state: ToolState::Pending,
                     input: Vec::new(),
                     content: Vec::new(),
-                    started: now,
+                    kind: None,
+                    locations: Vec::new(),
+                    started: (!self.replay).then_some(now),
                     ended: None,
                 };
                 let at = self.push(Kind::Tool(tool), "");
@@ -424,6 +658,12 @@ impl State {
         }
         if let Some(input) = patch.input {
             tool.input = input;
+        }
+        // A question about a tool can know less about it than the call.
+        let kind = patch.kind.filter(|kind| *kind != ToolKind::Other);
+        tool.kind = kind.or(tool.kind).or(patch.kind);
+        if let Some(locations) = patch.locations {
+            tool.locations = locations;
         }
         let state = match patch.status {
             Some(ToolStatus::Pending) => ToolState::Pending,
@@ -454,10 +694,27 @@ impl State {
             // It has all of the output.
             block.text.clear();
         }
+        if tool.state == ToolState::Completed {
+            self.changed.extend(changed_files(tool));
+        }
         if changed {
             block.revision += 1;
         }
     }
+}
+
+/// The files that a tool changed, as far as the agent says so.
+fn changed_files(tool: &Tool) -> impl Iterator<Item = String> + '_ {
+    let changes = matches!(
+        tool.kind,
+        Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Move)
+    );
+    let named = tool.locations.iter().filter(move |_| changes);
+    let diffs = tool.content.iter().filter_map(|content| match content {
+        ToolContent::Diff { path, .. } => Some(path.clone()),
+        ToolContent::Text(_) => None,
+    });
+    named.map(|location| location.path.clone()).chain(diffs)
 }
 
 fn newlines(text: &str) -> u64 {
@@ -475,8 +732,12 @@ mod tests {
     fn state() -> State {
         let mut state = State::new("/".into());
         let agent = AgentInfo::default();
-        let features = crate::model::Features::default();
+        let features = Features {
+            load_session: true,
+            list_sessions: true,
+        };
         state.apply(AgentEvent::Ready { agent, features }, Instant::now());
+        assert!(state.next_session().is_some());
         state.apply(
             AgentEvent::SessionStarted { session: sid() },
             Instant::now(),
@@ -511,6 +772,198 @@ mod tests {
         state.apply(event, Instant::now());
     }
 
+    fn started(state: &mut State, id: &str) {
+        let session = SessionId(id.into());
+        state.apply(AgentEvent::SessionStarted { session }, Instant::now());
+    }
+
+    fn say_in(state: &mut State, session: &str, text: &str) {
+        let event = AgentEvent::Text {
+            session: SessionId(session.into()),
+            role: Role::Agent,
+            message: Some(MessageId(text.into())),
+            text: text.into(),
+        };
+        state.apply(event, Instant::now());
+    }
+
+    fn texts(state: &State) -> Vec<&str> {
+        state.blocks.iter().map(Block::text).collect()
+    }
+
+    #[test]
+    fn loading_takes_the_place_only_when_it_works() {
+        let mut state = state();
+        say_in(&mut state, "s", "ours");
+        let load = |state: &mut State| {
+            state.want(Open::Load(
+                SessionId("old".into()),
+                "/old".into(),
+                Some("title".into()),
+            ));
+            let command = state.next_session();
+            assert!(matches!(command, Some(Command::LoadSession { .. })));
+            assert_eq!(state.activity(), Activity::Starting);
+            say_in(state, "old", "history");
+            state.queue.push_back("later".into());
+            assert_eq!(state.next_prompt(Instant::now()), None, "not yet");
+        };
+        load(&mut state);
+        say_in(&mut state, "s", "late");
+        assert_eq!(texts(&state), ["ours", "late"]);
+        let failed = AgentEvent::Failed {
+            request: Request::LoadSession,
+            message: "no".into(),
+        };
+        state.apply(failed, Instant::now());
+        assert_eq!(state.session, Some(sid()), "the old one still works");
+        assert_eq!(state.activity(), Activity::Idle);
+        assert_eq!(state.blocks.len(), 3);
+
+        let epoch = state.epoch;
+        load(&mut state);
+        started(&mut state, "old");
+        assert_eq!(texts(&state), ["history"]);
+        assert_eq!(state.cwd, PathBuf::from("/old"));
+        assert_eq!(state.title.as_deref(), Some("title"));
+        assert_ne!(state.epoch, epoch);
+        say_in(&mut state, "s", "too late");
+        assert_eq!(texts(&state), ["history"]);
+        assert!(state.next_prompt(Instant::now()).is_some());
+    }
+
+    #[test]
+    fn a_restart_keeps_the_transcript() {
+        let now = Instant::now();
+        let mut state = state();
+        state.queue.push_back("a".into());
+        assert!(state.next_prompt(now).is_some());
+        say_in(&mut state, "s", "ours");
+        state.restarted(now);
+        assert_eq!(state.turn, None);
+        let before = state.blocks.len();
+        let ready = |state: &mut State, load_session| {
+            let agent = AgentInfo::default();
+            let features = Features {
+                load_session,
+                list_sessions: false,
+            };
+            state.apply(AgentEvent::Ready { agent, features }, now);
+            state.next_session()
+        };
+        let command = ready(&mut state, true);
+        assert!(matches!(command, Some(Command::LoadSession { id, .. }) if id == sid()));
+        say_in(&mut state, "s", "ours, from its history");
+        started(&mut state, "s");
+        assert_eq!(state.blocks.len(), before);
+
+        // It does not know the session: nothing is lost, and the id is kept.
+        state.restarted(now);
+        assert!(ready(&mut state, true).is_some());
+        state.not_opened("gone");
+        assert_eq!(state.activity(), Activity::NoSession);
+        assert_eq!(state.session_id(), Some(&sid()));
+        assert_eq!(state.blocks.len(), before + 1);
+
+        // It cannot load: a new session, and the user is told.
+        state.restarted(now);
+        let command = ready(&mut state, false);
+        assert!(matches!(command, Some(Command::NewSession { .. })));
+        started(&mut state, "s2");
+        assert_eq!(state.blocks.len(), before + 2);
+    }
+
+    #[test]
+    fn an_agent_that_does_not_stop() {
+        let now = Instant::now();
+        let mut state = state();
+        state.queue.push_back("a".into());
+        assert!(state.next_prompt(now).is_some());
+        assert!(!state.ignores_cancel(now + CANCEL_LIMIT * 2));
+        assert!(state.cancel(now).is_some());
+        assert!(!state.ignores_cancel(now + CANCEL_LIMIT / 2));
+        assert!(state.ignores_cancel(now + CANCEL_LIMIT));
+        assert!(!state.ignores_cancel(now + CANCEL_LIMIT * 2), "once");
+    }
+
+    #[test]
+    fn a_prompt_that_was_not_sent_comes_back() {
+        let now = Instant::now();
+        let mut state = state();
+        state.queue.extend(["a".into(), "b".into()]);
+        assert!(state.next_prompt(now).is_some());
+        state.not_sent("a".into());
+        assert_eq!(state.queue, ["a", "b"]);
+        assert_eq!((state.blocks.len(), state.turns), (0, 0));
+        assert_eq!(state.activity(), Activity::Idle);
+    }
+
+    #[test]
+    fn allowing_once_comes_first() {
+        let mut state = state();
+        let option = |kind| crate::model::PermissionOption {
+            id: format!("{kind:?}"),
+            name: String::new(),
+            kind,
+        };
+        use crate::model::PermissionKind::*;
+        let options = [Unknown, RejectAlways, AllowAlways, RejectOnce, AllowOnce];
+        let ask = PermissionAsk {
+            tool: ToolId("t".into()),
+            details: ToolPatch::default(),
+            options: options.map(option).into(),
+        };
+        let event = AgentEvent::Permission {
+            session: sid(),
+            request: PermissionId(1),
+            ask,
+        };
+        state.apply(event, Instant::now());
+        let kinds = state.asks[0].ask.options.iter().map(|o| o.kind);
+        assert!(kinds.eq([AllowOnce, AllowAlways, RejectOnce, RejectAlways, Unknown]));
+    }
+
+    #[test]
+    fn files_that_changed() {
+        let mut state = state();
+        let patch = |kind, status, path: &str| ToolPatch {
+            kind: Some(kind),
+            status: Some(status),
+            locations: Some(vec![Location {
+                path: path.into(),
+                line: None,
+            }]),
+            ..ToolPatch::default()
+        };
+        let done = ToolStatus::Completed;
+        tool(&mut state, "1", patch(ToolKind::Edit, done, "edited"));
+        // As goose does it: the question does not know the kind.
+        let call = ToolPatch {
+            kind: Some(ToolKind::Edit),
+            ..ToolPatch::default()
+        };
+        tool(&mut state, "5", call);
+        tool(&mut state, "5", patch(ToolKind::Other, done, "asked"));
+        tool(&mut state, "2", patch(ToolKind::Read, done, "read"));
+        tool(
+            &mut state,
+            "3",
+            patch(ToolKind::Edit, ToolStatus::Failed, "failed"),
+        );
+        let diff = ToolContent::Diff {
+            path: "diff".into(),
+            old: None,
+            new: "x".into(),
+        };
+        let content = ToolPatch {
+            content: Some(vec![diff]),
+            status: Some(done),
+            ..ToolPatch::default()
+        };
+        tool(&mut state, "4", content);
+        assert!(state.changed.iter().eq(["asked", "diff", "edited"]));
+    }
+
     #[test]
     fn messages_are_joined() {
         let mut state = state();
@@ -539,12 +992,12 @@ mod tests {
         assert_eq!(state.next_prompt(now), None);
         idle(&mut state, StopReason::Done);
         assert!(state.next_prompt(now).is_some());
-        assert!(state.cancel().is_some());
+        assert!(state.cancel(now).is_some());
         assert_eq!(state.activity(), Activity::Cancelling);
-        assert_eq!(state.cancel(), None, "once");
+        assert_eq!(state.cancel(now), None, "once");
         idle(&mut state, StopReason::Cancelled);
         assert_eq!(state.activity(), Activity::Idle);
-        assert_eq!(state.cancel(), None);
+        assert_eq!(state.cancel(now), None);
     }
 
     #[test]

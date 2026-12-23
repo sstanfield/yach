@@ -13,6 +13,7 @@ pub mod clipboard;
 pub mod editor;
 mod line;
 mod permission;
+pub mod picker;
 pub mod sanitize;
 mod status;
 pub mod terminal;
@@ -22,6 +23,7 @@ mod transcript;
 use editor::{Drawing, EditorBox};
 use line::{Line, Look, Style};
 use permission::Panel;
+use picker::Picker;
 use terminal::{Input, Item};
 use transcript::{Hit, Transcript, Unit};
 
@@ -44,10 +46,11 @@ const DRAG_SCROLL: Duration = Duration::from_millis(40);
 const WHEEL: isize = 3;
 
 const BROWSE_HINT: &str = "Up/Down block, Enter fold, y copy, v select, Esc back";
+const PICK_HINT: &str = "Up/Down and Enter choose, Esc goes back";
 const CARET_HINT: &str = "arrows move, Space marks the start, Enter copies, Esc back";
 
 /// A time for people. Tenths only for what does not change any more.
-fn duration(time: Duration, tenths: bool) -> String {
+pub fn duration(time: Duration, tenths: bool) -> String {
     let seconds = time.as_secs();
     match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
         (0, 0, s) if tenths && s < 10 => format!("{:.1}s", time.as_secs_f64()),
@@ -67,6 +70,10 @@ pub enum Action {
     /// Stop the turn.
     Cancel,
     Answer(PermissionAnswer),
+    /// The item with this index of the list.
+    Picked(usize),
+    /// Start the agent again.
+    Restart,
     Copy(String),
     /// Turn the mouse on or off.
     ToggleMouse,
@@ -104,12 +111,17 @@ pub struct Ui {
     size: (usize, usize),
     view: Transcript,
     panel: Panel,
+    picker: Option<Picker>,
+    /// The transcript that the view belongs to.
+    epoch: u32,
     browse: Option<Browse>,
     mouse: bool,
     press: Option<Press>,
     /// The last click: when, where and how many.
     clicks: Option<(Instant, (usize, usize), usize)>,
     message: Option<(String, Instant)>,
+    /// The last key that was not for reading a permission request.
+    last_key: Option<Instant>,
     /// Ctrl-C was pressed at this time, once more quits.
     quitting: Option<Instant>,
     /// The bytes of a paste that has not ended.
@@ -133,11 +145,14 @@ impl Ui {
             size: (0, 0),
             view: Transcript::new(look),
             panel: Panel::default(),
+            picker: None,
+            epoch: 0,
             browse: None,
             mouse: true,
             press: None,
             clicks: None,
             message: None,
+            last_key: None,
             quitting: None,
             paste: None,
             marks_paste: false,
@@ -151,6 +166,32 @@ impl Ui {
 
     pub fn say(&mut self, message: impl Into<String>, now: Instant) {
         self.message = Some((message.into(), now));
+    }
+
+    /// Let the user choose from a list, or change the list that is shown.
+    pub fn pick(&mut self, picker: Picker) {
+        self.picker = Some(picker);
+        self.browse = None;
+        self.view.clear_selection();
+    }
+
+    pub fn stop_picking(&mut self) {
+        self.picker = None;
+    }
+
+    pub fn is_picking(&self) -> bool {
+        self.picker.is_some()
+    }
+
+    /// Start over when the transcript is another one.
+    fn follow(&mut self, state: &State) {
+        if self.epoch != state.epoch {
+            self.epoch = state.epoch;
+            self.view = Transcript::new(self.look);
+            self.view.resize(self.size.0, self.input_row);
+            self.browse = None;
+            self.press = None;
+        }
     }
 
     pub fn set_mouse(&mut self, on: bool) {
@@ -185,6 +226,7 @@ impl Ui {
         editor: &mut EditorBox<'_>,
         now: Instant,
     ) -> io::Result<String> {
+        self.follow(state);
         let mut out = String::new();
         if self.size != size {
             self.size = size;
@@ -214,15 +256,15 @@ impl Ui {
         // The transcript keeps some rows, the rest is for the editor or panel.
         let most = height - 1 - MIN_TRANSCRIPT;
         self.reserved = height - most;
-        let ask = state.asks.front();
-        let (panel, drawing) = match ask {
-            Some(ask) => {
+        let (panel, drawing) = match (state.asks.front(), &mut self.picker) {
+            (Some(ask), _) => {
                 let waiting = state.asks.len();
                 let size = (width, most);
                 let rows = self.panel.draw(ask, waiting, now, size, self.look);
                 (rows, None)
             }
-            None => (Vec::new(), Some(editor.draw(self.reserved)?)),
+            (None, Some(picker)) => (picker.draw((width, most), self.look), None),
+            (None, None) => (Vec::new(), Some(editor.draw(self.reserved)?)),
         };
         let input_rows = drawing.as_ref().map_or(panel.len(), |d| d.rows).min(most);
         self.input_row = height - 1 - input_rows;
@@ -270,6 +312,8 @@ impl Ui {
             Some(_) => CARET_HINT,
             None => BROWSE_HINT,
         });
+        let is_list = self.picker.is_some() && state.asks.is_empty();
+        let hint = hint.or(is_list.then_some(PICK_HINT));
         let message = self.message.as_ref().map(|(text, _)| text.as_str());
         let status = status::draw(state, now, message.or(hint), self.mouse, width, self.look);
         self.put_rows(&mut out, height - 1, vec![status]);
@@ -343,6 +387,7 @@ impl Ui {
         editor: &mut EditorBox<'_>,
         now: Instant,
     ) -> io::Result<Option<Action>> {
+        self.follow(state);
         let Item { event, raw } = item;
         if let Some(paste) = &mut self.paste {
             if event != Event::PasteEnd {
@@ -350,7 +395,7 @@ impl Ui {
                 return Ok(None);
             }
             let paste = self.paste.take().unwrap_or_default();
-            if state.asks.is_empty() && self.browse.is_none() {
+            if state.asks.is_empty() && self.browse.is_none() && self.picker.is_none() {
                 editor.paste(&pasted(&paste))?;
             }
             return Ok(None);
@@ -392,17 +437,32 @@ impl Ui {
                 self.view.clear_selection();
                 return Ok(None);
             }
+            (KeyCode::PageUp | KeyCode::PageDown, _)
+                if state.asks.is_empty() && self.browse.is_none() && self.picker.is_some() =>
+            {
+                if let Some(picker) = &mut self.picker {
+                    let page = picker.page();
+                    let is_up = key.code == KeyCode::PageUp;
+                    picker.move_by(if is_up { -page } else { page });
+                }
+            }
             (KeyCode::PageUp, _) => self.view.scroll(state, -self.view.page()),
             (KeyCode::PageDown, _) => self.view.scroll(state, self.view.page()),
             (KeyCode::Home, CTRL) => self.view.show_start(state),
             (KeyCode::End, CTRL) => self.view.show_end(),
             _ if self.browse.is_some() => return Ok(self.browse_key(key, state, now)),
             _ if !state.asks.is_empty() => return Ok(self.panel_key(key, state, now)),
+            _ if self.picker.is_some() => return Ok(self.picker_key(key)),
             (KeyCode::Char('d'), CTRL) if editor.is_empty() => return Ok(Some(Action::Quit)),
             // Without marks for a paste, keys that come right after are one.
             (KeyCode::Char('\n'), None) if more && !self.marks_paste => editor.paste("\n")?,
-            (KeyCode::Char('\n'), None) if editor.text().trim().is_empty() => {}
+            (KeyCode::Char('\n'), None) if editor.text().trim().is_empty() => {
+                if state.activity() == Activity::Disconnected {
+                    return Ok(Some(Action::Restart));
+                }
+            }
             _ => {
+                self.last_key = Some(now);
                 if editor.key(key)? {
                     self.view.show_end();
                     return Ok(Some(Action::Submit(editor.text())));
@@ -420,7 +480,7 @@ impl Ui {
         ) {
             return Some(Action::Cancel);
         }
-        if self.browse.take().is_some() {
+        if self.browse.take().is_some() || self.picker.take().is_some() {
             return None;
         }
         if !editor.is_empty() {
@@ -437,13 +497,39 @@ impl Ui {
         None
     }
 
+    fn picker_key(&mut self, key: Key) -> Option<Action> {
+        let picker = self.picker.as_mut()?;
+        match (key.code, key.mods) {
+            (KeyCode::Up, None) => picker.move_by(-1),
+            (KeyCode::Down, None) => picker.move_by(1),
+            (KeyCode::Esc, None) => self.picker = None,
+            (KeyCode::Backspace, None) => picker.delete(),
+            (KeyCode::Char('\n'), None) => {
+                let choice = picker.choice()?;
+                self.picker = None;
+                return Some(Action::Picked(choice));
+            }
+            (KeyCode::Char(c), None) if !c.is_control() => picker.typed(c),
+            _ => {}
+        }
+        None
+    }
+
     fn panel_key(&mut self, key: Key, state: &State, now: Instant) -> Option<Action> {
         match (key.code, key.mods) {
             (KeyCode::Up, None) => self.panel.scroll(-1),
             (KeyCode::Down, None) => self.panel.scroll(1),
             (KeyCode::Char(c), None) => {
-                let number = usize::try_from(c.to_digit(10)?).ok()?;
-                return self.choose(number.checked_sub(1)?, state, now);
+                let ask = state.asks.front()?;
+                let last = self.last_key.replace(now);
+                let number = c.to_digit(10).and_then(|n| usize::try_from(n).ok());
+                let option = number.and_then(|n| n.checked_sub(1));
+                if let Some(option) = option.filter(|o| *o < ask.ask.options.len())
+                    && self.panel.may_answer_by_key(ask, last, now)
+                {
+                    return self.choose(option, state, now);
+                }
+                self.say("to answer, wait a moment and press one number", now);
             }
             _ => {}
         }
@@ -560,19 +646,32 @@ impl Ui {
                 usize::from(y).saturating_sub(1),
             )
         };
-        let on_panel = |y: usize| !state.asks.is_empty() && y >= self.input_row;
+        let asks = !state.asks.is_empty();
+        let input_row = self.input_row;
+        let on_list = !asks && self.picker.is_some();
+        let on_panel = |y: usize| (asks || on_list) && y >= input_row;
         match event {
             MouseEvent::Press(button @ (MouseButton::WheelUp | MouseButton::WheelDown), x, y) => {
                 let up = button == MouseButton::WheelUp;
                 let rows = if up { -WHEEL } else { WHEEL };
                 if on_panel(cell(x, y).1) {
-                    self.panel.scroll(rows);
+                    match &mut self.picker {
+                        Some(picker) if on_list => picker.move_by(if up { -1 } else { 1 }),
+                        _ => self.panel.scroll(rows),
+                    }
                 } else {
                     self.view.scroll(state, rows);
                 }
             }
             MouseEvent::Press(MouseButton::Left, x, y) => {
                 let (x, y) = cell(x, y);
+                if let Some(picker) = self.picker.as_ref().filter(|_| on_list && on_panel(y)) {
+                    let item = picker.item_at(y - self.input_row);
+                    if item.is_some() {
+                        self.picker = None;
+                    }
+                    return Ok(item.map(Action::Picked));
+                }
                 if on_panel(y) {
                     let option = self.panel.option_at(y - self.input_row);
                     return Ok(option.and_then(|option| self.choose(option, state, now)));

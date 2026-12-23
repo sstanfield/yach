@@ -1,0 +1,153 @@
+//! The commands of yach itself. Everything else that starts with a slash goes to
+//! the agent.
+
+use crate::model::state::State;
+
+/// A command of yach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Own {
+    Help,
+    Quit,
+    /// Start an empty session.
+    New,
+    /// List the sessions: of this directory, or of all.
+    Sessions {
+        all: bool,
+    },
+    /// Change an option of this category, to a value if there is one.
+    Option(&'static str, Option<String>),
+    /// Choose from all options of the agent.
+    Options,
+    Copy {
+        code: bool,
+    },
+    Save(Option<String>),
+    Restart,
+}
+
+const HELP: &[(&str, &str)] = &[
+    ("/new", "start an empty session"),
+    (
+        "/sessions [all]",
+        "go back to another session, of this directory or of all",
+    ),
+    ("/mode [NAME]", "change how the agent asks for permission"),
+    ("/model [NAME]", "change the model"),
+    ("/options", "change any setting the agent has"),
+    (
+        "/copy [code]",
+        "copy the last answer, or the last code block",
+    ),
+    ("/save [FILE]", "write the transcript to a Markdown file"),
+    (
+        "/restart",
+        "stop the agent, start it again and load the session",
+    ),
+    ("/quit", "leave yach"),
+];
+
+const KEYS: &str = "\
+Enter sends, Ctrl-J is a new line, Up and Down go through old prompts
+Ctrl-C stops the agent, clears the prompt, or quits when pressed twice
+Ctrl-O folds, copies and selects with the keyboard
+PageUp, PageDown, Ctrl-Home, Ctrl-End or the wheel scroll
+F2 gives the mouse to the terminal and takes it back, Ctrl-L draws again";
+
+/// Our command in this prompt. `None` if it is for the agent: also with a space in
+/// front, for a command of the agent with the same name. The error is for the user.
+pub fn parse(prompt: &str) -> Option<Result<Own, String>> {
+    let line = prompt.strip_prefix('/')?.trim_end();
+    if line.contains('\n') {
+        return None;
+    }
+    let (name, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let rest = rest.trim();
+    let text = (!rest.is_empty()).then(|| rest.to_string());
+    let alone = |command: Own| match &text {
+        None => Ok(command),
+        Some(_) => Err(format!("/{name} takes nothing after it")),
+    };
+    Some(match name {
+        "help" => alone(Own::Help),
+        "quit" => alone(Own::Quit),
+        "new" => alone(Own::New),
+        "options" => alone(Own::Options),
+        "restart" => alone(Own::Restart),
+        "mode" => Ok(Own::Option("mode", text)),
+        "model" => Ok(Own::Option("model", text)),
+        "save" => Ok(Own::Save(text)),
+        "sessions" => match rest {
+            "" => Ok(Own::Sessions { all: false }),
+            "all" => Ok(Own::Sessions { all: true }),
+            _ => Err("use /sessions or /sessions all".into()),
+        },
+        "copy" => match rest {
+            "" => Ok(Own::Copy { code: false }),
+            "code" => Ok(Own::Copy { code: true }),
+            _ => Err("use /copy or /copy code".into()),
+        },
+        _ => return None,
+    })
+}
+
+/// The text of `/help`.
+pub fn help(state: &State) -> String {
+    let mut out = String::from("Commands of yach:\n");
+    let mut list = |name: &str, what: &str| {
+        let name = format!("{name:<18}");
+        out.push_str(&format!("  {name} {what}\n"));
+    };
+    HELP.iter().for_each(|(name, what)| list(name, what));
+    if !state.commands.is_empty() {
+        list("", "");
+        out.push_str("Commands of the agent:\n");
+        for command in &state.commands {
+            let hint = command.hint.as_deref().unwrap_or_default();
+            let name = format!("/{} {hint}", command.name);
+            // One line for each, some are long.
+            let what = command.description.lines().next().unwrap_or_default();
+            out.push_str(&format!("  {name:<18} {what}\n"));
+        }
+    }
+    out.push('\n');
+    out.push_str(KEYS);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ours_and_theirs() {
+        assert_eq!(parse("/quit"), Some(Ok(Own::Quit)));
+        assert_eq!(parse("/quit \n"), Some(Ok(Own::Quit)));
+        assert_eq!(parse("/copy  code"), Some(Ok(Own::Copy { code: true })));
+        let mode = Own::Option("mode", Some("smart approve".into()));
+        assert_eq!(parse("/mode smart approve"), Some(Ok(mode)));
+        let save = Own::Save(Some("a b.md".into()));
+        assert_eq!(parse("/save a b.md"), Some(Ok(save)));
+        for wrong in ["/quit now", "/copy x", "/sessions x"] {
+            assert!(matches!(parse(wrong), Some(Err(_))), "{wrong}");
+        }
+        for theirs in [
+            "quit",
+            " /quit",
+            "/quit\nnow",
+            "/unknown",
+            "/",
+            "/quitter",
+            "/etc/hosts is odd",
+        ] {
+            assert_eq!(parse(theirs), None, "{theirs}");
+        }
+    }
+
+    #[test]
+    fn every_command_in_the_help_works() {
+        for (name, _) in HELP {
+            let name = name.split(' ').next().unwrap();
+            assert!(matches!(parse(name), Some(Ok(_))), "{name}");
+        }
+    }
+}

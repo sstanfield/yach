@@ -1,7 +1,7 @@
 # yach design
 
-Status: milestones 0 (except CI) and 1 are done, and 2 except for trying it by
-hand, 2026-12-22.
+Status, 2026-12-22: milestone 1 is done, 0 except for CI. 2 and 3 are built and
+tested. Missing are trying 2 in the named terminals and a day of real work with 3.
 
 yach is a terminal interface for coding agents, written in Rust (MIT license). The first
 version drives an external agent (goose) over the
@@ -67,7 +67,8 @@ src/
   main.rs          wiring, exit codes
   cli.rs           command line arguments
   lib.rs
-  app/             event loop; applies events to state; print.rs for --print
+  app/             event loop and restarts; commands.rs for our own commands;
+                   export.rs for Markdown; print.rs for --print
   model/           session state, transcript, commands and events (no I/O)
   backend/mod.rs   the Backend trait
   backend/acp/     ACP over a child process
@@ -76,9 +77,10 @@ src/
   process.rs       start, watch and stop a child process and all it started
   ui/mod.rs        layout, frames, and what keys and the mouse do
   ui/              transcript (view, folding, selection), text (wrapping), line,
-                   editor, status, permission, sanitize, clipboard, terminal
+                   editor, status, permission, picker, sanitize, clipboard, terminal
                    (modes, features, keys); later markdown and diff
-  config.rs  log.rs
+  config.rs        defaults and where files go
+  log.rs           log and protocol log
   sys.rs           the only module with unsafe code
 ```
 
@@ -179,6 +181,10 @@ The recording is in `tests/fixtures`.
 - It sends updates after the response to a prompt too (usage, title).
 - **Its tools run in process groups of their own.** They stop when goose's stdin
   is closed. When goose is killed they stay.
+- The names of its own tools are in `_meta.goose.toolCall`. yach takes the kind of a
+  tool from there. The permission request says `other` for the same tool.
+- "Always" answers go to `permission.yaml` in its configuration, for all sessions. Test
+  with `GOOSE_PATH_ROOT` set to a directory of its own.
 - It does not report subagents, also when the client supports them. There is a
   tool call `delegate` with the id of the other session in `_meta`, and nothing
   about the work in it. So "agents running" can only count these for now.
@@ -375,28 +381,65 @@ free in pitter (its leader is Ctrl-A) and in sl-liner's keymaps.
 Everything else belongs to sl-liner's keymap (emacs by default, vi optional).
 Esc is left alone because vi mode needs it.
 
-Our own commands (`/quit`, `/sessions`, `/mode`, `/model`, `/copy`, `/save`,
-`/find`, `/help`) are shown separately from the agent's. An unknown `/name` goes
-to the agent as text.
+**Our own commands**, the only ones that do not go to the agent:
 
-- `/copy` copies the last answer, `/copy code` its last code block.
-- `/save [file]` writes the whole transcript as Markdown, unfolded, with mode
-  0600. It does not overwrite a file without asking.
-- `/find text` jumps between matches and unfolds blocks that contain one.
+| Command | Action |
+|---|---|
+| `/help` | Our commands, those of the agent, and the keys |
+| `/new` | An empty session |
+| `/sessions [all]` | Go back to a session of this directory, or of any |
+| `/mode [name]`, `/model [name]` | Change it, from a list without a name |
+| `/options` | Change any setting the agent has |
+| `/copy [code]` | Copy the last answer, or the last code block |
+| `/save [file]` | Write the whole transcript as Markdown, unfolded, with mode 0600. Asks before it overwrites a file. |
+| `/restart` | Stop the agent, start another one and load the session |
+| `/quit` | Leave |
+| `/find text` | Milestone 4: jump between matches, also in folded blocks |
+
+With a space in front a command goes to the agent, for one of the same name. Lists
+take the editor's place: arrows and Enter or a click choose, typing searches, Esc
+goes back.
+
+### Sessions and restarting
+
+What an agent sends while it loads a session is collected apart, and takes the
+place of the transcript only when loading worked. So a session that cannot be
+loaded costs nothing. After a restart our transcript stays, the replayed history is
+dropped: ours has times and output that the agent may not have kept. An agent that
+cannot load sessions gets a new one, and the user is told that it knows nothing.
+
+When the agent dies, prompts that wait go back to the editor. Enter starts it again,
+and sends the prompt if there is one. When it ignores a cancel for 10 seconds, yach
+suggests `/restart`. Each agent has a number, and events of an old one are ignored.
+It is stopped on another thread, which yach waits for before it exits (A4).
+
+Updates for a session that is not the current one are ignored.
+
+### Files
+
+In `$XDG_STATE_HOME/yach`, by default `~/.local/state/yach`, a directory with mode
+0700, and all files 0600:
+
+- `history`: the prompts, written by sl-liner.
+- `log`: starts, ends, errors, what the agent wrote to stderr and what it sent that
+  we do not know. No messages. Put aside as `log.old` over 4 MiB.
+- `protocol-*.jsonl`: every message, only with `--log-protocol`. The form is that of
+  `tests/fixtures`.
+- `transcript-*.md`: what was not saved when a signal or a panic ended yach.
 
 ### On exit
 
 yach leaves the alternate screen and prints a short summary: session title and
-id, turns, time, tokens and cost if known, files the agent reported changing, and
-the command that resumes the session. If it ended because of an error, that comes
-last. After a crash or signal, the unsaved transcript is written to the state
-directory and its path is printed.
+id, prompts, time, tokens and cost if known, files the agent reported changing, and
+the command that resumes the session (`yach --resume ID`). If it ended because of an
+error, that comes last. After a panic or signal, the unsaved transcript is written to
+the state directory and its path is printed. Nothing is printed if nothing was said.
 
 ### Status line
 
 | Field | Meaning |
 |---|---|
-| state | `starting`, `idle`, `working`, `needs approval`, `cancelling` or `disconnected`, with time spent |
+| state | `starting`, `no session`, `idle`, `working`, `needs approval`, `cancelling` or `disconnected`, with time spent |
 | agents | 1 if the main turn is running, plus child sessions reported as running |
 | tasks | tool calls that are pending or in progress, in all sessions |
 | queued | prompts waiting to be sent |
@@ -407,7 +450,7 @@ directory and its path is printed.
 | message | "copied 214 characters", "mouse off" and the like, for a few seconds |
 
 Empty fields are hidden. On narrow terminals fields are dropped from the right;
-state is never dropped. `agents` counts only what the agent reports.
+state is never dropped, and a message is cut off instead. `agents` counts only what the agent reports.
 
 ### Permission requests
 
@@ -415,8 +458,16 @@ The request takes the editor's place, any typed text is kept, and the transcript
 can still be scrolled. It shows the kind of
 operation, the full command or paths, and the agent's options numbered. The
 agent's title is marked as the agent's words. Options can be clicked or chosen by
-number. There is no default answer: Enter does nothing. Keys and clicks before the request has been visible for 300 ms
-are ignored, so typing ahead cannot approve anything. Several requests queue.
+number. There is no default answer: Enter does nothing. Several requests queue.
+
+Two rules keep typed text from approving anything. Keys and clicks before the
+request has been visible for 300 ms are ignored. And a number counts only 700 ms
+after the key before it: a trial with goose showed that a request can appear while
+somebody types a prompt, and the number in it was taken as an answer.
+
+Options are shown in the order allow once, allow always, reject once, reject always,
+whatever the agent sends. goose puts "allow always" first, and keeps such an answer
+for all sessions in its own `permission.yaml`.
 
 ### Untrusted text
 
@@ -514,7 +565,7 @@ Rules for adding a dependency are in `AGENTS.md`.
 | ID | Requirement | Check |
 |---|---|---|
 | S1 | No control sequence from the agent reaches the terminal. | unit tests; tmux test with OSC 52, title, clear and cursor sequences |
-| S2 | Nothing is approved without a deliberate key press. | test: type ahead, then a request arrives |
+| S2 | Nothing is approved without a deliberate key press. | tests: type ahead, then a request arrives; type text with numbers while it is shown |
 | S3 | Permission requests show the whole command and all paths, scrolling if needed. | test with a 200 line command |
 | S4 | Logs are created with mode 0600. Message contents are logged only with `--log-protocol`. | unit test |
 
@@ -577,7 +628,8 @@ Exit conditions:
 - [x] Every status field and state is reachable from a script
       (`cargo run --example demo`).
 - [ ] Tried by hand in patter, in pitter, and in one terminal without the kitty
-      protocol (Terminal.app).
+      protocol (Terminal.app). (The owner found it fine on a quick check, not yet in
+      each of these.)
 
 ### 3. Usable with goose
 
@@ -585,8 +637,9 @@ Joins the two: permissions, cancel, queued prompts, restart, mode and model
 selection, session list and load, input history, `/copy`, `/save` and the exit
 summary.
 
-- [ ] A1, A2 and A3 through the UI; S2, S3 and S4; M7.
-- [ ] Loading an old goose session shows its history.
+- [x] A1, A2 and A3 through the UI; S2, S3 and S4; M7. A1 and A2 also by hand with
+      goose 1.64.0: an edit, a cancel with a running command, `kill -9` and going on.
+- [x] Loading an old goose session shows its history.
 - [ ] You have used it for a day of real work, and what you found is fixed or
       written down.
 

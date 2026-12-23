@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::io::{self, Write};
+use std::path::Path;
 use std::rc::Rc;
 
 use sl_console::event::Key;
@@ -57,9 +58,16 @@ impl Default for Parts {
 }
 
 impl Parts {
+    /// Keep the prompts in this file too, and load those that are there. Only the
+    /// user can read it.
+    pub fn use_file(&mut self, path: &Path) -> io::Result<()> {
+        self.history.set_file_name_and_load_history(path)?;
+        Ok(())
+    }
+
     /// Keep a prompt for the arrow keys.
     pub fn remember(&mut self, prompt: &str) {
-        // It only writes to a file if there is one, then this could fail.
+        // Without the file they are still in memory.
         let _ = self.history.push(prompt);
     }
 }

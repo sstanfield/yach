@@ -11,6 +11,10 @@ use crate::model::state::Ask;
 /// Keys and clicks before the user could read the question do not count.
 const TOO_SOON: Duration = Duration::from_millis(300);
 
+/// A number so soon after another key belongs to a text that somebody types without
+/// looking.
+const TYPING: Duration = Duration::from_millis(700);
+
 #[derive(Debug, Default)]
 pub struct Panel {
     /// The request that is shown, and since when.
@@ -120,6 +124,12 @@ impl Panel {
         self.shown.is_some_and(|(request, since)| {
             request == ask.request && now.saturating_duration_since(since) >= TOO_SOON
         })
+    }
+
+    /// Whether a key now can be an answer, last is when the key before it came.
+    pub fn may_answer_by_key(&self, ask: &Ask, last: Option<Instant>, now: Instant) -> bool {
+        let is_typing = last.is_some_and(|t| now.saturating_duration_since(t) < TYPING);
+        !is_typing && self.may_answer(ask, now)
     }
 
     /// The option in a row of the panel.

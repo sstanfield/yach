@@ -7,7 +7,6 @@
     reason = "only for tests"
 )]
 
-use std::path::Path;
 use std::time::Duration;
 
 use yach::backend::script::{SESSION, ScriptBackend, Step};
@@ -210,10 +209,15 @@ impl Backend for Fragile {
 
 fn main() {
     let start = |sink| {
+        let script: fn(&str) -> Vec<Step> = script;
         let script = ScriptBackend::start(Box::new(script), sink);
         Ok(Box::new(Fragile(script)) as Box<dyn Backend>)
     };
-    if let Err(err) = yach::app::run(start, Path::new("/work/demo")) {
+    let options = yach::app::Options {
+        cwd: "/work/demo".into(),
+        ..yach::app::Options::default()
+    };
+    if let Err(err) = yach::app::run(Box::new(start), options) {
         eprintln!("yach: {err}");
         std::process::exit(1);
     }

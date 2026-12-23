@@ -57,7 +57,10 @@ existing output and key handling must stay the same.
   `eprintln!` while the UI is running.
 - Text from an agent is untrusted. It reaches the screen only as `SafeText`.
 - Never approve a permission request by default, on a timeout, or from keys
-  typed before it appeared.
+  typed before it appeared or as part of a text.
+- Try things with real goose only with `GOOSE_PATH_ROOT` set to a scratch directory:
+  it keeps "always" answers for every session.
+- Tests never use the real state directory. Set `XDG_STATE_HOME`.
 - Join the input thread before leaving raw mode, or the terminal stays raw.
 - sl-liner's output turns the mouse off on every redraw. Filter it (design,
   section 6).

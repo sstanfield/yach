@@ -16,19 +16,31 @@ Options:
   -p, --print PROMPT  Send one prompt, print the answer and exit. Everything the
                       agent asks permission for is refused, but it does not ask
                       for everything: that depends on its own configuration.
+  -r, --resume ID     Go on with a session. /sessions lists them inside of yach.
+  --log-protocol      Write every message to and from the agent to a new file in
+                      the state directory. It contains everything that is said.
   -h, --help          Print this help
   -V, --version       Print the version
+
+Files: the history of prompts and a log are in $XDG_STATE_HOME/yach, by default
+~/.local/state/yach. Only you can read them.
 ";
 
 /// What the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Start the interface.
-    Run { agent: Option<Vec<String>> },
+    Run {
+        agent: Option<Vec<String>>,
+        /// The id of the session to go on with.
+        resume: Option<String>,
+        log_protocol: bool,
+    },
     /// Send one prompt and print the answer.
     Print {
         prompt: String,
         agent: Option<Vec<String>>,
+        log_protocol: bool,
     },
     /// Print [`HELP`].
     Help,
@@ -53,6 +65,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, UsageEr
     let mut args = args.into_iter();
     let mut prompt = None;
     let mut agent = None;
+    let mut resume = None;
+    let mut log_protocol = false;
     // The first of --help and --version wins.
     let mut info = None;
     while let Some(arg) = args.next() {
@@ -64,6 +78,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, UsageEr
                 let text = text.filter(|text| !text.trim().is_empty());
                 prompt = Some(text.ok_or_else(|| UsageError("--print needs a prompt".into()))?);
             }
+            Some("-r" | "--resume") => {
+                let id = args.next().map(utf8).transpose()?;
+                let id = id.filter(|id| !id.trim().is_empty());
+                resume = Some(id.ok_or_else(|| UsageError("--resume needs a session id".into()))?);
+            }
+            Some("--log-protocol") => log_protocol = true,
             Some("--") => {
                 let command = args.by_ref().map(utf8).collect::<Result<Vec<_>, _>>()?;
                 if command.is_empty() {
@@ -77,8 +97,19 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, UsageEr
     }
     Ok(match (info, prompt) {
         (Some(info), _) => info,
-        (None, Some(prompt)) => Action::Print { prompt, agent },
-        (None, None) => Action::Run { agent },
+        (None, Some(_)) if resume.is_some() => {
+            return Err(UsageError("--print cannot go on with a session".into()));
+        }
+        (None, Some(prompt)) => Action::Print {
+            prompt,
+            agent,
+            log_protocol,
+        },
+        (None, None) => Action::Run {
+            agent,
+            resume,
+            log_protocol,
+        },
     })
 }
 
@@ -97,7 +128,20 @@ mod tests {
 
     #[test]
     fn actions() {
-        assert_eq!(parse_strs(&[]), Ok(Action::Run { agent: None }));
+        let run = |agent, resume: Option<&str>, log_protocol| {
+            Ok(Action::Run {
+                agent,
+                resume: resume.map(str::to_string),
+                log_protocol,
+            })
+        };
+        assert_eq!(parse_strs(&[]), run(None, None, false));
+        assert_eq!(parse_strs(&["-r", "a b"]), run(None, Some("a b"), false));
+        assert_eq!(
+            parse_strs(&["--log-protocol", "--resume", "x", "--", "y"]),
+            run(Some(vec!["y".into()]), Some("x"), true)
+        );
+
         for help in ["-h", "--help"] {
             assert_eq!(parse_strs(&[help]), Ok(Action::Help));
         }
@@ -115,6 +159,7 @@ mod tests {
             Ok(Action::Print {
                 prompt: prompt.into(),
                 agent: agent.map(|a| a.iter().map(|s| s.to_string()).collect()),
+                log_protocol: false,
             })
         };
         assert_eq!(parse_strs(&["--print", "--help"]), print("--help", None));
@@ -122,7 +167,15 @@ mod tests {
             parse_strs(&["-p", "hi", "--", "my agent", "--help", "--"]),
             print("hi", Some(&["my agent", "--help", "--"]))
         );
-        for bad in [&["-p"][..], &["-p", " \n"], &["--"], &["-p", "x", "y"]] {
+        for bad in [
+            &["-r"][..],
+            &["-r", ""],
+            &["-r", "x", "-p", "y"],
+            &["-p"],
+            &["-p", " \n"],
+            &["--"],
+            &["-p", "x", "y"],
+        ] {
             assert!(parse_strs(bad).is_err(), "{bad:?}");
         }
     }
