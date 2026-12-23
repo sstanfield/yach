@@ -33,15 +33,68 @@ pub struct Context {
     ids: HashSet<String>,
     /// Calls without a result.
     open: Vec<String>,
+    /// What the user has asked, all of it.
+    prompts: Vec<String>,
+    /// The size of the messages, and of what comes before them.
+    bytes: usize,
+    fixed: usize,
+    /// Tokens that the server has counted, and the bytes of the messages then.
+    counted: Option<(u64, usize)>,
+}
+
+/// Bytes in a token. More for plain English, less for code and numbers: rather make room too
+/// early.
+const PER_TOKEN: usize = 3;
+
+/// No model has tokens that are so long on average.
+const MOST_PER_TOKEN: usize = 16;
+
+/// Results up to this size stay, "Changed 2 places" for example.
+const SMALL: usize = 300;
+
+/// The most of the user's own words that a summary has besides the text of the model.
+const MAX_PROMPTS: usize = 8 * 1024;
+
+/// How large the messages of a request may be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    /// Tokens that the model can read.
+    pub window: u64,
+}
+
+impl Room {
+    /// Above this it is time to make room: the answer needs some, and a summary too.
+    pub fn limit(self) -> u64 {
+        self.window - (self.window / 4).min(16 * 1024)
+    }
+
+    /// The most that still leaves room for a summary.
+    fn most(self) -> u64 {
+        self.window - self.window / 16
+    }
+
+    /// What stays word for word.
+    pub fn keep(self) -> u64 {
+        (self.window / 4).min(20_000)
+    }
+
+    /// The most of one result, in bytes.
+    pub fn result(self) -> usize {
+        usize::try_from(self.window / 4).map_or(usize::MAX, |tokens| tokens * PER_TOKEN)
+    }
 }
 
 impl Context {
     pub fn new(system: String) -> Self {
         Self {
+            fixed: system.len() + tools::declared().to_string().len(),
             system,
             messages: Vec::new(),
             ids: HashSet::new(),
             open: Vec::new(),
+            prompts: Vec::new(),
+            bytes: 0,
+            counted: None,
         }
     }
 
@@ -49,6 +102,9 @@ impl Context {
     /// has, each call gets exactly one result, right after it: servers refuse a history
     /// where one is missing.
     pub fn add(&mut self, entry: &Entry, keep_thoughts: bool) {
+        if let Entry::Prompt(text) = entry {
+            self.prompts.push(text.clone());
+        }
         match entry {
             Entry::Prompt(text) | Entry::Note(text) => {
                 self.close();
@@ -60,11 +116,24 @@ impl Context {
                 thoughts,
                 field,
                 calls,
+                used,
                 ..
             } => {
                 self.close();
                 let thoughts = field.as_ref().filter(|_| keep_thoughts).zip(Some(thoughts));
                 self.answer(text, thoughts, calls);
+                // Some servers may leave out what they had read before.
+                let least = ((self.fixed + self.bytes) / MOST_PER_TOKEN) as u64;
+                let used = used.filter(|used| *used >= least);
+                self.counted = used.map(|used| (used, self.bytes)).or(self.counted);
+            }
+            Entry::Cleared { keep } => {
+                self.close();
+                self.clear(*keep);
+            }
+            Entry::Summary { text, keep } => {
+                self.close();
+                self.replace(text, *keep);
             }
             Entry::Result { id, text, .. } => {
                 if let Some(at) = self.open.iter().position(|open| open == id) {
@@ -90,9 +159,166 @@ impl Context {
         }
     }
 
+    fn push(&mut self, message: Value) {
+        self.bytes += size(&message);
+        self.messages.push(message);
+    }
+
     fn result(&mut self, id: &str, text: &str) {
-        self.messages
-            .push(json!({"role": "tool", "tool_call_id": id, "content": text}));
+        self.push(json!({"role": "tool", "tool_call_id": id, "content": text}));
+    }
+
+    // ----- the size -----
+
+    /// Tokens of the next request, as the server has counted and estimated for what is new.
+    pub fn size(&self) -> u64 {
+        let (counted, bytes) = match self.counted {
+            Some((tokens, then)) => (tokens, self.bytes.saturating_sub(then)),
+            None => (0, self.fixed + self.bytes),
+        };
+        counted + tokens(bytes)
+    }
+
+    /// Tokens of a part of it, in the proportion that the server has counted.
+    fn share(&self, bytes: usize) -> u64 {
+        let all = (self.fixed + self.bytes).max(1) as u64;
+        self.size().saturating_mul(bytes as u64) / all
+    }
+
+    /// Where the last messages start that are together at most so large. Never between a
+    /// call and its result.
+    fn tail(&self, most: u64) -> usize {
+        let mut sum = 0;
+        let mut start = self.messages.len();
+        for (at, message) in self.messages.iter().enumerate().rev() {
+            sum += size(message);
+            if self.share(sum) > most {
+                break;
+            }
+            if message["role"] != "tool" {
+                start = at;
+            }
+        }
+        start
+    }
+
+    /// How many messages stay when room is made, and whether anything goes then.
+    pub fn keep(&self, room: Room) -> Option<usize> {
+        let start = self.tail(room.keep());
+        (start > 0).then(|| self.messages.len() - start)
+    }
+
+    /// How many messages keep their results when just enough of the old ones are left out,
+    /// or `None` if that is not enough. The model may not have used the last ones yet.
+    pub fn clear_some(&self, room: Room) -> Option<usize> {
+        let most = room.limit() / 3 * 2;
+        let (all, before) = (self.messages.len(), self.size());
+        let mut freed = 0;
+        for (at, message) in self
+            .messages
+            .iter()
+            .enumerate()
+            .take(self.tail(room.keep()))
+        {
+            if let Some(short) = cleared(message) {
+                freed += size(message) - size(&short);
+                if before.saturating_sub(self.share(freed)) <= most {
+                    return Some(all - at - 1);
+                }
+            }
+        }
+        None
+    }
+
+    fn clear(&mut self, keep: usize) {
+        let old = self.messages.len().saturating_sub(keep);
+        let mut messages = std::mem::take(&mut self.messages);
+        for message in messages.iter_mut().take(old) {
+            if let Some(short) = cleared(message) {
+                *message = short;
+            }
+        }
+        let left = messages.iter().map(size).sum();
+        self.counted = Some((self.share(self.fixed + left), left));
+        (self.messages, self.bytes) = (messages, left);
+    }
+
+    /// The text takes the place of all but the last messages.
+    fn replace(&mut self, text: &str, keep: usize) {
+        let start = self.messages.len().saturating_sub(keep);
+        let tail = self.messages.split_off(start);
+        let (before, all) = (self.size(), (self.fixed + self.bytes).max(1) as u64);
+        self.messages.clear();
+        self.user(text);
+        // Results whose call is gone: only in a file that is damaged.
+        for message in tail.into_iter().skip_while(|m| m["role"] == "tool") {
+            match message["content"].as_str() {
+                Some(text) if message["role"] == "user" => self.user(text),
+                _ => self.push(message),
+            }
+        }
+        self.bytes = self.messages.iter().map(size).sum();
+        let left = (self.fixed + self.bytes) as u64;
+        self.counted = Some((before.saturating_mul(left) / all, self.bytes));
+    }
+
+    /// The request for a summary: everything, so that the server knows its start, or as much
+    /// of the end as fits.
+    pub fn ask_for_summary(&self, model: &Model, question: &str, room: Option<Room>) -> Value {
+        let mut all = self.copy();
+        if let Some(room) = room.filter(|room| self.size() > room.most()) {
+            all.clear(0);
+            let fixed = all.share(all.fixed + question.len());
+            let start = all.tail(room.limit().saturating_sub(fixed));
+            if start > 0 {
+                let keep = all.messages.len() - start;
+                all.replace("[yach: what was before this is left out.]", keep);
+            }
+        }
+        all.user(question);
+        all.body(model)
+    }
+
+    fn copy(&self) -> Self {
+        Self {
+            system: self.system.clone(),
+            messages: self.messages.clone(),
+            ids: HashSet::new(),
+            open: Vec::new(),
+            prompts: Vec::new(),
+            ..*self
+        }
+    }
+
+    /// What the user has asked and the last messages do not have, word for word. The last
+    /// words count most.
+    pub fn old_prompts(&self, keep: usize, room: Room) -> String {
+        let start = self.messages.len().saturating_sub(keep);
+        let tail = self.messages.get(start..).unwrap_or_default();
+        let is_there = |prompt: &str| {
+            let mut texts = tail.iter().filter(|m| m["role"] == "user");
+            texts.any(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(prompt))
+            })
+        };
+        let mut room = MAX_PROMPTS.min(room.result() / 4);
+        let mut found = Vec::new();
+        for prompt in self.prompts.iter().rev().filter(|text| !is_there(text)) {
+            let end = prompt.floor_char_boundary(room);
+            room -= end;
+            let is_cut = end < prompt.len();
+            let more = if is_cut { " [… cut off]" } else { "" };
+            if end > 0 {
+                found.push(format!("- {}{more}", prompt.get(..end).unwrap_or_default()));
+            }
+            if is_cut {
+                break;
+            }
+        }
+        found.reverse();
+        found.join("\n")
     }
 
     fn user(&mut self, text: &str) {
@@ -104,10 +330,12 @@ impl Context {
             .filter(|last| last["role"] == "user")
         {
             let before = last["content"].as_str().unwrap_or_default();
+            let old = size(last);
             last["content"] = format!("{before}\n\n{text}").into();
+            self.bytes += size(last) - old;
             return;
         }
-        self.messages.push(json!({"role": "user", "content": text}));
+        self.push(json!({"role": "user", "content": text}));
     }
 
     /// An id for a call: the one of the server, or a new one if that is of no use.
@@ -145,11 +373,15 @@ impl Context {
             self.open = calls.iter().map(|call| call.id.clone()).collect();
             self.ids.extend(self.open.iter().cloned());
         }
-        self.messages.push(message);
+        self.push(message);
     }
 
     /// The body of a request.
     pub fn request(&self, model: &Model) -> Vec<u8> {
+        self.body(model).to_string().into_bytes()
+    }
+
+    fn body(&self, model: &Model) -> Value {
         let mut messages = vec![json!({"role": "system", "content": self.system})];
         messages.extend_from_slice(&self.messages);
         let mut body = json!({
@@ -168,8 +400,32 @@ impl Context {
                 }
             }
         }
-        body.to_string().into_bytes()
+        body
     }
+}
+
+fn size(message: &Value) -> usize {
+    message.to_string().len()
+}
+
+fn tokens(bytes: usize) -> u64 {
+    (bytes / PER_TOKEN) as u64
+}
+
+/// The message without its long result. The same each time, also when a session is loaded.
+fn cleared(message: &Value) -> Option<Value> {
+    let text = message["content"].as_str()?;
+    if message["role"] != "tool" || text.len() <= SMALL {
+        return None;
+    }
+    let mut short = message.clone();
+    let lines = text.lines().count();
+    short["content"] = format!(
+        "[yach: this result had {lines} lines and was left out to make room. If you need it do \
+         the call again, do not guess what it was.]"
+    )
+    .into();
+    Some(short)
 }
 
 /// The instructions for a project, and what the user should know about them.
@@ -394,6 +650,156 @@ mod tests {
         fs::write(dir.join("AGENTS.md"), "x".repeat(100_000)).unwrap();
         let (text, warnings) = instructions(&dir);
         assert!(text.len() < 70_000 && warnings.len() == 1);
+    }
+
+    /// H2 and H11: whatever is left out and when, the history stays right, and a session that
+    /// is loaded gives the same bytes.
+    #[test]
+    fn making_room_at_any_time() {
+        let long = |id: String| Entry::Result {
+            id,
+            text: "line\n".repeat(200),
+            failed: false,
+        };
+        let mut seed = 7_u64;
+        let mut random = |most: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % most
+        };
+        for _ in 0..50 {
+            let room = Room {
+                window: 1000 + random(20_000),
+            };
+            let mut context = Context::new("system".into());
+            let mut entries = Vec::new();
+            for step in 0..60 {
+                let ids: Vec<_> = (0..random(4)).map(|n| format!("{step}-{n}")).collect();
+                let names: Vec<_> = ids.iter().map(String::as_str).collect();
+                let mut new = match random(4) {
+                    0 => vec![prompt(&format!("prompt {step}"))],
+                    1 => vec![Entry::Note("note".into())],
+                    _ => vec![answer("text", &names)],
+                };
+                if matches!(new[0], Entry::Answer { .. }) {
+                    new.extend(ids.into_iter().map(long));
+                }
+                if let (Some(keep), 0) = (context.keep(room), random(5)) {
+                    // A result without its call would be lost.
+                    let first = context.messages.get(context.messages.len() - keep);
+                    assert!(first.is_none_or(|m| m["role"] != "tool"));
+                    new = vec![match random(2) {
+                        0 => Entry::Cleared { keep },
+                        _ => Entry::Summary {
+                            text: context.old_prompts(keep, room),
+                            keep,
+                        },
+                    }];
+                }
+                if let (Some(keep), 0) = (context.clear_some(room), random(5)) {
+                    new = vec![Entry::Cleared { keep }];
+                    // One less would not be enough. Each division can lose one.
+                    let most = room.limit() / 3 * 2;
+                    let mut less = context.copy();
+                    less.clear(keep + 1);
+                    assert!(less.size() + 2 >= most || context.size() <= most);
+                    less.clear(keep);
+                    assert!(less.size() <= most + 2);
+                }
+                new.iter().for_each(|entry| context.add(entry, true));
+                entries.extend(new);
+                let bytes: usize = context.messages.iter().map(size).sum();
+                assert_eq!(bytes, context.bytes);
+                let mut open = 0;
+                for pair in context.messages.windows(2) {
+                    let role = |at: usize| pair[at]["role"].as_str().unwrap();
+                    assert!(role(0) != "user" || role(1) != "user");
+                    let calls = pair[0]["tool_calls"].as_array().map_or(0, Vec::len);
+                    if role(0) != "tool" {
+                        assert_eq!(open, 0, "a call has no result");
+                        open = calls;
+                    }
+                    if role(1) == "tool" {
+                        assert!(open > 0, "a result has no call");
+                        open -= 1;
+                    }
+                }
+                assert_ne!(
+                    context.messages.first().map(|m| &m["role"]),
+                    Some(&json!("tool"))
+                );
+            }
+            let mut loaded = Context::new("system".into());
+            entries.iter().for_each(|entry| loaded.add(entry, true));
+            assert_eq!(loaded.request(&model()), context.request(&model()));
+            // The question for a summary fits as well.
+            let asked = context.ask_for_summary(&model(), "?", Some(room));
+            let messages = asked["messages"].as_array().unwrap();
+            assert_eq!(messages.last().unwrap()["role"], "user");
+            assert!(tokens(messages.iter().map(size).sum()) <= room.window);
+        }
+    }
+
+    /// The server knows better how many tokens a text has, also after room was made.
+    #[test]
+    fn counts_as_the_server_does() {
+        let mut context = Context::new(String::new());
+        for step in 0..20 {
+            let id = step.to_string();
+            context.add(&answer("", &[&id]), true);
+            let text = "easy words ".repeat(500);
+            let failed = false;
+            context.add(&Entry::Result { id, text, failed }, true);
+        }
+        let bytes = context.fixed + context.bytes;
+        context.add(&prompt("p"), true);
+        let mut last = answer("a", &[]);
+        if let Entry::Answer { used, .. } = &mut last {
+            *used = Some(bytes as u64 / 6);
+        }
+        context.add(&last, true);
+        let room = Room { window: 20_000 };
+        assert!(context.size() > room.limit());
+        // This cannot be true.
+        let before = context.size();
+        if let Entry::Answer { used, .. } = &mut last {
+            *used = Some(100);
+        }
+        context.add(&last, true);
+        assert!((before..before + 100).contains(&context.size()));
+        let keep = context.clear_some(room).unwrap();
+        for entry in [
+            Entry::Cleared { keep },
+            Entry::Summary {
+                text: "s".into(),
+                keep: 9,
+            },
+        ] {
+            context.add(&entry, true);
+            let right = (context.fixed + context.bytes) as u64 / 6;
+            assert!(
+                context.size().abs_diff(right) < 20,
+                "{} {right}",
+                context.size()
+            );
+        }
+    }
+
+    #[test]
+    fn what_the_user_said_stays() {
+        let mut context = Context::new(String::new());
+        let long = "\u{e4}".repeat(MAX_PROMPTS);
+        for text in ["first", &long, "third", "fourth"] {
+            context.add(&prompt(text), true);
+            context.add(&answer("ok", &[]), true);
+        }
+        let room = Room { window: 100_000 };
+        // The last one is still there. Of the long one there is a part, and nothing before.
+        let said = context.old_prompts(2, room);
+        assert!(
+            said.starts_with("- \u{e4}") && said.ends_with("[… cut off]\n- third"),
+            "{said}"
+        );
+        assert!(said.len() < MAX_PROMPTS + 100);
     }
 
     /// H12

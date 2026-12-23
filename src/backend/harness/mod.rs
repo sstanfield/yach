@@ -7,6 +7,7 @@
 //! screen. What goes in is slow enough: a model writes little, and tools limit what they
 //! show.
 
+mod compact;
 mod context;
 pub mod model;
 mod permission;
@@ -443,6 +444,7 @@ impl HarnessBackend {
                 has_worked: false,
                 told_to_plan: false,
                 pending: Vec::new(),
+                aside: None,
                 id: id.clone(),
                 session: Arc::clone(&session),
                 common,
@@ -455,11 +457,18 @@ impl HarnessBackend {
             turns.send(options(&turns.common, &id, chosen));
             turns.send(AgentEvent::Commands {
                 session: id.clone(),
-                commands: vec![AgentCommand {
-                    name: PROJECT.into(),
-                    description: "list, add or remove directories to work in".into(),
-                    hint: Some("[add|remove DIR]".into()),
-                }],
+                commands: vec![
+                    AgentCommand {
+                        name: PROJECT.into(),
+                        description: "list, add or remove directories to work in".into(),
+                        hint: Some("[add|remove DIR]".into()),
+                    },
+                    AgentCommand {
+                        name: COMPACT.into(),
+                        description: "replace the older conversation with a summary".into(),
+                        hint: Some("[what matters most]".into()),
+                    },
+                ],
             });
             warnings
                 .into_iter()
@@ -484,8 +493,9 @@ impl HarnessBackend {
     }
 }
 
-/// The command that a session does itself.
+/// The commands that a session does itself.
 const PROJECT: &str = "project";
+const COMPACT: &str = "compact";
 
 /// The other projects and what may be read: from the configuration, and what yach knows.
 fn open_directories(

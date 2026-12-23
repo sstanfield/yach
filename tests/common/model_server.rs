@@ -18,6 +18,8 @@ pub enum Say {
     Text(&'static str),
     /// A call: id, name and arguments.
     Call(String, String, String),
+    /// The tokens of the request, as the server has counted them.
+    Count(usize),
     /// End with this reason instead of the right one.
     Finish(&'static str),
     /// Nothing more until the other side goes away.
@@ -160,6 +162,7 @@ impl ModelServer {
         };
         let mut event = |event: Value| chunk(format!("data: {event}\n\n").as_bytes());
         let mut finish = "stop";
+        let mut count = 100;
         let mut calls = 0;
         for part in parts {
             let delta = match part {
@@ -169,6 +172,10 @@ impl ModelServer {
                     calls += 1;
                     json!({"tool_calls": [{"index": calls - 1, "id": id, "type": "function",
                            "function": {"name": name, "arguments": arguments}}]})
+                }
+                Say::Count(tokens) => {
+                    count = tokens;
+                    continue;
                 }
                 Say::Finish(reason) => {
                     finish = reason;
@@ -191,7 +198,7 @@ impl ModelServer {
             event(json!({"choices": [{"delta": delta}]}))?;
         }
         event(json!({"choices": [{"delta": {}, "finish_reason": finish}],
-                     "usage": {"prompt_tokens": 100, "completion_tokens": 10}}))?;
+                     "usage": {"prompt_tokens": count, "completion_tokens": 10}}))?;
         chunk(b"data: [DONE]\n\n")?;
         stream.write_all(b"0\r\n\r\n")
     }

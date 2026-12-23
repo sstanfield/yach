@@ -291,7 +291,7 @@ fn long_errors() {
     let server = steps(vec![vec![Say::call("read", &path)]]);
     work(&mut project.agent(server.settings()), "yes");
     let results = results(&server);
-    assert!(results[0].len() < 52 * 1024 && results[0].contains("cut off"));
+    assert!(results[0].len() < 52 * 1024 && results[0].contains("cut out"));
 }
 
 /// H4: nothing happens before the answer, or after a no.
@@ -1422,6 +1422,248 @@ fn a_session_goes_on() {
             "{failed}"
         );
     }
+}
+
+/// A server whose model reads a file in many steps, and gives a summary when it is asked. It
+/// refuses what is larger than its context.
+fn small_server(window: usize, steps: usize) -> ModelServer {
+    let next = AtomicUsize::new(0);
+    ModelServer::start(move |request| {
+        let tokens = request.to_string().len() / 3;
+        if tokens > window {
+            return vec![Say::Status(400, "Prompt is too long: 9 tokens > 8")];
+        }
+        if is_for_summary(request) {
+            return vec![Say::Text("## Goal\nWHAT IT KNOWS"), Say::Count(tokens)];
+        }
+        let step = next.fetch_add(1, Ordering::Relaxed);
+        if step % (steps + 1) == steps {
+            return vec![Say::Text("end"), Say::Count(tokens)];
+        }
+        // With text, so that not only results grow.
+        let path = json!({"path": "long", "offset": step + 1, "limit": 90}).to_string();
+        let text: &'static str = "I look at the next part of this file, to see what is there. ";
+        vec![
+            Say::Text(text),
+            Say::call("read", &path),
+            Say::Count(tokens),
+        ]
+    })
+}
+
+fn is_for_summary(request: &Value) -> bool {
+    last(request).1.contains("Write a summary now")
+}
+
+fn long_file(project: &Project) {
+    let lines: Vec<_> = (0..400)
+        .map(|n| format!("this is line {n} of it"))
+        .collect();
+    fs::write(project.cwd().join("long"), lines.join("\n")).unwrap();
+}
+
+/// The titles of what yach did to make room.
+fn made_room(events: &[AgentEvent]) -> Vec<String> {
+    let title = |event: &AgentEvent| match event {
+        AgentEvent::Tool { patch, .. } => patch.title.clone().filter(|t| t.contains("make room")),
+        _ => None,
+    };
+    events.iter().filter_map(title).collect()
+}
+
+/// Step 4: a task that is many times as long as the context ends well, and the session goes on
+/// with the same bytes.
+#[test]
+fn a_context_that_is_too_small() {
+    let project = Project::new();
+    long_file(&project);
+    fs::write(project.cwd().join("AGENTS.md"), "Be kind.").unwrap();
+    // Told how large it is, told wrong, and not told.
+    for told in [Some(40_000), Some(90_000), None] {
+        let server = small_server(40_000, 250);
+        let settings = || {
+            let mut settings = server.settings();
+            settings.models[0].context = told;
+            settings.sessions = Some(project.0.join("sessions"));
+            settings.max_steps = 1000;
+            settings
+        };
+        let mut agent = project.agent(settings());
+        let (events, reason) = work(&mut agent, "no");
+        assert_eq!(reason, StopReason::Done, "{told:?}");
+        let made = made_room(&events);
+        let is_summary = |title: &&String| title.contains("Summary");
+        let summaries = made.iter().filter(is_summary).count();
+        assert!(summaries >= 2 && made.len() > summaries, "{made:?}");
+        let bodies = server.bodies();
+        let is_refused = |body: &&String| body.len() / 3 > 40_000;
+        assert_eq!(
+            bodies.iter().filter(is_refused).count() == 0,
+            told == Some(40_000)
+        );
+        for body in &bodies {
+            check_history(body);
+            assert!(body.contains("Be kind."));
+            let messages = messages(body);
+            assert!(messages[1]["content"].as_str().unwrap().contains("go"));
+            let is_user = |m: &Value| m["role"] == "user";
+            assert!(
+                !messages
+                    .windows(2)
+                    .any(|pair| is_user(&pair[0]) && is_user(&pair[1]))
+            );
+        }
+        assert!(
+            messages(bodies.last().unwrap())[1]
+                .to_string()
+                .contains("WHAT IT KNOWS")
+        );
+
+        // H11, also after it was opened again. The user sees all of it.
+        let id = agent.session.clone();
+        drop(agent);
+        let mut agent = project.agent(settings());
+        let events = load(&mut agent, &id, project.cwd());
+        assert_eq!(made_room(&events), made);
+        assert!(format!("{events:?}").contains("WHAT IT KNOWS"));
+        agent.session = id;
+        agent.prompt("more").unwrap();
+        agent.wait_for(|event| matches!(event, AgentEvent::Tool { .. }));
+        let now = messages(&server.bodies()[bodies.len()]);
+        let before = messages(bodies.last().unwrap());
+        assert!(now.starts_with(&before), "{told:?}");
+    }
+}
+
+/// `/compact`, and a summary that does not work.
+#[test]
+fn room_when_the_user_wants_it() {
+    let project = Project::new();
+    let file = "x".repeat(40_000);
+    let how = Arc::new(AtomicUsize::new(0));
+    let now = Arc::clone(&how);
+    let content = file.clone();
+    let server = ModelServer::start(move |request| match now.load(Ordering::Relaxed) {
+        _ if !is_for_summary(request) => match last(request) {
+            ("user", text) if text.ends_with("end") => vec![Say::Text("end")],
+            ("user", _) => vec![write("a", &content), Say::Count(30_000)],
+            _ => vec![Say::Text("end"), Say::Count(30_000)],
+        },
+        0 => vec![Say::Text("THE SUMMARY")],
+        1 => vec![Say::Text("part"), Say::Hang],
+        2 => vec![shell("touch ran")],
+        _ => vec![Say::Status(400, "no")],
+    });
+    let mut settings = server.settings();
+    settings.models[0].context = Some(100_000);
+    let mut agent = project.agent(settings);
+    let say = |agent: &mut Agent, text: &str| {
+        agent.prompt(text).unwrap();
+        agent.turn()
+    };
+    let (events, _) = say(&mut agent, "/compact");
+    assert!(format!("{events:?}").contains("Nothing was left out"));
+    assert!(server.bodies().is_empty());
+    set_mode(&mut agent, "edit");
+    work(&mut agent, "no");
+    say(&mut agent, &format!("{} end", "y ".repeat(35_000)));
+    let same = |server: &ModelServer, agent: &mut Agent| {
+        let before = messages(
+            server
+                .bodies()
+                .iter()
+                .rev()
+                .find(|b| !b.contains("Write a summary now"))
+                .unwrap(),
+        );
+        say(agent, "end");
+        messages(server.bodies().last().unwrap()).starts_with(&before)
+    };
+    // Stopped or refused: nothing is lost, and nothing of it is part of the conversation.
+    how.store(1, Ordering::Relaxed);
+    agent.prompt("/compact").unwrap();
+    agent.wait_for(|event| format!("{event:?}").contains("part"));
+    let session = agent.session.clone();
+    agent.submit(Command::Cancel { session });
+    let end = agent.wait_for(is_idle);
+    assert!(format!("{:?}", end.last()).contains("Cancelled"));
+    assert!(same(&server, &mut agent));
+    assert!(!server.bodies().last().unwrap().contains("\"part\""));
+    how.store(3, Ordering::Relaxed);
+    assert!(matches!(
+        say(&mut agent, "/compact").1,
+        StopReason::Error(_)
+    ));
+    assert!(same(&server, &mut agent));
+
+    how.store(0, Ordering::Relaxed);
+    let (events, reason) = say(&mut agent, "/compact the names");
+    assert_eq!((reason, made_room(&events).len()), (StopReason::Done, 1));
+    let asked = server.bodies().last().unwrap().clone();
+    assert!(asked.contains("matters most: the names") && !asked.contains("tool_choice"));
+    // It has forgotten the file, so it may not replace it.
+    work(&mut agent, "no");
+    let body = server.bodies().last().unwrap().clone();
+    assert!(
+        body.contains("THE SUMMARY") && !body.contains(&file[..30_000])
+            || results(&server).len() == 1
+    );
+    assert!(
+        results(&server)[0].contains("Read it before you replace it"),
+        "{:?}",
+        results(&server)
+    );
+
+    // The model only wants to work: it is told not to, and then it goes on without.
+    how.store(2, Ordering::Relaxed);
+    say(&mut agent, &format!("{} end", "z ".repeat(35_000)));
+    say(&mut agent, &format!("{} end", "z ".repeat(35_000)));
+    let before = server.bodies().len();
+    let (events, reason) = say(&mut agent, "/compact");
+    assert_eq!(reason, StopReason::Done);
+    assert!(format!("{events:?}").contains("has forgotten the older"));
+    let bodies = server.bodies();
+    assert!(bodies.len() == before + 4 && bodies[before + 1].contains("\"tool_choice\":\"none\""));
+    assert!(!project.cwd().join("ran").exists());
+    say(&mut agent, "end");
+    let first = messages(server.bodies().last().unwrap())[1].to_string();
+    assert!(
+        first.contains("There is no summary") && first.contains("- z z"),
+        "{}",
+        &first[..500]
+    );
+}
+
+/// One result must not fill a small context.
+#[test]
+fn results_for_a_small_context() {
+    let server = steps(vec![vec![shell(
+        "yes 'a line that is not so short' | head -c 40000; exit 3",
+    )]]);
+    let mut settings = server.settings();
+    settings.models[0].context = Some(8_000);
+    let project = Project::new();
+    work(&mut project.agent(settings), "yes");
+    let results = results(&server);
+    assert!(results[0].len() < 6_200, "{}", results[0].len());
+    let (_, end) = results[0].split_once("The middle was cut out").unwrap();
+    assert!(end.ends_with("[exit code 3]"), "{end}");
+}
+
+/// Instructions that fill it alone: an error, and not one summary after the other.
+#[test]
+fn no_room_at_all() {
+    let project = Project::new();
+    long_file(&project);
+    fs::write(project.cwd().join("AGENTS.md"), "word ".repeat(6000)).unwrap();
+    let server = small_server(100_000, 50);
+    let mut settings = server.settings();
+    settings.models[0].context = Some(9_000);
+    let StopReason::Error(why) = work(&mut project.agent(settings), "no").1 else {
+        panic!("no error");
+    };
+    assert!(why.contains("fill the context"), "{why}");
+    assert!(server.bodies().len() < 10);
 }
 
 /// H2 and H14: killed while a command runs. The next yach says so to the model.

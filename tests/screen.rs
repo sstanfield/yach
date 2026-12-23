@@ -244,8 +244,10 @@ fn quits_during_a_flood() {
                 .unwrap()
                 .success()
         );
+        // Not many: what comes after the end is shown by the terminal itself, and must not
+        // move the lines away that are compared.
         for _ in 0..10 {
-            t.bytes(&[b'x'; 200]);
+            t.bytes(&[b'x'; 20]);
         }
     };
     restores(quit, "code 0");

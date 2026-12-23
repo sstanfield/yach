@@ -186,11 +186,16 @@ pub fn all() -> &'static [Box<dyn Tool>] {
     &TOOLS
 }
 
-/// Cut a result that is too long. Tools do it better, with a way to get the rest.
-pub fn limit(text: &mut String) {
-    if text.len() > MAX_RESULT {
-        text.truncate(text.floor_char_boundary(MAX_BYTES));
-        text.push_str("\n[The rest was cut off, it is too long.]");
+/// Cut a result that is too long, or larger than `room`. Tools do it better, with a way to
+/// get the rest.
+pub fn limit(text: &mut String, room: usize) {
+    if text.len() > MAX_RESULT.min(room) {
+        // The end of the output of a command says how it went.
+        let half = MAX_BYTES.min(room) / 2;
+        let start = text.floor_char_boundary(half);
+        let end = text.ceil_char_boundary(text.len() - half);
+        let note = "\n[The middle was cut out, it is too long. Ask for less at once.]\n";
+        text.replace_range(start..end, note);
     }
 }
 

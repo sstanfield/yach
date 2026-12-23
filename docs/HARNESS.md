@@ -302,12 +302,34 @@ command or a path is never repaired.**
 
 ### 4.4 Context
 
-- The size of the context comes from the server's usage, plus an estimate for what is new.
-- Above the limit (window minus 16,384 tokens, or minus a quarter for small windows): first
-  old results of tools are replaced by one line, then a summary replaces all but the last
-  20,000 tokens. Never between a call and its result.
-- Instructions are never part of a summary. `/compact` does it at any time.
-- If the server says that the context is too long: once more after compacting, then an error.
+- **The size** comes from the usage that the server reports, plus an estimate for what is new:
+  one token for 3 bytes. The window is `context` of the model in the configuration.
+- **Above the limit** yach makes room before the next request. The limit is the window minus
+  16,384 tokens, or minus a quarter for small windows.
+  1. Old results of tools are replaced by one line each, the oldest first, until two thirds of
+     the limit are left. No model is needed for it. Not less at once, since the server has to
+     read everything after such a place again. And not more: at first all but the last ones went,
+     and a model made up what was in a file, because the file was gone before it had used it.
+  2. Else the model writes a summary, which takes the place of what is old. It gets the whole
+     conversation with one question at the end, so the server has read nearly all of it already.
+- **What always stays word for word:** the last 20,000 tokens, or a quarter of a small window. Never cut
+  between a call and its result. Instructions are never part of a summary.
+- **What yach adds to a summary,** since models do not always copy well: the last prompts of the
+  user (up to 8 KiB), the added projects with their instructions, and that a plan is wanted.
+- After it `write` does not replace a file that the model has not read again.
+- **If the server says that it is too long,** the window is smaller than we were told, or nobody
+  told us. Then the same, once for each request. Every server has other words for this, so yach
+  looks for words such as "context" and "exceed". Ollama says nothing and cuts the start off: there
+  `context` has to be right.
+- **If there is no summary** after 4 tries, the work goes on without one, and the user is told. If
+  the server fails or the user stops it, nothing is left out.
+- If the instructions alone fill the window: an error, not one summary after the other.
+- One result is at most a quarter of the window, also below 50 KiB.
+- `/compact [what matters most]` makes a summary at any time.
+- **The user sees everything,** also what the model has forgotten, and a line where room was made
+  with the summary in it. The session file has all of it too, with `cleared` and `summary` as
+  entries that say how many of the last messages stay. So a session that is opened again goes on
+  with the same bytes (H11).
 
 ### 4.5 Permissions and sandbox
 
@@ -388,8 +410,8 @@ of the model.
 ### 4.7 Sessions
 
 One file for each session with one JSON object on a line, only ever appended to: `meta`,
-`prompt`, `note` (what yach told the model), `answer` with its calls, `result`, later
-`summary`. An answer is written before its calls run. A line that is cut off by a crash is
+`prompt`, `note` (what yach told the model), `answer` with its calls, `result`, `project`,
+`cleared` and `summary` (4.4). An answer is written before its calls run. A line that is cut off by a crash is
 ignored, and a call without a result gets one that says that nobody knows whether it ran.
 Loading sends the usual events, so `/sessions` and `--resume` work as they are. Mode 0600, as
 the log.
@@ -498,7 +520,8 @@ backend/
   harness/
     mod.rs        Backend: commands in, events out
     turn.rs       the loop
-    context.rs    messages, estimate, compaction, prompt
+    context.rs    messages, their size, what is left out, prompt
+    compact.rs    when room is made, and the summary
     session.rs    the file of a session
     permission.rs modes, rules, what "always" covers
     repair.rs     bad calls
@@ -547,6 +570,7 @@ come next, as a small step of their own.
 
 **Step 4. Context.** Compaction, `/compact`, loop detection. Exit: a task that needs three times
 the window ends well. *From here it can be used for daily work.*
+*Done on 2026-12-23.* Loop detection was there since step 1.
 
 **Step 5. Layer 2, first half:** `grep`, `find`, `plan`, skills, commands from the configuration.
 Also, an idea of the owner, to decide when these tools are there: **`shell` can be turned off** for a session, so that there is some
@@ -577,7 +601,7 @@ its own, when missed in daily use.
 | H8 | Any bytes from the model or a tool give an error for the model or the user, never a panic or endless memory. | random bytes at the stream, the arguments and the output |
 | H9 | A result is at most 50 KiB in the context, and all of it is in a file. | test with 100 MB of output |
 | H10 | The key of a server is never in arguments of a process, the log, the session or the environment of a tool. | test that looks for it |
-| H11 | The start of the request stays the same bytes for the whole session. | test that compares requests |
+| H11 | The start of the request stays the same bytes for the whole session, except where room is made (4.4). | test that compares requests, also after a session was opened again |
 | H12 | Tools and instructions of layer 1 are at most 1,500 tokens (estimated as bytes / 4). | test |
 | H13 | A project that is not trusted starts nothing by itself. | test |
 | H14 | A session loads after a crash at any byte of its file. | test that cuts the file at every byte |

@@ -348,6 +348,14 @@ fn error_text(value: &Value) -> Option<String> {
 }
 
 /// The message in the body of an answer with an error status.
+/// Whether an error says that the request does not fit. Every server has its own words.
+pub fn is_too_long(error: &str) -> bool {
+    let error = error.to_lowercase();
+    let has = |part: &str| error.contains(part);
+    let is_size = ["length", "size", "window", "exceed", "too large"];
+    has("too long") || has("too many tokens") || (has("context") && is_size.into_iter().any(has))
+}
+
 pub fn error_message(body: &[u8]) -> String {
     let value: Value = serde_json::from_slice(body).unwrap_or_default();
     let other = || {
@@ -369,6 +377,28 @@ pub fn error_message(body: &[u8]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// As the servers say it: OpenAI and vLLM, llama.cpp, omlx, and others.
+    #[test]
+    fn errors_about_the_size() {
+        for text in [
+            "This model's maximum context length is 8192 tokens. However, you requested 9000",
+            "the request exceeds the available context size, try increasing it",
+            "Prompt is too long: 300000 tokens > 262144",
+            "Prefill context too large for available memory",
+            "context_length_exceeded",
+        ] {
+            assert!(is_too_long(text), "{text}");
+        }
+        for text in [
+            "busy",
+            "no such model",
+            "invalid tool context",
+            "out of memory",
+        ] {
+            assert!(!is_too_long(text), "{text}");
+        }
+    }
 
     /// The body of a recording: all of them have chunks.
     fn body(recorded: &str) -> String {

@@ -191,6 +191,12 @@ impl Seen {
         files.insert(path.into(), stamp);
     }
 
+    /// The model does not have the texts any more.
+    pub fn forget(&self) {
+        let mut files = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        files.clear();
+    }
+
     /// Whether it is as the model has seen it. `None` if it never has.
     pub fn is_same(&self, path: &Path, stamp: Stamp) -> Option<bool> {
         let files = self.0.lock().unwrap_or_else(PoisonError::into_inner);

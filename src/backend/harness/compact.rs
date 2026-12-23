@@ -1,0 +1,196 @@
+//! Make room when the context is full: first without old results, then with a summary in
+//! place of what is old. The file of the session keeps everything, and the user still sees
+//! it. Only the model forgets.
+
+use super::context::{self, Room};
+use super::model::Model;
+use super::session::Entry;
+use super::tools::Cancel;
+use super::turn::{Failure, PLAN, Turns};
+use crate::model::{AgentEvent, Tokens, ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus};
+
+const QUESTION: &str = include_str!("summary.md");
+
+/// How often to ask for a summary, before it has to go without.
+const TRIES: u32 = 4;
+
+/// The most of a summary, in bytes.
+const MAX_SUMMARY: usize = 32 * 1024;
+
+const START: &str = "[yach: the conversation was too long, so this took the place of its older \
+                     part. Files are as they are now, not as you remember them: read them before \
+                     you change them. If the last request is not done yet, go on with it.]";
+const NONE: &str = "There is no summary, it did not work. Look at the files, and at git status \
+                    and git diff, to see what was done.";
+
+pub const CLEARED: &str = "Left out old results, to make room";
+pub const SUMMARY: &str = "Summary of the older conversation, to make room";
+
+/// Why there has to be room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason<'a> {
+    /// The limit of this model is reached.
+    Full,
+    /// The server says that it is too long.
+    Refused,
+    /// The user wants it, and may say what matters.
+    User(&'a str),
+}
+
+pub fn room(model: &Model) -> Room {
+    Room {
+        window: model.context.unwrap_or(u64::MAX),
+    }
+}
+
+impl Turns {
+    /// Whether anything was left out.
+    pub fn compact(
+        &mut self,
+        model: &Model,
+        reason: Reason,
+        cancel: &Cancel,
+        tokens: &mut Tokens,
+    ) -> Result<bool, Failure> {
+        let before = self.context.size();
+        let mut room = room(model);
+        if reason == Reason::Refused {
+            // It is smaller than we were told.
+            room.window = room.window.min(before);
+        }
+        let Some(keep) = self.context.keep(room) else {
+            return Ok(false);
+        };
+        let clear = self.context.clear_some(room);
+        if let Some(keep) = clear.filter(|_| !matches!(reason, Reason::User(_))) {
+            let id = self.aside(CLEARED);
+            self.forget(&Entry::Cleared { keep });
+            self.ended(&id, self.freed(before), false);
+        } else {
+            let id = self.aside(SUMMARY);
+            self.aside = Some(id.clone());
+            let text = self.summary(model, room, reason, cancel, tokens);
+            self.aside = None;
+            let text = match text {
+                Ok(text) => self.frame(&text, keep, room),
+                Err(why) => {
+                    self.ended(&id, "It did not work, nothing was left out.".into(), true);
+                    return Err(why);
+                }
+            };
+            self.forget(&Entry::Summary {
+                text: text.clone(),
+                keep,
+            });
+            self.ended(&id, format!("{}\n\n{text}", self.freed(before)), false);
+        }
+        let now = self.context.size();
+        self.usage(Some(now), model.context);
+        if reason == Reason::Full && now > room.limit() {
+            return Err(Failure::Final(format!(
+                "the instructions and the last messages alone fill the context of {} tokens. \
+                 Use a model with a larger one, or shorter files with instructions",
+                room.window
+            )));
+        }
+        Ok(true)
+    }
+
+    fn forget(&mut self, entry: &Entry) {
+        self.record(entry, true);
+        // To replace a file it has to be read again.
+        self.place.seen.forget();
+    }
+
+    fn freed(&self, before: u64) -> String {
+        let now = self.context.size();
+        format!("About {before} tokens before, {now} now.")
+    }
+
+    /// Show something that yach does, as if it was a tool.
+    pub fn aside(&mut self, title: &str) -> ToolId {
+        let id = self.tool_id();
+        self.tool_event(
+            &id,
+            ToolPatch {
+                title: Some(title.into()),
+                kind: Some(ToolKind::Think),
+                status: Some(ToolStatus::Running),
+                content: Some(Vec::<ToolContent>::new()),
+                ..ToolPatch::default()
+            },
+        );
+        id
+    }
+
+    /// Ask the model. If it never gives one the work still goes on.
+    fn summary(
+        &mut self,
+        model: &Model,
+        room: Room,
+        reason: Reason,
+        cancel: &Cancel,
+        tokens: &mut Tokens,
+    ) -> Result<String, Failure> {
+        let mut question = QUESTION.trim_end().to_string();
+        if let Reason::User(focus) = reason
+            && !focus.is_empty()
+        {
+            question.push_str(&format!("\nThe user says what matters most: {focus}"));
+        }
+        let mut fits = (room.window < u64::MAX).then_some(room);
+        for number in 0..TRIES {
+            let mut body = self.context.ask_for_summary(model, &question, fits);
+            if number > 0 {
+                // Not at first: with it some servers have to read everything again.
+                body["tool_choice"] = "none".into();
+            }
+            match self.ask(model, body.to_string().as_bytes(), cancel) {
+                Ok(reply) => {
+                    if let Some(count) = reply.count {
+                        tokens.total += count.read + count.written;
+                        tokens.written += count.written;
+                    }
+                    let mut text = reply.text.trim().to_string();
+                    let most = MAX_SUMMARY.min(room.result() / 2);
+                    text.truncate(text.floor_char_boundary(most));
+                    if !text.is_empty() {
+                        return Ok(text);
+                    }
+                }
+                Err(Failure::TooLong(_)) => {
+                    let window = fits.map_or(u64::MAX, |room| room.window);
+                    let window = window.min(self.context.size()) / 4 * 3;
+                    fits = Some(Room { window });
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        self.send(AgentEvent::Warning(
+            "the model gave no summary, so it has forgotten the older conversation".into(),
+        ));
+        Ok(NONE.into())
+    }
+
+    /// What the model must know besides its own words, since it does not always copy well.
+    fn frame(&self, summary: &str, keep: usize, room: Room) -> String {
+        let mut text = format!("{START}\n\n{summary}");
+        let prompts = self.context.old_prompts(keep, room);
+        if !prompts.is_empty() {
+            text.push_str(&format!(
+                "\n\nWhat the user asked before, word for word, the last one at the end:\n{prompts}"
+            ));
+        }
+        for dir in &self.place.others {
+            let (texts, _) = context::of_project(dir);
+            let dir = dir.display();
+            text.push_str(&format!(
+                "\n\n[yach: the user has added the project {dir}, you may work in it.]\n{texts}"
+            ));
+        }
+        if self.told_to_plan {
+            text.push_str(&format!("\n\n{PLAN}"));
+        }
+        text
+    }
+}

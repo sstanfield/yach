@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use super::compact::{self, Reason};
 use super::context::{self, Context, LOST};
 use super::model::Model;
 use super::model::chat::{self, Delta, Parser, RawCall, Reply};
@@ -50,16 +51,29 @@ const CUT: &str = "[yach: your answer reached the limit of tokens before anythin
 const IN_TEXT: &str = "[yach: you wrote a tool call as text, nothing ran. Call the tool itself.]";
 const LOOP: &str = "[yach: this call gave the same result several times. Do something else.]";
 
-const PLAN: &str = "[yach: the user wants a plan first. Look at what you need, change nothing, and \
+pub const PLAN: &str = "[yach: the user wants a plan first. Look at what you need, change nothing, and \
                     end with the plan.]";
 const PLAN_ENDS: &str = "[yach: files can be changed again.]";
 
 /// Why there is no answer.
-enum Failure {
+pub enum Failure {
     Cancelled,
+    /// The context is larger than the server takes.
+    TooLong(String),
     /// It can work the next time. And how long to wait, if the server says so.
     Later(String, Option<Duration>),
     Final(String),
+}
+
+impl From<Failure> for StopReason {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Cancelled => Self::Cancelled,
+            Failure::TooLong(why) | Failure::Later(why, _) | Failure::Final(why) => {
+                Self::Error(why)
+            }
+        }
+    }
 }
 
 /// A call that is understood: the tool and its arguments.
@@ -82,13 +96,27 @@ pub struct Turns {
     pub told_to_plan: bool,
     /// Entries that wait until they can follow a prompt or the results of all calls.
     pub pending: Vec<Entry>,
+    /// Where an answer is shown that is not for the user.
+    pub aside: Option<ToolId>,
 }
 
-/// What follows `/project` in a prompt, if it is one. In the transcript it is the user's.
-pub fn own_command(prompt: &str) -> Option<&str> {
-    let rest = prompt.strip_prefix('/')?.strip_prefix(super::PROJECT)?;
-    let is_it = rest.is_empty() || rest.starts_with(' ');
-    (is_it && !rest.trim_end().contains('\n')).then(|| rest.trim())
+/// A command that a session does itself, with what follows it.
+pub enum Own<'a> {
+    Project(&'a str),
+    Compact(&'a str),
+}
+
+/// The command in a prompt, if it is one. In the transcript it is the user's.
+pub fn own_command(prompt: &str) -> Option<Own<'_>> {
+    let prompt = prompt.strip_prefix('/')?.trim_end();
+    let (name, rest) = prompt.split_once(' ').unwrap_or((prompt, ""));
+    let rest = rest.trim();
+    match name {
+        _ if rest.contains('\n') => None,
+        super::PROJECT => Some(Own::Project(rest)),
+        super::COMPACT => Some(Own::Compact(rest)),
+        _ => None,
+    }
 }
 
 impl Turns {
@@ -98,7 +126,7 @@ impl Turns {
     }
 
     /// The model gets this, and the session keeps it.
-    fn record(&mut self, entry: &Entry, keep_thoughts: bool) {
+    pub fn record(&mut self, entry: &Entry, keep_thoughts: bool) {
         self.context.add(entry, keep_thoughts);
         if let Err(why) = self.journal.add(entry) {
             self.send(AgentEvent::Warning(why));
@@ -149,6 +177,16 @@ impl Turns {
                 Entry::Note(text) if text == PLAN => self.told_to_plan = true,
                 Entry::Note(text) if text == PLAN_ENDS => self.told_to_plan = false,
                 Entry::Note(_) => {}
+                Entry::Cleared { .. } => {
+                    used = Some(self.context.size());
+                    let id = self.aside(compact::CLEARED);
+                    self.ended(&id, String::new(), false);
+                }
+                Entry::Summary { text, .. } => {
+                    used = Some(self.context.size());
+                    let id = self.aside(compact::SUMMARY);
+                    self.ended(&id, text, false);
+                }
                 Entry::Project { dir, added } => {
                     self.place.others.retain(|other| *other != dir);
                     if added {
@@ -223,12 +261,12 @@ impl Turns {
         MessageId(format!("m{}", self.next_message))
     }
 
-    fn tool_id(&mut self) -> ToolId {
+    pub fn tool_id(&mut self) -> ToolId {
         self.next_tool += 1;
         ToolId(format!("t{}", self.next_tool))
     }
 
-    fn ended(&self, id: &ToolId, text: String, failed: bool) {
+    pub fn ended(&self, id: &ToolId, text: String, failed: bool) {
         let status = if failed {
             ToolStatus::Failed
         } else {
@@ -256,30 +294,29 @@ impl Turns {
                 session: self.id.clone(),
                 state: TurnState::Running,
             });
-            if let Some(command) = own_command(&text) {
-                self.take(before);
-                let said = self.project(command);
-                self.text(Role::Agent, said);
-                self.session.end_turn(false);
-                self.send(AgentEvent::Turn {
-                    session: self.id.clone(),
-                    state: TurnState::Idle(StopReason::Done),
-                });
-                continue;
-            }
             let mut tokens = Tokens::default();
             self.take(before);
-            self.user(text);
-            self.tell_mode();
-            self.flush();
-            let reason = loop {
-                let reason = self.turn(&cancel, &mut tokens);
-                // Prompts that came with the last answer go on in the same turn.
-                let goes_on = reason == StopReason::Done && !cancel.is_cancelled();
-                if self.session.end_turn(goes_on) {
-                    break reason;
+            let reason = if let Some(command) = own_command(&text) {
+                let (said, reason) = match command {
+                    Own::Project(rest) => (self.project(rest), StopReason::Done),
+                    Own::Compact(focus) => self.compact_now(focus, &cancel, &mut tokens),
+                };
+                self.text(Role::Agent, said);
+                self.session.end_turn(false);
+                reason
+            } else {
+                self.user(text);
+                self.tell_mode();
+                self.flush();
+                loop {
+                    let reason = self.turn(&cancel, &mut tokens);
+                    // Prompts that came with the last answer go on in the same turn.
+                    let goes_on = reason == StopReason::Done && !cancel.is_cancelled();
+                    if self.session.end_turn(goes_on) {
+                        break reason;
+                    }
+                    self.take_steers();
                 }
-                self.take_steers();
             };
             if reason != StopReason::Cancelled {
                 // Nothing goes on by itself: they are the next prompt.
@@ -297,6 +334,31 @@ impl Turns {
                 session: self.id.clone(),
                 state: TurnState::Idle(reason),
             });
+        }
+    }
+
+    /// The answer to `/compact`.
+    fn compact_now(
+        &mut self,
+        focus: &str,
+        cancel: &Cancel,
+        tokens: &mut Tokens,
+    ) -> (String, StopReason) {
+        let common = Arc::clone(&self.common);
+        let Some(model) = common.models.get(self.session.settings().model) else {
+            return (String::new(), StopReason::Error("there is no model".into()));
+        };
+        match self.compact(model, Reason::User(focus), cancel, tokens) {
+            Ok(true) => (String::new(), StopReason::Done),
+            Ok(false) => {
+                let size = self.context.size();
+                let text = format!(
+                    "Nothing was left out: the conversation has only about {size} tokens, and \
+                     the last ones always stay."
+                );
+                (text, StopReason::Done)
+            }
+            Err(why) => (String::new(), why.into()),
         }
     }
 
@@ -448,12 +510,9 @@ impl Turns {
             let Some(model) = common.models.get(settings.model) else {
                 return StopReason::Error("there is no model".into());
             };
-            let reply = match self.ask(model, cancel) {
+            let reply = match self.next_answer(model, cancel, tokens) {
                 Ok(reply) => reply,
-                Err(Failure::Cancelled) => return StopReason::Cancelled,
-                Err(Failure::Later(why, _) | Failure::Final(why)) => {
-                    return StopReason::Error(why);
-                }
+                Err(why) => return why.into(),
             };
             if let Some(count) = reply.count {
                 tokens.total += count.read + count.written;
@@ -493,7 +552,7 @@ impl Turns {
         }
     }
 
-    fn usage(&self, used: Option<u64>, size: Option<u64>) {
+    pub fn usage(&self, used: Option<u64>, size: Option<u64>) {
         self.send(AgentEvent::Usage {
             session: self.id.clone(),
             usage: Usage {
@@ -506,13 +565,34 @@ impl Turns {
 
     // ----- the model -----
 
+    /// The next answer to all that was said, with room for it.
+    fn next_answer(
+        &mut self,
+        model: &Model,
+        cancel: &Cancel,
+        tokens: &mut Tokens,
+    ) -> Result<Reply, Failure> {
+        if self.context.size() > compact::room(model).limit() {
+            self.compact(model, Reason::Full, cancel, tokens)?;
+        }
+        match self.ask(model, &self.context.request(model), cancel) {
+            Err(Failure::TooLong(why)) => {
+                // Once: if that does not help nothing will.
+                if !self.compact(model, Reason::Refused, cancel, tokens)? {
+                    return Err(Failure::TooLong(why));
+                }
+                self.ask(model, &self.context.request(model), cancel)
+            }
+            other => other,
+        }
+    }
+
     /// Ask until there is an answer. A server that is away or busy gets time.
-    fn ask(&mut self, model: &Model, cancel: &Cancel) -> Result<Reply, Failure> {
-        let body = self.context.request(model);
+    pub fn ask(&mut self, model: &Model, body: &[u8], cancel: &Cancel) -> Result<Reply, Failure> {
         let start = Instant::now();
         let mut tries = 0;
         loop {
-            let (why, wait) = match self.ask_once(model, &body, cancel) {
+            let (why, wait) = match self.ask_once(model, body, cancel) {
                 Err(Failure::Later(why, wait)) => (why, wait),
                 other => {
                     self.has_worked |= other.is_ok();
@@ -563,12 +643,14 @@ impl Turns {
         let mut heard = Instant::now();
         loop {
             if cancel.is_cancelled() {
-                // The user has seen this part, so the model should know it too.
-                let reply = Reply {
-                    text: parser.text().into(),
-                    ..Reply::default()
-                };
-                self.record(&entry(&reply, Vec::new(), model), false);
+                if self.aside.is_none() {
+                    // The user has seen this part, so the model should know it too.
+                    let reply = Reply {
+                        text: parser.text().into(),
+                        ..Reply::default()
+                    };
+                    self.record(&entry(&reply, Vec::new(), model), false);
+                }
                 return Err(Failure::Cancelled);
             }
             let piece = match answer.next(TICK) {
@@ -589,7 +671,13 @@ impl Turns {
                     text.extend(part.into_iter().take(room));
                 }
                 (Piece::Data(part), None) => {
-                    let deltas = parser.feed(&part).map_err(Failure::Final)?;
+                    let deltas = parser.feed(&part).map_err(|why| {
+                        if chat::is_too_long(&why) {
+                            Failure::TooLong(why)
+                        } else {
+                            Failure::Final(why)
+                        }
+                    })?;
                     self.show(deltas);
                 }
                 (Piece::End, None) => {
@@ -611,6 +699,16 @@ impl Turns {
                 Delta::Text(text) => (Role::Agent, text),
                 Delta::Thought(text) => (Role::Thought, text),
             };
+            if let Some(id) = &self.aside {
+                if role == Role::Agent {
+                    let patch = ToolPatch {
+                        live_output: Some(text),
+                        ..ToolPatch::default()
+                    };
+                    self.tool_event(id, patch);
+                }
+                continue;
+            }
             self.send(AgentEvent::Text {
                 session: self.id.clone(),
                 role,
@@ -622,7 +720,7 @@ impl Turns {
 
     // ----- tools -----
 
-    fn tool_event(&self, id: &ToolId, patch: ToolPatch) {
+    pub fn tool_event(&self, id: &ToolId, patch: ToolPatch) {
         self.send(AgentEvent::Tool {
             session: self.id.clone(),
             id: id.clone(),
@@ -689,7 +787,7 @@ impl Turns {
                 Ok(Output { text, is_stopped }) => (is_stopped, text),
                 Err(ToolError(text)) => (true, text),
             };
-            tools::limit(&mut text);
+            tools::limit(&mut text, compact::room(model).result());
             self.ended(&id, text.clone(), failed);
             let mut hasher = DefaultHasher::new();
             (&call.name, &call.arguments, &text).hash(&mut hasher);
@@ -822,6 +920,9 @@ fn refused(model: &Model, status: u16, later: Option<Duration>, body: &[u8]) -> 
     };
     let server = model.target.authority();
     match status {
+        400 | 413 | 422 | 500 if chat::is_too_long(&said) => Failure::TooLong(format!(
+            "{server} says that the context is too long: {said}"
+        )),
         408 | 429 | 500 | 502..=504 | 529 => {
             Failure::Later(format!("{server} cannot answer now: {said}"), later)
         }

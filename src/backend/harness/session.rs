@@ -60,6 +60,10 @@ pub enum Entry {
         text: String,
         failed: bool,
     },
+    /// Results before the last `keep` messages were left out from here on.
+    Cleared { keep: usize },
+    /// This took the place of everything before the last `keep` messages.
+    Summary { text: String, keep: usize },
 }
 
 impl Entry {
@@ -83,6 +87,10 @@ impl Entry {
                 json!({"type": "answer", "text": text, "thoughts": thoughts, "field": field,
                        "calls": calls, "model": model, "used": used})
             }
+            Self::Cleared { keep } => json!({"type": "cleared", "text": "", "keep": keep}),
+            Self::Summary { text, keep } => {
+                json!({"type": "summary", "text": text, "keep": keep})
+            }
             Self::Result { id, text, failed } => {
                 json!({"type": "result", "id": id, "text": text, "failed": failed})
             }
@@ -93,9 +101,15 @@ impl Entry {
     fn from_json(value: &Value) -> Option<Self> {
         let of = |value: &Value, name: &str| Some(value.get(name)?.as_str()?.to_string());
         let text = of(value, "text")?;
+        let keep = || usize::try_from(value.get("keep")?.as_u64()?).ok();
         Some(match value.get("type")?.as_str()? {
             "prompt" => Self::Prompt(text),
             "note" => Self::Note(text),
+            "cleared" => Self::Cleared { keep: keep()? },
+            "summary" => Self::Summary {
+                text,
+                keep: keep()?,
+            },
             "project" => Self::Project {
                 dir: text.into(),
                 added: value.get("added")?.as_bool()?,
@@ -374,6 +388,11 @@ mod tests {
             result("a"),
             result("b"),
             Entry::Note("told".into()),
+            Entry::Cleared { keep: 2 },
+            Entry::Summary {
+                text: "short".into(),
+                keep: 1,
+            },
             Entry::Answer {
                 text: "done".into(),
                 thoughts: String::new(),
@@ -406,7 +425,7 @@ mod tests {
         assert_eq!((found, journal.cwd()), (entries(), Path::new("/x")));
         journal.add(&Entry::Prompt("more".into())).unwrap();
         drop(journal);
-        assert_eq!(Journal::load(&dir, &id).unwrap().entries.len(), 7);
+        assert_eq!(Journal::load(&dir, &id).unwrap().entries.len(), 9);
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(
             (mode(&dir), mode(&path_of(&dir, &id).unwrap())),
