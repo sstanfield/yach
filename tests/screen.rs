@@ -1,0 +1,710 @@
+//! The interface in a real terminal (tmux), with the demo agent. The names in the
+//! comments are the requirements in docs/DESIGN.md.
+#![allow(clippy::unwrap_used, reason = "a panic is how a test fails")]
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::tmux::{self, Tmux, demo_path};
+
+const SIZE: (usize, usize) = (80, 24);
+
+/// Without tmux these tests fail, unless the person who runs them says it is fine.
+macro_rules! skip_without_tmux {
+    () => {
+        if std::env::var_os("YACH_NO_TMUX").is_some() {
+            eprintln!("skipped, YACH_NO_TMUX is set: {}", module_path!());
+            return;
+        }
+    };
+}
+
+/// The row with this text.
+fn find(screen: &str, text: &str) -> usize {
+    let row = screen.lines().position(|row| row.contains(text));
+    row.unwrap_or_else(|| panic!("no {text:?} in:\n{screen}"))
+}
+
+/// T1: typing while output arrives, and every line once and in order.
+fn stream_and_type(size: (usize, usize)) {
+    let t = Tmux::demo(size);
+    t.prompt("stream 2000");
+    let typed = "the quick brown fox jumps over the lazy dog, twice ";
+    for c in typed.chars() {
+        t.typed(&c.to_string());
+    }
+    assert!(t.screen().contains("working"), "it was still streaming");
+    let last = |s: &str| s.contains("line 1999") && s.contains("idle");
+    let screen = t.wait("the last line", last);
+    // The prompt can be on several rows.
+    let at = find(&screen, "> the quick");
+    let shown: String = screen.lines().skip(at).collect();
+    let squeeze = |s: &str| s.replace(' ', "");
+    assert!(squeeze(&shown).contains(&squeeze(typed)), "{shown}");
+    t.keys(&["C-o"]);
+    t.keys(&["y"]);
+    t.wait_for("copied");
+    let expected: Vec<String> = (0..2000).map(|n| format!("line {n}")).collect();
+    assert!(t.clipboard() == expected.join("\n"), "lines are missing");
+}
+
+#[test]
+fn stream_and_type_80x24() {
+    skip_without_tmux!();
+    stream_and_type((80, 24));
+}
+
+#[test]
+fn stream_and_type_40x12() {
+    skip_without_tmux!();
+    stream_and_type((40, 12));
+}
+
+/// T2: after a resize the screen is the same as drawn from nothing.
+#[test]
+fn resize_is_like_new() {
+    skip_without_tmux!();
+    let t = Tmux::demo(SIZE);
+    for prompt in ["hello", "count 40", "tools"] {
+        t.prompt(prompt);
+        t.settled_without_clock();
+    }
+    t.keys(&["C-c"]);
+    t.wait_for("idle");
+    t.typed("some text that is long enough to need more than one row in a small window");
+    let mut seed = 5_usize;
+    for round in 0..20 {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let size = (20 + (seed >> 33) % 100, 5 + (seed >> 43) % 35);
+        t.resize(size);
+        if round % 3 == 0 {
+            t.keys(&["PageUp"]);
+        }
+        let resized = t.settled();
+        assert!(resized.contains("idle"), "{size:?}:\n{resized}");
+        t.keys(&["C-l"]);
+        assert_eq!(t.settled(), resized, "{size:?}");
+    }
+}
+
+/// Many terminals cut rows off when they get smaller, also when they have the old
+/// size again before yach looks. tmux keeps them, so this looks at what is sent.
+#[test]
+fn quick_resize_is_drawn_again() {
+    skip_without_tmux!();
+    // With a shell between them: tmux wakes its own children when they stop.
+    let t = Tmux::new(SIZE, &format!("{}; true", demo_path()));
+    t.wait_for("idle");
+    t.prompt("hello");
+    t.wait_for("marks");
+    let before = t.settled();
+    let sent = Sent::new(&t);
+    // Stopped, so that it sees only the last size. tmux passes on a second size
+    // after a quarter of a second.
+    let shell = t.variable("pane_pid");
+    let signal = |name: &str| {
+        let mut pkill = std::process::Command::new("pkill");
+        let done = pkill.args([name, "-P", &shell]).status();
+        assert!(done.unwrap().success());
+    };
+    signal("-STOP");
+    t.wait("it to stop", |_| {
+        let mut ps = std::process::Command::new("ps");
+        let out = ps.args(["-ax", "-o", "ppid=,stat="]).output().unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        let mut processes = out.lines().map(|line| line.split_whitespace());
+        processes.any(|mut p| p.next() == Some(&*shell) && p.next().unwrap().starts_with('T'))
+    });
+    t.resize((30, 24));
+    std::thread::sleep(Duration::from_millis(400));
+    t.resize(SIZE);
+    std::thread::sleep(Duration::from_millis(400));
+    signal("-CONT");
+    t.wait("a new drawing", |_| {
+        let sent = sent.text();
+        sent.contains("\x1b[2J") && sent.contains("longer answer")
+    });
+    assert_eq!(t.settled(), before);
+}
+
+/// Everything the program sends to the terminal from now on.
+struct Sent(std::path::PathBuf);
+
+impl Sent {
+    fn new(t: &Tmux) -> Self {
+        let name = format!(
+            "yach-sent-{}-{}",
+            std::process::id(),
+            t.variable("pane_pid")
+        );
+        let file = std::env::temp_dir().join(name);
+        t.run(&["pipe-pane", "-O", &format!("cat > '{}'", file.display())]);
+        Self(file)
+    }
+
+    fn text(&self) -> String {
+        // Not there before the first byte.
+        let bytes = std::fs::read(&self.0).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl Tmux {
+    /// As settled, but the time of a running turn may go on.
+    fn settled_without_clock(&self) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// T3: the terminal is as before, however it ends.
+fn restores(end: impl Fn(&Tmux), expected: &str) {
+    let demo = demo_path();
+    let stty = "echo stty $(stty -g | cksum)";
+    let command = format!("{stty}; {demo}; echo code $?; {stty}; sleep 60");
+    let t = Tmux::new(SIZE, &command);
+    t.wait_for("idle");
+    for flag in ["alternate_on", "mouse_any_flag", "bracket_paste_flag"] {
+        assert_eq!(t.variable(flag), "1", "{flag}");
+    }
+    end(&t);
+    let screen = t.wait_for("code ");
+    assert!(screen.contains(expected), "{screen}");
+    let screen = t.settled();
+    for flag in ["alternate_on", "mouse_any_flag", "bracket_paste_flag"] {
+        assert_eq!(t.variable(flag), "0", "{flag}");
+    }
+    assert_eq!(t.variable("cursor_flag"), "1");
+    let settings: Vec<&str> = screen.lines().filter(|r| r.contains("stty ")).collect();
+    assert_eq!(settings.len(), 2, "{screen}");
+    assert_eq!(settings[0], settings[1]);
+}
+
+#[test]
+fn restores_after_ctrl_d() {
+    skip_without_tmux!();
+    restores(|t| t.keys(&["C-d"]), "code 0");
+}
+
+#[test]
+fn restores_after_ctrl_c() {
+    skip_without_tmux!();
+    let twice = |t: &Tmux| {
+        t.keys(&["C-c"]);
+        t.wait_for("again to quit");
+        t.keys(&["C-c"]);
+    };
+    restores(twice, "code 0");
+}
+
+#[test]
+fn restores_after_a_panic() {
+    skip_without_tmux!();
+    restores(|t| t.prompt("panic"), "this is a test");
+}
+
+#[test]
+fn restores_after_the_agent_crashed() {
+    skip_without_tmux!();
+    let crash = |t: &Tmux| {
+        t.prompt("crash");
+        t.wait_for("disconnected");
+        // It is still usable.
+        t.typed("abc");
+        t.wait_for("> abc");
+        t.keys(&["C-c"]);
+        t.keys(&["C-d"]);
+    };
+    restores(crash, "code 0");
+}
+
+/// The queue of events is full, and a thread waits to put a key into it.
+#[test]
+fn quits_during_a_flood() {
+    skip_without_tmux!();
+    let quit = |t: &Tmux| {
+        t.prompt("flood 5000000");
+        t.wait("the flood", |s| {
+            s.contains("working") && s.contains("line ")
+        });
+        let pid = t.variable("pane_pid");
+        for _ in 0..10 {
+            t.bytes(&[b'x'; 200]);
+        }
+        let mut pkill = std::process::Command::new("pkill");
+        assert!(
+            pkill
+                .args(["-TERM", "-P", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        for _ in 0..10 {
+            t.bytes(&[b'x'; 200]);
+        }
+    };
+    restores(quit, "code 0");
+}
+
+#[test]
+fn restores_after_signals() {
+    skip_without_tmux!();
+    for signal in ["TERM", "HUP"] {
+        let kill = |t: &Tmux| {
+            let pid = t.variable("pane_pid");
+            let mut pkill = std::process::Command::new("pkill");
+            let done = pkill.args([&format!("-{signal}"), "-P", &pid]).status();
+            assert!(done.unwrap().success());
+        };
+        restores(kill, "code 0");
+    }
+}
+
+/// T5
+#[test]
+fn a_long_prompt_leaves_room() {
+    skip_without_tmux!();
+    for size in [(80, 24), (40, 12), (30, 7)] {
+        let t = Tmux::demo(size);
+        t.prompt("count 50");
+        t.wait_for("line 49");
+        for n in 0..40 {
+            t.typed(&format!("row {n}"));
+            t.bytes(b"\n");
+        }
+        t.typed("the end");
+        let screen = t.wait_for("the end");
+        let rows: Vec<&str> = screen.lines().collect();
+        assert!(rows[size.1 - 1].contains("idle"), "{screen}");
+        // At least three rows of the transcript, with its end.
+        assert!(find(&screen, "line 49") >= 2, "{screen}");
+        assert_eq!(t.variable("cursor_y"), (size.1 - 2).to_string());
+        // Up to the start of the text.
+        t.keys(&["-N", "45", "Up"]);
+        let screen = t.wait_for("> row 0");
+        assert!(screen.lines().nth(size.1 - 1).unwrap().contains("idle"));
+    }
+}
+
+/// T6
+#[test]
+fn a_tiny_window() {
+    skip_without_tmux!();
+    let t = Tmux::demo(SIZE);
+    t.prompt("count 5");
+    t.wait_for("line 4");
+    t.typed("text");
+    for size in [(19, 10), (40, 4), (5, 2), (1, 1)] {
+        t.resize(size);
+        t.wait("the message", |s| s.starts_with('w') && !s.contains("line"));
+        // Input is still possible.
+        t.typed("x");
+    }
+    t.resize(SIZE);
+    let screen = t.wait_for("> textxxxx");
+    assert!(screen.contains("line 4"), "{screen}");
+}
+
+/// S1
+#[test]
+fn control_sequences_are_text() {
+    skip_without_tmux!();
+    let t = Tmux::demo(SIZE);
+    let title = t.variable("pane_title");
+    t.run(&["set-buffer", "untouched"]);
+    t.prompt("evil");
+    let screen = t.wait_for("c1");
+    assert!(screen.contains("❯ evil"), "nothing was cleared:\n{screen}");
+    assert!(
+        screen.contains("rm \u{fffd}[1A\u{fffd}[2K-rf \u{fffd}txt"),
+        "{screen}"
+    );
+    assert!(screen.contains("a\u{fffd}b\u{fffd}[5m"), "{screen}");
+    assert_eq!(t.variable("pane_title"), title);
+    assert_eq!(t.clipboard(), "untouched");
+}
+
+/// M1 and M2: the mouse, and the same with keys.
+#[test]
+fn select_and_copy() {
+    skip_without_tmux!();
+    let t = Tmux::demo(SIZE);
+    t.prompt("hello");
+    let screen = t.wait_for("marks");
+    let first = find(&screen, "Hello!");
+    t.drag((9, first), (8, first + 3));
+    t.wait_for("copied");
+    let expected = "This is a longer answer, so that it has to be wrapped in a window of the \
+                    usual size.\n\nIt has ";
+    assert_eq!(t.clipboard(), expected);
+    // Twice for a word, three times for the line.
+    let at = (36, first + 3);
+    assert!(screen.lines().nth(at.1).unwrap().contains("marks"));
+    t.click(at);
+    t.click(at);
+    t.wait("the word", |_| t.clipboard() == "marks");
+    t.click(at);
+    t.wait("the line", |_| {
+        t.clipboard()
+            .starts_with("It has wide characters (漢字), marks (e\u{301})")
+    });
+
+    // With keys: browse, select with the caret.
+    t.keys(&["C-o"]);
+    t.wait_for("y copy");
+    t.keys(&["v"]);
+    t.wait_for("marks the start");
+    t.keys(&[
+        "Right", "Right", "Space", "Right", "Right", "Right", "Down", "Enter",
+    ]);
+    t.wait("the selection", |_| t.clipboard().starts_with("llo! This"));
+    assert!(
+        t.clipboard().ends_with("window of the us"),
+        "{}",
+        t.clipboard()
+    );
+}
+
+/// M2: folding, scrolling and the button, with the mouse and with keys.
+#[test]
+fn fold_and_scroll() {
+    skip_without_tmux!();
+    let t = Tmux::demo(SIZE);
+    t.prompt("hello");
+    let closed = t.wait_for("marks");
+    let row = find(&closed, "▸ thought");
+    t.click((5, row));
+    let open = t.wait_for("I should too.");
+    assert_eq!(find(&open, "▾ thought"), row);
+    t.click((0, row));
+    t.wait("it to close", |s| s == closed);
+    // The same with keys.
+    t.keys(&["C-o", "Up", "Enter"]);
+    t.wait_for("I should too.");
+    t.keys(&["Enter"]);
+    t.wait("it to close", |s| !s.contains("I should too."));
+    t.keys(&["Escape"]);
+    t.wait("the mode to end", |s| !s.contains("y copy"));
+
+    t.prompt("count 100");
+    t.wait("the end", |s| s.contains("line 99") && s.contains("idle"));
+    let end = t.settled();
+    for _ in 0..3 {
+        t.mouse(64, (5, 5), 'M');
+    }
+    // Three events of three rows each.
+    t.wait("nine rows up", |s| {
+        s.contains("line 90") && !s.contains("line 91")
+    });
+    for _ in 0..3 {
+        t.mouse(65, (5, 5), 'M');
+    }
+    t.wait("the end", |s| s == end);
+    t.keys(&["PageUp"]);
+    let up = t.wait_for("more");
+    let button = up.lines().position(|r| r.contains("more")).unwrap();
+    t.click((75, button));
+    t.wait("the end", |s| s == end);
+    t.keys(&["C-Home"]);
+    t.wait_for("❯ hello");
+    t.keys(&["C-End"]);
+    t.wait("the end", |s| s == end);
+}
+
+/// Selecting past the edge scrolls.
+#[test]
+fn drag_past_the_edge() {
+    skip_without_tmux!();
+    let t = Tmux::demo(SIZE);
+    t.prompt("count 100");
+    t.wait_for("line 99");
+    t.mouse(0, (6, 21), 'M');
+    t.mouse(32, (2, 0), 'M');
+    t.wait_for("line 50");
+    t.mouse(0, (2, 0), 'm');
+    t.wait_for("copied");
+    let copied = t.clipboard();
+    let lines: Vec<&str> = copied.lines().collect();
+    assert!(lines.len() > 45, "{copied}");
+    assert_eq!(lines.last(), Some(&"line "));
+}
+
+#[test]
+fn click_moves_the_cursor() {
+    skip_without_tmux!();
+    let t = Tmux::demo((40, 12));
+    t.typed("one two three");
+    t.bytes(b"\n");
+    t.typed("four five six");
+    let screen = t.wait_for("six");
+    let row = find(&screen, "one two");
+    t.click((6, row));
+    t.typed("X");
+    t.wait_for("one Xtwo");
+    // Past the end of a line.
+    t.click((35, row));
+    t.typed("Y");
+    t.wait_for("threeY");
+    t.click((30, row + 1));
+    t.typed("Z");
+    t.wait_for("sixZ");
+}
+
+/// M3: a flood of mouse events in pieces, none of it is typed.
+#[test]
+fn mouse_events_in_pieces() {
+    skip_without_tmux!();
+    let t = Tmux::demo(SIZE);
+    t.prompt("count 60");
+    t.wait_for("line 59");
+    let mut all = Vec::new();
+    for n in 0..3000_usize {
+        let (x, y) = (1 + n % 79, 1 + n % 20);
+        let (button, kind) = [(0, 'M'), (32, 'M'), (0, 'm'), (64, 'M'), (65, 'M')][n % 5];
+        all.extend(format!("\x1b[<{button};{x};{y}{kind}").bytes());
+    }
+    for piece in all.chunks(100) {
+        t.bytes(piece);
+    }
+    t.typed("done");
+    let screen = t.wait_for("done");
+    assert_eq!(screen.lines().nth(22), Some("> done"), "{screen}");
+}
+
+/// M4
+#[test]
+fn the_mouse_can_be_turned_off() {
+    skip_without_tmux!();
+    let t = Tmux::demo(SIZE);
+    assert_eq!(t.variable("mouse_any_flag"), "1");
+    t.keys(&["F2"]);
+    t.wait_for("mouse off");
+    t.typed("abc");
+    t.prompt(" and more");
+    t.wait_for("you said");
+    assert_eq!(t.variable("mouse_any_flag"), "0", "also after drawing");
+    t.keys(&["F2"]);
+    t.wait("the mouse", |_| t.variable("mouse_any_flag") == "1");
+    t.typed("abc");
+    t.wait_for("> abc");
+    assert_eq!(t.variable("mouse_any_flag"), "1", "also after drawing");
+}
+
+#[test]
+fn new_lines_and_paste() {
+    skip_without_tmux!();
+    let t = Tmux::demo(SIZE);
+    t.typed("a");
+    t.bytes(b"\n");
+    t.typed("b");
+    t.bytes(b"\x1b\r");
+    t.typed("c");
+    // Marked as pasted, with an escape sequence in it.
+    t.bytes(b"\x1b[200~d\re\x1b[31mf\x1b[201~");
+    let screen = t.wait_for("cd");
+    let at = find(&screen, "> a");
+    let rows: Vec<&str> = screen.lines().skip(at).take(4).map(str::trim).collect();
+    assert_eq!(rows[..3], ["> a", "b", "cd"], "{screen}");
+    assert_eq!(rows[3], "e\u{fffd}[31mf", "{screen}");
+    t.keys(&["Enter"]);
+    t.wait_for("you said: a");
+    // Up gets it back.
+    t.keys(&["Up"]);
+    t.wait("the prompt again", |s| {
+        s.matches("e\u{fffd}[31mf").count() == 3
+    });
+}
+
+/// M5: a terminal that does not mark pasted text. Its newlines do not send.
+#[test]
+fn unmarked_paste() {
+    skip_without_tmux!();
+    let t = Tmux::demo(SIZE);
+    t.bytes(b"first\rsecond\rthird");
+    let screen = t.wait_for("third");
+    assert!(!screen.contains("you said"), "{screen}");
+    t.keys(&["Enter"]);
+    t.wait_for("you said: first");
+}
+
+/// S2: what was typed before a question is no answer.
+#[test]
+fn typing_ahead_approves_nothing() {
+    skip_without_tmux!();
+    let t = Tmux::demo(SIZE);
+    t.prompt("ask");
+    t.typed("111111");
+    let screen = t.wait_for("Allow this?");
+    assert!(screen.contains("rm -rf /tmp/x"), "{screen}");
+    t.keys(&["Enter"]);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(t.screen().contains("needs approval"), "Enter is no answer");
+    t.keys(&["2"]);
+    t.wait_for("thank you");
+
+    // With the mouse, and the next request waits.
+    t.keys(&["C-c"]);
+    t.prompt("two");
+    let screen = t.wait_for("command: first");
+    std::thread::sleep(Duration::from_millis(350));
+    t.click((5, find(&screen, "2. Reject")));
+    t.wait_for("command: second");
+    // The second click of a double click comes too soon.
+    t.click((5, find(&screen, "2. Reject")));
+    assert!(t.screen().contains("needs approval"));
+    t.keys(&["C-c"]);
+    t.wait_for("cancelled");
+}
+
+/// Every state and field of the status line.
+#[test]
+fn status_line() {
+    skip_without_tmux!();
+    let t = Tmux::demo((120, 24));
+    t.wait_for("● idle │ /work/demo");
+    t.prompt("tools");
+    t.wait_for("working");
+    t.wait_for("agents 1 │ tasks 2 │ ctx 40% │ 0.42 USD │ auto │ demo-1 │ /work/demo");
+    t.prompt("plan");
+    t.wait_for("queued 1");
+    t.keys(&["C-c"]);
+    // It comes back to be edited.
+    t.wait_for("> plan");
+    t.wait_for("● idle");
+    t.keys(&["Enter"]);
+    t.wait_for("plan 0/3");
+    t.wait_for("plan 1/3");
+    t.keys(&["C-c"]);
+    t.wait_for("● idle");
+    t.prompt("ask");
+    t.wait_for("needs approval");
+    t.keys(&["C-c"]);
+    t.wait_for("● idle");
+    t.prompt("crash");
+    t.wait_for("disconnected");
+}
+
+/// Not in a terminal: say what to do.
+#[test]
+fn needs_a_terminal() {
+    skip_without_tmux!();
+    let t = Tmux::new(
+        SIZE,
+        &format!("{} | cat; TERM=dumb {}; sleep 60", demo_path(), demo_path()),
+    );
+    let start = Instant::now();
+    let screen = t.wait("both messages", |s| s.matches("yach --print").count() == 2);
+    assert!(screen.contains("not a terminal") && screen.contains("TERM=dumb"));
+    assert!(start.elapsed() < tmux::LIMIT);
+}
+
+/// T3: the kitty flag is set and removed on the alternate screen. tmux does not
+/// have it, so the answer of a terminal that does is typed.
+#[test]
+fn kitty_flag_is_removed() {
+    skip_without_tmux!();
+    let t = Tmux::demo(SIZE);
+    let sent = Sent::new(&t);
+    t.bytes(b"\x1b[?0u");
+    t.wait("the flag", |_| sent.text().contains("\x1b[>1u"));
+    // Ctrl-O and Esc as the protocol sends them, with Num Lock on.
+    t.bytes(b"\x1b[111;133u");
+    t.prompt("x");
+    t.bytes(b"\x1b[27;129u");
+    t.typed("still here");
+    t.wait_for("> still here");
+    t.bytes(b"\x1b[99;133u");
+    t.wait("an empty prompt", |s| !s.contains("still here"));
+    t.keys(&["C-d"]);
+    t.wait("the end", |_| sent.text().contains("\x1b[?1049l"));
+    let sent = sent.text();
+    let off = sent.find("\x1b[<u").unwrap();
+    assert!(off < sent.find("\x1b[?1049l").unwrap());
+    assert_eq!(sent.matches("\x1b[>1u").count(), 1);
+}
+
+/// S3: a command of 200 lines can be read before it is allowed.
+#[test]
+fn a_long_command_is_shown() {
+    skip_without_tmux!();
+    let t = Tmux::demo(SIZE);
+    t.prompt("long");
+    let screen = t.wait_for("echo 0");
+    assert!(screen.contains("1. Allow once") && screen.contains("needs approval"));
+    let mut seen = String::new();
+    for _ in 0..14 {
+        seen.push_str(&t.settled());
+        t.keys(&["-N", "15", "Down"]);
+    }
+    seen.push_str(&t.settled());
+    let missing: Vec<usize> = (0..200)
+        .filter(|n| {
+            !seen
+                .lines()
+                .any(|row| row.trim_end().ends_with(&format!("echo {n}")))
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{missing:?} were never shown in:\n{seen}"
+    );
+    t.keys(&["1"]);
+    t.wait_for("thank you");
+}
+
+/// M5: no UTF-8 and no color.
+#[test]
+fn plain_terminal() {
+    skip_without_tmux!();
+    let t = Tmux::new(SIZE, &format!("env LC_ALL=C NO_COLOR=1 {}", demo_path()));
+    t.wait_for("idle");
+    t.prompt("tools");
+    t.wait_for("ctx 40%");
+    let screen = t.run(&["capture-pane", "-p", "-e"]);
+    assert!(screen.is_ascii(), "{screen}");
+    let color = |n: &u32| screen.contains(&format!("[{n}m")) || screen.contains(&format!(";{n}m"));
+    assert_eq!((30..=47).find(color), None, "{screen}");
+}
+
+/// The real program with an agent as a child process.
+#[test]
+fn yach_with_an_agent() {
+    skip_without_tmux!();
+    let yach = env!("CARGO_BIN_EXE_yach");
+    let agent = common::example("fake_agent");
+    let t = Tmux::new(SIZE, &format!("{yach} -- {agent}; echo code $?; sleep 60"));
+    t.wait_for("idle");
+    t.prompt("hello");
+    t.wait_for("hello there");
+    t.prompt("ask");
+    t.wait_for("Allow this?");
+    std::thread::sleep(Duration::from_millis(350));
+    t.keys(&["2"]);
+    t.wait_for("answer: no");
+    t.prompt("slow");
+    t.wait_for("tick tick");
+    t.keys(&["C-c"]);
+    t.wait_for("cancelled");
+    t.wait_for("idle");
+    t.keys(&["C-d"]);
+    t.wait_for("code 0");
+}
+
+/// An agent that cannot be started: a message, and the terminal is not touched.
+#[test]
+fn no_agent() {
+    skip_without_tmux!();
+    let yach = env!("CARGO_BIN_EXE_yach");
+    let t = Tmux::new(
+        SIZE,
+        &format!("{yach} -- /no/such/agent; echo code $?; sleep 60"),
+    );
+    let screen = t.wait_for("code 1");
+    assert!(screen.contains("cannot start the agent"), "{screen}");
+}

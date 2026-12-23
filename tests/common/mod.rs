@@ -1,22 +1,43 @@
-//! Shared by the tests that use the fake agent.
+//! Shared by the tests that run a program.
+#![allow(dead_code, reason = "not every test program uses all of it")]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::LazyLock;
+
+pub mod tmux;
+
+/// The path of an example, built from the source as it is now. `cargo test --test x`
+/// does not do that, and would test an old one.
+pub fn example(name: &str) -> String {
+    // Only once: on macOS every build replaces the program with a new copy, and one
+    // that is started in that moment hangs before it runs any code.
+    static DIR: LazyLock<PathBuf> = LazyLock::new(build_examples);
+    DIR.join(name).to_str().unwrap().into()
+}
+
+fn build_examples() -> PathBuf {
+    // target/debug, next to the binary that belongs to this test.
+    let dir = Path::new(env!("CARGO_BIN_EXE_yach")).parent().unwrap();
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo.args(["build", "--quiet", "--examples", "--target-dir"]);
+    cargo.arg(dir.parent().unwrap());
+    if dir.ends_with("release") {
+        cargo.arg("--release");
+    }
+    let built = cargo.current_dir(env!("CARGO_MANIFEST_DIR")).status();
+    assert!(built.unwrap().success(), "cannot build the examples");
+    dir.join("examples")
+}
 
 /// The command that starts examples/fake_agent.rs in a mode ("" is the normal one).
 pub fn fake_agent(mode: &str) -> Vec<String> {
-    let path = Path::new(env!("CARGO_BIN_EXE_yach")).with_file_name("examples/fake_agent");
-    assert!(
-        path.exists(),
-        "{} is missing, build it with: cargo build --examples",
-        path.display()
-    );
-    vec![path.to_str().unwrap().into(), mode.into()]
+    vec![example("fake_agent"), mode.into()]
 }
 
 /// Whether a process is running.
-#[allow(dead_code, reason = "not every test program uses it")]
 pub fn is_running(pid: &str) -> bool {
-    let mut ps = std::process::Command::new("ps");
+    let mut ps = Command::new("ps");
     let out = ps.args(["-o", "stat=", "-p", pid]).output().unwrap();
     let state = String::from_utf8(out.stdout).unwrap();
     !state.trim().is_empty() && !state.starts_with('Z')

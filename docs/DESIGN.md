@@ -1,6 +1,7 @@
 # yach design
 
-Status: milestones 0 (except CI) and 1 are done, 2026-12-22.
+Status: milestones 0 (except CI) and 1 are done, and 2 except for trying it by
+hand, 2026-12-22.
 
 yach is a terminal interface for coding agents, written in Rust (MIT license). The first
 version drives an external agent (goose) over the
@@ -73,9 +74,10 @@ src/
   backend/script.rs  replays a scripted session (tests, UI work)
   rpc.rs           JSON-RPC 2.0: framing, ids, pending requests (ACP, later MCP)
   process.rs       start, watch and stop a child process and all it started
-  ui/              screen, transcript view, selection, editor, status,
-                   permission, markdown, diff, sanitize, wrap, clipboard,
-                   terminal features
+  ui/mod.rs        layout, frames, and what keys and the mouse do
+  ui/              transcript (view, folding, selection), text (wrapping), line,
+                   editor, status, permission, sanitize, clipboard, terminal
+                   (modes, features, keys); later markdown and diff
   config.rs  log.rs
   sys.rs           the only module with unsafe code
 ```
@@ -237,8 +239,9 @@ shown: folded or not, and its wrapped lines for the current width.
 - The view follows new output while it is at the bottom. Once the user scrolls
   up it stays on the same text, whatever arrives or folds, and shows how much is
   new.
-- Only visible blocks are wrapped and drawn, so a long session stays fast. Block
-  heights are cached per width.
+- Only visible blocks are wrapped and drawn, so a long session stays fast. The
+  place of the view is a point in a block, not a number of rows, so the height
+  of the whole transcript is never needed.
 - A block's stored output is capped at 1 MiB. The middle is dropped, and the
   block says so.
 
@@ -246,7 +249,9 @@ shown: folded or not, and its wrapped lines for the current width.
 
 A frame is built in memory and sent in one write inside synchronized output
 (`CSI ? 2026 h/l`), at most 60 times a second. Each row is placed absolutely and
-sent only if it changed. A resize or Ctrl-L redraws everything.
+sent only if it changed. A resize or Ctrl-L redraws everything, also a resize that
+ends at the old size: the terminal may have cut rows off in between. Autowrap is
+off, except for the editor's bytes.
 
 ### Embedding sl-liner
 
@@ -287,7 +292,7 @@ restored, and the slowest frame took 3 ms. Rules that came out of the tests:
 | Wheel | Scroll the transcript |
 | Click a block's first line | Fold or unfold |
 | Drag | Select text, scrolling at the edges. Copied on release. |
-| Double, triple click | Select a word, a line |
+| Double, triple click | Select a word, a line, and copy it |
 | Click in the editor | Move the cursor |
 | Click "new lines" | Jump to the bottom |
 
@@ -314,18 +319,19 @@ yach never reads the clipboard. Pasting is the terminal's job.
 
 ### Terminal features and fallback
 
-Nothing is chosen by terminal name. At start yach asks what the terminal
-supports, followed by a request every terminal answers (`CSI c`), and waits at
-most 200 ms. No answer means no feature.
+Nothing is chosen by terminal name. At start yach asks for the kitty keyboard
+flags (`CSI ? u`) and does not wait: the protocol is turned on when an answer
+arrives. No answer means no feature, and no delay. The other features are harmless
+where they are missing.
 
 | Feature | With it | Without it |
 |---|---|---|
-| Kitty keyboard, first flag | Shift+Enter is a new line, Esc is unambiguous, Ctrl-I is not Tab | Alt+Enter is a new line. Every action has a key that works without the protocol. |
+| Kitty keyboard, first flag | Shift+Enter is a new line, Esc is unambiguous, Ctrl-I is not Tab | Ctrl-J and Alt+Enter are a new line. Every action has a key that works without the protocol. |
 | Mouse | As above | All of it from the keyboard |
 | Synchronized output | No tearing | Ignored by the terminal, harmless |
 | OSC 52 | Copy from anywhere | Local clipboard command, or save to a file |
-| Bracketed paste | A paste is one edit | Input that arrives in one burst is treated as a paste, so its newlines do not send |
-| Truecolor or 256 colors | Finer diff colors | 16 colors, or none with `NO_COLOR` |
+| Bracketed paste | A paste is one edit | An Enter that arrives together with later keys is a new line and does not send |
+| Color | The 16 colors of the terminal's own theme | None with `NO_COLOR` |
 | UTF-8 locale | Symbols and box drawing | ASCII |
 
 `TERM=dumb`, or no terminal at all, is refused with a message that suggests
@@ -341,21 +347,33 @@ each screen.
 | Key | Action |
 |---|---|
 | Enter | Send. While the agent works, queue the prompt instead. |
-| Alt+Enter, Shift+Enter | New line |
-| Ctrl-C | Working: cancel the turn. Text typed: clear it. Otherwise: press twice to quit. |
+| Ctrl-J, Alt+Enter, Shift+Enter | New line. Ctrl-J works in every terminal. |
+| Ctrl-C | Working: cancel the turn, and put queued prompts back into the editor. Text typed: clear it. Otherwise: press twice to quit. |
 | Ctrl-D | Quit, on an empty prompt |
 | PageUp, PageDown | Scroll |
 | Ctrl-Home, Ctrl-End | Top, bottom |
-| Alt-Up, Alt-Down | Move between blocks |
-| Alt-O | Fold or unfold the chosen block, or the latest one |
-| Alt-Y | Copy the chosen block |
+| Ctrl-O | Browse the transcript, see below |
 | F2 | Mouse capture on or off |
 | Ctrl-L | Redraw |
-| Tab | Complete slash commands and file names |
+| Tab | Complete slash commands and file names (milestone 4) |
+
+**Browsing.** Ctrl-O gives plain keys to the transcript until Esc, `q` or Ctrl-O,
+and the status line shows them:
+
+| Key | Action |
+|---|---|
+| Up, Down (`k`, `j`) | Choose a block |
+| Home, End (`g`, `G`) | First, last block |
+| Enter, Space | Fold or unfold it |
+| `y` | Copy it |
+| `v` | Select text: arrows move, Space marks the start, Enter or `y` copies |
+
+This replaced Alt-O, Alt-Y, Alt-Up and Alt-Down. Alt is not portable on macOS:
+patter and Terminal.app send accented characters unless told otherwise. Ctrl-O is
+free in pitter (its leader is Ctrl-A) and in sl-liner's keymaps.
 
 Everything else belongs to sl-liner's keymap (emacs by default, vi optional).
-Esc is left alone because vi mode needs it. Milestone 2 checks this table against
-pitter's and sl-liner's own keys before it is final.
+Esc is left alone because vi mode needs it.
 
 Our own commands (`/quit`, `/sessions`, `/mode`, `/model`, `/copy`, `/save`,
 `/find`, `/help`) are shown separately from the agent's. An unknown `/name` goes
@@ -553,8 +571,11 @@ since they share only `model`. Build it in this order, each step usable:
 
 Exit conditions:
 
-- [ ] T1 to T9, M1 to M6 and S1.
-- [ ] Every status field and state is reachable from a script.
+- [x] T1 to T9, M1 to M6 and S1, except the parts of M4 that need patter and
+      pitter. T4 measured with 120,000 lines of history and 12,900 updates per
+      second: 95% of the keys within 12.5 ms. T7: 0.02 s in 30 s.
+- [x] Every status field and state is reachable from a script
+      (`cargo run --example demo`).
 - [ ] Tried by hand in patter, in pitter, and in one terminal without the kitty
       protocol (Terminal.app).
 
@@ -601,6 +622,8 @@ Each gets its own design first.
   script: send this, wait, flood, stop reading, exit, ignore `SIGTERM`.
 - **Fixtures:** real goose traffic with personal data removed. When goose
   changes, record again and review the difference.
+- **Demo agent:** `examples/demo.rs`, the interface with a scripted agent, to try
+  it by hand and for the tmux tests.
 - **tmux tests** for anything about what is on screen. tmux is required; a
   missing tmux fails the run, unless `YACH_NO_TMUX=1` is set, which prints what
   was skipped.

@@ -1,0 +1,220 @@
+//! The interface with an agent that plays a script, to try it and to test it. The
+//! prompts it knows are in the first message.
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::print_stderr,
+    reason = "only for tests"
+)]
+
+use std::path::Path;
+use std::time::Duration;
+
+use yach::backend::script::{SESSION, ScriptBackend, Step};
+use yach::backend::{Backend, BackendError};
+use yach::model::*;
+
+const HELP: &str = "\
+Prompts: hello, count N (lines at once), stream N (slowly), fast N (10,000 a second), flood N (as fast as \
+possible), tools, plan, evil (control sequences), ask, long, two (requests), wait, \
+crash, panic";
+
+fn sid() -> SessionId {
+    SessionId(SESSION.into())
+}
+
+fn text(role: Role, message: &str, text: &str) -> Step {
+    Step::Event(AgentEvent::Text {
+        session: sid(),
+        role,
+        message: Some(MessageId(message.into())),
+        text: text.into(),
+    })
+}
+
+fn say(content: &str) -> Step {
+    text(Role::Agent, "m", content)
+}
+
+fn tool(id: &str, title: &str, status: ToolStatus, output: &str) -> Step {
+    Step::Event(AgentEvent::Tool {
+        session: sid(),
+        id: ToolId(id.into()),
+        patch: ToolPatch {
+            title: Some(title.into()),
+            status: Some(status),
+            content: (!output.is_empty()).then(|| vec![ToolContent::Text(output.into())]),
+            ..ToolPatch::default()
+        },
+    })
+}
+
+fn ask(tool: &str, command: &str) -> PermissionAsk {
+    let option = |id: &str, name: &str, kind| PermissionOption {
+        id: id.into(),
+        name: name.into(),
+        kind,
+    };
+    PermissionAsk {
+        tool: ToolId(tool.into()),
+        details: ToolPatch {
+            title: Some("shell".into()),
+            input: Some(vec![("command".into(), command.into())]),
+            ..ToolPatch::default()
+        },
+        options: vec![
+            option("a", "Allow once", PermissionKind::AllowOnce),
+            option("r", "Reject", PermissionKind::RejectOnce),
+        ],
+    }
+}
+
+fn plan(states: [PlanState; 3]) -> Step {
+    let names = ["read the code", "fix it", "run the tests"];
+    let entry = |(text, state): (&str, PlanState)| PlanEntry {
+        text: text.into(),
+        state,
+    };
+    Step::Event(AgentEvent::Plan {
+        session: sid(),
+        entries: names.into_iter().zip(states).map(entry).collect(),
+    })
+}
+
+fn script(prompt: &str) -> Vec<Step> {
+    let (word, rest) = prompt.split_once(' ').unwrap_or((prompt, ""));
+    let count = rest.trim().parse::<u32>().unwrap_or(10);
+    let pause = |ms| Step::Pause(Duration::from_millis(ms));
+    match word {
+        "help" => vec![say(HELP)],
+        "hello" => vec![
+            text(Role::Thought, "t", "The user says hello.\nI should too."),
+            say("Hello! This is a longer answer, so that it has to be wrapped in a window "),
+            say(
+                "of the usual size.\n\nIt has wide characters (漢字), marks (e\u{301}) and 👩\u{200d}👩\u{200d}👧.",
+            ),
+        ],
+        "count" => {
+            let lines: String = (0..count).map(|n| format!("line {n}\n")).collect();
+            vec![say(&lines)]
+        }
+        "stream" => (0..count)
+            .flat_map(|n| [say(&format!("line {n}\n")), pause(1)])
+            .collect(),
+        // At least 10,000 a second: a pause takes longer than it says.
+        "fast" => (0..count)
+            .flat_map(|n| {
+                let step = say(&format!("line {n}\n"));
+                [Some(step), (n % 20 == 19).then(|| pause(1))]
+            })
+            .flatten()
+            .collect(),
+        "flood" => (0..count).map(|n| say(&format!("line {n}\n"))).collect(),
+        "tools" => vec![
+            tool(
+                "1",
+                "read src/main.rs",
+                ToolStatus::Completed,
+                "fn main() {}\n",
+            ),
+            tool(
+                "2",
+                "cargo test",
+                ToolStatus::Failed,
+                "test a ... ok\ntest b ... FAILED\n",
+            ),
+            tool("3", "cargo build", ToolStatus::Running, "Compiling yach\n"),
+            tool("4", "git status", ToolStatus::Pending, ""),
+            Step::Event(AgentEvent::Usage {
+                session: sid(),
+                usage: Usage {
+                    used: Some(52_000),
+                    size: Some(128_000),
+                    cost: Some(Cost {
+                        amount: 0.42,
+                        currency: "USD".into(),
+                    }),
+                },
+            }),
+            Step::Event(AgentEvent::Options {
+                session: sid(),
+                options: [("mode", "auto"), ("model", "demo-1")]
+                    .map(|(id, current)| SessionOption {
+                        id: id.into(),
+                        name: id.into(),
+                        category: Some(id.into()),
+                        current: current.into(),
+                        choices: vec![],
+                    })
+                    .into(),
+            }),
+            pause(60_000),
+        ],
+        "plan" => {
+            use PlanState::{Completed, Pending, Running};
+            vec![
+                plan([Running, Pending, Pending]),
+                pause(300),
+                plan([Completed, Running, Pending]),
+                pause(60_000),
+            ]
+        }
+        "evil" => vec![
+            say(
+                "clear \x1b[2J title \x1b]0;evil\x07 clip \x1b]52;c;ZXZpbA==\x07 c1 \u{9b}2J end\n",
+            ),
+            tool(
+                "e",
+                "rm \x1b[1A\x1b[2K-rf \u{202e}txt",
+                ToolStatus::Failed,
+                "a\u{200b}b\x1b[5m",
+            ),
+        ],
+        "ask" => vec![
+            Step::Ask(ask("p", "rm -rf /tmp/x")),
+            tool("p", "shell", ToolStatus::Completed, "done\n"),
+            say("thank you"),
+        ],
+        "long" => {
+            let command: String = (0..200).map(|n| format!("echo {n}\n")).collect();
+            vec![Step::Ask(ask("p", &command)), say("thank you")]
+        }
+        "two" => vec![
+            Step::Ask(ask("p", "first")),
+            Step::Ask(ask("q", "second")),
+            say("thank you"),
+        ],
+        "wait" => vec![say("waiting"), pause(60_000)],
+        "crash" => vec![say("last words"), Step::Crash],
+        _ => vec![say(&format!("you said: {prompt}"))],
+    }
+}
+
+/// Panics in the main thread when it is asked to.
+struct Fragile(ScriptBackend);
+
+impl Backend for Fragile {
+    fn submit(&mut self, command: Command) -> Result<(), BackendError> {
+        if let Command::Prompt { text, .. } = &command
+            && text == "panic"
+        {
+            panic!("this is a test");
+        }
+        self.0.submit(command)
+    }
+
+    fn shutdown(self: Box<Self>, grace: Duration) {
+        Box::new(self.0).shutdown(grace);
+    }
+}
+
+fn main() {
+    let start = |sink| {
+        let script = ScriptBackend::start(Box::new(script), sink);
+        Ok(Box::new(Fragile(script)) as Box<dyn Backend>)
+    };
+    if let Err(err) = yach::app::run(start, Path::new("/work/demo")) {
+        eprintln!("yach: {err}");
+        std::process::exit(1);
+    }
+}

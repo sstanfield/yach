@@ -62,7 +62,8 @@ existing output and key handling must stay the same.
 - sl-liner's output turns the mouse off on every redraw. Filter it (design,
   section 6).
 - Do not block signals. Children inherit it, and the agent would ignore `SIGTERM`.
-- Never use Shift with the mouse. pitter takes it.
+- Never use Shift with the mouse. pitter takes it. Never need Alt: macOS terminals
+  often do not send it.
 - Every terminal mode turned on is turned off on every way out, including a panic.
 - Selection and copying use the source text, never what is on screen.
 - No `unwrap`, `expect` or unchecked indexing on anything from outside the
@@ -80,7 +81,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
 
 CI runs the same on macOS and Linux, with `RUSTFLAGS="-D warnings"`. `cargo test`
-will need tmux once there are screen tests.
+needs tmux; `YACH_NO_TMUX=1` skips the screen tests. `cargo run --example demo` is
+the interface with a scripted agent, to look at a change by hand.
 
 ## Definition of done
 

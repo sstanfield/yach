@@ -32,12 +32,8 @@ pub fn run(prompt: &str, command: &[String], cwd: &Path) -> Result<(), String> {
         .map_err(|err| format!("cannot handle signals: {err}"))?;
     let (sender, events) = mpsc::sync_channel(QUEUE);
     let sink = Box::new(move |event| drop(sender.send(event)));
-    let agent = AcpBackend::start(command, cwd, sink).map_err(|err| {
-        let program = command.first().map_or("", String::as_str);
-        format!(
-            "cannot start the agent {program:?}: {err}. Install it, or name another one after --"
-        )
-    })?;
+    let agent =
+        AcpBackend::start(command, cwd, sink).map_err(|err| super::cannot_start(command, &err))?;
     let running: Running = Arc::new(Mutex::new(Some(Box::new(agent))));
 
     // This stops the agent also when the main thread waits for stdout.
