@@ -1,0 +1,485 @@
+//! The client side of ACP version 1 without any I/O: lines and commands go in,
+//! lines and events come out.
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde_json::{Value, json};
+
+use super::decode::{self, Update, quoted};
+use crate::backend::BackendError;
+use crate::model::{
+    AgentEvent, Command, Features, PermissionAnswer, PermissionId, Request, SessionId,
+    SessionOption, StopReason, TurnState,
+};
+use crate::rpc::{self, Message, RpcError};
+
+/// The ACP version we speak.
+const VERSION: u64 = 1;
+
+/// The agent needs the user to sign in.
+const AUTH_REQUIRED: i64 = -32000;
+
+/// Give up after this many lines in a row that are not messages.
+const MAX_BAD_LINES: u32 = 100;
+
+/// What to do after something went in.
+#[derive(Debug, Default, PartialEq)]
+pub struct Output {
+    /// Lines for the agent.
+    pub lines: Vec<Vec<u8>>,
+    /// Events for the user interface.
+    pub events: Vec<AgentEvent>,
+    /// The connection is of no use any more, and why.
+    pub fail: Option<String>,
+}
+
+impl Output {
+    fn event(event: AgentEvent) -> Self {
+        Self {
+            events: vec![event],
+            ..Self::default()
+        }
+    }
+
+    fn log(text: String) -> Self {
+        Self::event(AgentEvent::Log(text))
+    }
+
+    fn fail(why: String) -> Self {
+        Self {
+            fail: Some(why),
+            ..Self::default()
+        }
+    }
+}
+
+/// A request to the agent that has no response yet.
+#[derive(Debug)]
+enum Pending {
+    Initialize,
+    NewSession,
+    LoadSession(SessionId),
+    ListSessions,
+    SetOption(SessionId),
+    /// The older way to change the mode, its response is empty.
+    SetMode(SessionId, String),
+    Prompt(SessionId),
+}
+
+/// A permission request that the user has not answered.
+#[derive(Debug)]
+struct OpenPermission {
+    session: SessionId,
+    /// The id of the agent's request.
+    id: Value,
+    options: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct Session {
+    running: bool,
+    cancelled: bool,
+    options: Vec<SessionOption>,
+    /// The agent has only the older modes, the option for it is made up.
+    only_modes: bool,
+}
+
+/// The state of a connection.
+#[derive(Debug, Default)]
+pub struct Connection {
+    next_id: u64,
+    pending: HashMap<u64, Pending>,
+    next_permission: u64,
+    permissions: BTreeMap<PermissionId, OpenPermission>,
+    /// The sessions we started or loaded.
+    sessions: HashMap<SessionId, Session>,
+    /// `None` until the agent is ready.
+    features: Option<Features>,
+    sign_in_help: String,
+    bad_lines: u32,
+    closed: bool,
+}
+
+impl Connection {
+    /// The first line to send.
+    pub fn start(&mut self) -> Vec<u8> {
+        let params = json!({
+            "protocolVersion": VERSION,
+            "clientCapabilities": {
+                "fs": {"readTextFile": false, "writeTextFile": false},
+                "terminal": false,
+            },
+            "clientInfo": {
+                "name": "yach",
+                "title": "yach",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+        });
+        self.request("initialize", params, Pending::Initialize)
+    }
+
+    /// Whether the agent has answered the first request.
+    pub fn is_ready(&self) -> bool {
+        self.features.is_some()
+    }
+
+    fn request(&mut self, method: &str, params: Value, pending: Pending) -> Vec<u8> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.pending.insert(id, pending);
+        rpc::request(id, method, params)
+    }
+
+    /// Take a command from the user.
+    pub fn submit(&mut self, command: Command) -> Result<Output, BackendError> {
+        if self.closed {
+            return Err(BackendError::Closed);
+        }
+        let Some(features) = self.features else {
+            return Err(BackendError::NotReady);
+        };
+        let mut output = Output::default();
+        match command {
+            Command::NewSession { cwd } => {
+                let params = json!({"cwd": cwd.to_string_lossy(), "mcpServers": []});
+                let line = self.request("session/new", params, Pending::NewSession);
+                output.lines.push(line);
+            }
+            Command::LoadSession { id, cwd } => {
+                if !features.load_session {
+                    return Err(BackendError::Unsupported);
+                }
+                let params =
+                    json!({"sessionId": id.0, "cwd": cwd.to_string_lossy(), "mcpServers": []});
+                let line = self.request("session/load", params, Pending::LoadSession(id));
+                output.lines.push(line);
+            }
+            Command::ListSessions { cwd } => {
+                if !features.list_sessions {
+                    return Err(BackendError::Unsupported);
+                }
+                let params = match cwd {
+                    Some(cwd) => json!({"cwd": cwd.to_string_lossy()}),
+                    None => json!({}),
+                };
+                let line = self.request("session/list", params, Pending::ListSessions);
+                output.lines.push(line);
+            }
+            Command::Prompt { session, text } => {
+                let state = self.sessions.entry(session.clone()).or_default();
+                if state.running {
+                    return Err(BackendError::Busy);
+                }
+                state.running = true;
+                state.cancelled = false;
+                let params =
+                    json!({"sessionId": session.0, "prompt": [{"type": "text", "text": text}]});
+                let line = self.request("session/prompt", params, Pending::Prompt(session.clone()));
+                output.lines.push(line);
+                output.events.push(AgentEvent::Turn {
+                    session,
+                    state: TurnState::Running,
+                });
+            }
+            Command::Cancel { session } => {
+                // It may have ended just now, that is no error.
+                if let Some(state) = self.sessions.get_mut(&session)
+                    && state.running
+                {
+                    state.cancelled = true;
+                    let params = json!({"sessionId": session.0});
+                    let line = rpc::notification("session/cancel", params);
+                    output.lines.push(line);
+                    output.lines.extend(self.cancel_permissions(&session));
+                }
+            }
+            Command::AnswerPermission { request, answer } => {
+                let open = self.permissions.get(&request);
+                let open = open.ok_or(BackendError::UnknownRequest)?;
+                let outcome = match answer {
+                    PermissionAnswer::Option(id) if open.options.contains(&id) => {
+                        json!({"outcome": "selected", "optionId": id})
+                    }
+                    PermissionAnswer::Option(_) => return Err(BackendError::UnknownOption),
+                    PermissionAnswer::Cancelled => json!({"outcome": "cancelled"}),
+                };
+                let line = rpc::response(&open.id, json!({"outcome": outcome}));
+                output.lines.push(line);
+                self.permissions.remove(&request);
+            }
+            Command::SetOption {
+                session,
+                option,
+                value,
+            } => {
+                let known = self.sessions.get(&session);
+                let only_modes = known.is_some_and(|s| s.only_modes);
+                output.lines.push(if only_modes {
+                    let params = json!({"sessionId": session.0, "modeId": value});
+                    self.request("session/set_mode", params, Pending::SetMode(session, value))
+                } else {
+                    let params =
+                        json!({"sessionId": session.0, "configId": option, "value": value});
+                    self.request(
+                        "session/set_config_option",
+                        params,
+                        Pending::SetOption(session),
+                    )
+                });
+            }
+        }
+        Ok(output)
+    }
+
+    /// Answer the open permission requests of a session with "cancelled".
+    fn cancel_permissions(&mut self, session: &SessionId) -> Vec<Vec<u8>> {
+        let mut lines = Vec::new();
+        self.permissions.retain(|_, open| {
+            if open.session != *session {
+                return true;
+            }
+            let outcome = json!({"outcome": {"outcome": "cancelled"}});
+            lines.push(rpc::response(&open.id, outcome));
+            false
+        });
+        lines
+    }
+
+    /// Take a line from the agent.
+    pub fn receive(&mut self, line: &[u8]) -> Output {
+        if self.closed || line.trim_ascii().is_empty() {
+            return Output::default();
+        }
+        let message = match rpc::parse(line) {
+            Ok(message) => message,
+            Err(err) => {
+                self.bad_lines += 1;
+                if self.bad_lines > MAX_BAD_LINES {
+                    return Output::fail(
+                        "the agent does not speak ACP, check the command that starts it".into(),
+                    );
+                }
+                return Output::log(format!("skipped a line from the agent: {err}"));
+            }
+        };
+        self.bad_lines = 0;
+        match message {
+            Message::Request { id, method, params } => self.agent_request(id, &method, &params),
+            Message::Notification { method, params } => self.notification(&method, &params),
+            Message::Response { id, result } => {
+                match id.as_u64().and_then(|id| self.pending.remove(&id)) {
+                    Some(pending) => self.response(pending, result),
+                    None => Output::log("a response to nothing we asked".into()),
+                }
+            }
+        }
+    }
+
+    fn agent_request(&mut self, id: Value, method: &str, params: &Value) -> Output {
+        let refuse = |code, message: &str, log| Output {
+            lines: vec![rpc::error_response(&id, code, message)],
+            events: vec![AgentEvent::Log(log)],
+            fail: None,
+        };
+        if method != "session/request_permission" {
+            let log = format!("the agent asked for {}, not supported", quoted(method));
+            return refuse(rpc::METHOD_NOT_FOUND, "Method not found", log);
+        }
+        let Some((session, ask)) = decode::permission(params) else {
+            let log = "a permission request without session or tool".into();
+            return refuse(-32602, "Invalid params", log);
+        };
+        let cancelled = self.sessions.get(&session).is_some_and(|s| s.cancelled);
+        if cancelled {
+            // It was sent before the agent knew.
+            let outcome = json!({"outcome": {"outcome": "cancelled"}});
+            return Output {
+                lines: vec![rpc::response(&id, outcome)],
+                ..Output::default()
+            };
+        }
+        let request = PermissionId(self.next_permission);
+        self.next_permission += 1;
+        self.permissions.insert(
+            request,
+            OpenPermission {
+                session: session.clone(),
+                id,
+                options: ask.options.iter().map(|o| o.id.clone()).collect(),
+            },
+        );
+        Output::event(AgentEvent::Permission {
+            session,
+            request,
+            ask,
+        })
+    }
+
+    fn notification(&mut self, method: &str, params: &Value) -> Output {
+        // Names that start with $/ may be ignored.
+        if method != "session/update" {
+            return Output::log(format!("an unknown notification {}", quoted(method)));
+        }
+        let (Some(session), Some(update)) = (decode::session_id(params), params.get("update"))
+        else {
+            return Output::log("an update without session or content".into());
+        };
+        match decode::update(session.clone(), update) {
+            Update::Event(event) => {
+                if let AgentEvent::Options { options, .. } = &event
+                    && let Some(state) = self.sessions.get_mut(&session)
+                {
+                    state.options.clone_from(options);
+                    state.only_modes = false;
+                }
+                Output::event(event)
+            }
+            Update::Mode(mode) => self.mode_changed(session, mode),
+            Update::Nothing => Output::default(),
+            Update::Unknown(what) => Output::log(format!("ignored {what}")),
+        }
+    }
+
+    fn mode_changed(&mut self, session: SessionId, mode: String) -> Output {
+        let options = self.sessions.get_mut(&session).map(|s| &mut s.options);
+        let is_mode = |o: &&mut SessionOption| o.category.as_deref() == Some("mode");
+        let Some(options) = options else {
+            return Output::log("a mode for an unknown session".into());
+        };
+        let Some(option) = options.iter_mut().find(is_mode) else {
+            return Output::log("a mode for a session without modes".into());
+        };
+        option.current = mode;
+        Output::event(AgentEvent::Options {
+            options: options.clone(),
+            session,
+        })
+    }
+
+    fn explain(&self, error: &RpcError) -> String {
+        if error.code == AUTH_REQUIRED {
+            let help = &self.sign_in_help;
+            return format!("the agent is not signed in. {help}");
+        }
+        match &error.data {
+            Some(data) if *data != error.message => format!("{}: {data}", error.message),
+            _ => error.message.clone(),
+        }
+    }
+
+    fn response(&mut self, pending: Pending, result: Result<Value, RpcError>) -> Output {
+        let failed =
+            |request| move |message| Output::event(AgentEvent::Failed { request, message });
+        let result = result.map_err(|err| (self.explain(&err), err.code));
+        match pending {
+            Pending::Initialize => match result {
+                Ok(result) => self.initialized(&result),
+                Err((why, _)) => Output::fail(format!("the agent refused to start: {why}")),
+            },
+            Pending::NewSession => match result {
+                Ok(result) => match decode::session_id(&result) {
+                    Some(session) => self.session_started(session, &result),
+                    None => failed(Request::NewSession)("the agent gave no session id".into()),
+                },
+                Err((why, _)) => failed(Request::NewSession)(why),
+            },
+            Pending::LoadSession(session) => match result {
+                Ok(result) => self.session_started(session, &result),
+                Err((why, _)) => failed(Request::LoadSession)(why),
+            },
+            Pending::ListSessions => match result {
+                Ok(result) => Output::event(AgentEvent::Sessions(decode::sessions(&result))),
+                Err((why, _)) => failed(Request::ListSessions)(why),
+            },
+            Pending::SetOption(session) => match result {
+                Ok(result) => match decode::options(&result) {
+                    Some(options) => self.options(session, options),
+                    None => failed(Request::SetOption)("the agent gave no options".into()),
+                },
+                Err((why, _)) => failed(Request::SetOption)(why),
+            },
+            Pending::SetMode(session, mode) => match result {
+                Ok(_) => self.mode_changed(session, mode),
+                Err((why, _)) => failed(Request::SetOption)(why),
+            },
+            Pending::Prompt(session) => {
+                let state = self.sessions.entry(session.clone()).or_default();
+                state.running = false;
+                let reason = match result {
+                    Ok(result) => decode::stop_reason(&result),
+                    // Some agents answer a cancelled prompt with an error.
+                    Err(_) if state.cancelled => StopReason::Cancelled,
+                    Err((why, _)) => StopReason::Error(why),
+                };
+                Output {
+                    lines: self.cancel_permissions(&session),
+                    events: vec![AgentEvent::Turn {
+                        session,
+                        state: TurnState::Idle(reason),
+                    }],
+                    fail: None,
+                }
+            }
+        }
+    }
+
+    fn initialized(&mut self, result: &Value) -> Output {
+        let version = result.get("protocolVersion").and_then(Value::as_u64);
+        if version != Some(VERSION) {
+            let theirs = version.map_or("an unknown version".into(), |v| format!("version {v}"));
+            return Output::fail(format!(
+                "the agent speaks {theirs} of ACP, yach needs version {VERSION}"
+            ));
+        }
+        let features = decode::features(result);
+        self.features = Some(features);
+        self.sign_in_help = decode::sign_in_help(result);
+        Output::event(AgentEvent::Ready {
+            agent: decode::agent_info(result),
+            features,
+        })
+    }
+
+    fn session_started(&mut self, session: SessionId, result: &Value) -> Output {
+        let state = self.sessions.entry(session.clone()).or_default();
+        // Agents send both for older clients.
+        let (options, only_modes) = match decode::options(result) {
+            Some(options) => (options, false),
+            None => (decode::modes(result).into_iter().collect(), true),
+        };
+        state.options.clone_from(&options);
+        state.only_modes = only_modes;
+        let mut output = Output::event(AgentEvent::SessionStarted {
+            session: session.clone(),
+        });
+        if !options.is_empty() {
+            output.events.push(AgentEvent::Options { session, options });
+        }
+        output
+    }
+
+    fn options(&mut self, session: SessionId, options: Vec<SessionOption>) -> Output {
+        let state = self.sessions.entry(session.clone()).or_default();
+        state.options.clone_from(&options);
+        Output::event(AgentEvent::Options { session, options })
+    }
+
+    /// The agent is gone. Returns the end of the turns that were running.
+    pub fn close(&mut self) -> Vec<AgentEvent> {
+        self.closed = true;
+        self.permissions.clear();
+        let prompts = self.pending.drain().filter_map(|(_, p)| match p {
+            Pending::Prompt(session) => Some(session),
+            _ => None,
+        });
+        prompts
+            .map(|session| AgentEvent::Turn {
+                session,
+                state: TurnState::Idle(StopReason::Error("the agent stopped".into())),
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests;

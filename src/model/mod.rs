@@ -1,0 +1,331 @@
+//! What the interface and the agents say to each other. No I/O, and nothing that
+//! belongs to one kind of agent.
+
+use std::path::PathBuf;
+
+/// The agent's id of a session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SessionId(pub String);
+
+/// The agent's id of a tool call. Unique in its session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ToolId(pub String);
+
+/// The agent's id of a message. Pieces of a message have the same one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MessageId(pub String);
+
+/// Our id of a permission request, never used twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PermissionId(pub u64);
+
+/// What the user wants from the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Leads to `SessionStarted` or `Failed`.
+    NewSession { cwd: PathBuf },
+    /// As `NewSession`. The history comes first, as the usual events.
+    LoadSession { id: SessionId, cwd: PathBuf },
+    /// Leads to `Sessions` or `Failed`.
+    ListSessions { cwd: Option<PathBuf> },
+    /// Leads to one `Turn` with `Idle`, whatever happens.
+    Prompt { session: SessionId, text: String },
+    /// Stop the turn. Open permission requests are cancelled.
+    Cancel { session: SessionId },
+    AnswerPermission {
+        request: PermissionId,
+        answer: PermissionAnswer,
+    },
+    /// Leads to `Options` or `Failed`.
+    SetOption {
+        session: SessionId,
+        option: String,
+        value: String,
+    },
+}
+
+/// Something that happened in the agent.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentEvent {
+    /// The first event: the agent takes commands now.
+    Ready {
+        agent: AgentInfo,
+        features: Features,
+    },
+    SessionStarted {
+        session: SessionId,
+    },
+    Sessions(Vec<SessionSummary>),
+    Turn {
+        session: SessionId,
+        state: TurnState,
+    },
+    /// A piece of a message.
+    Text {
+        session: SessionId,
+        role: Role,
+        message: Option<MessageId>,
+        text: String,
+    },
+    /// A new tool call, or a change to one.
+    Tool {
+        session: SessionId,
+        id: ToolId,
+        patch: ToolPatch,
+    },
+    /// The whole plan, it replaces the one before.
+    Plan {
+        session: SessionId,
+        entries: Vec<PlanEntry>,
+    },
+    /// The agent waits for `AnswerPermission`.
+    Permission {
+        session: SessionId,
+        request: PermissionId,
+        ask: PermissionAsk,
+    },
+    /// All options, they replace the ones before.
+    Options {
+        session: SessionId,
+        options: Vec<SessionOption>,
+    },
+    /// All commands, they replace the ones before.
+    Commands {
+        session: SessionId,
+        commands: Vec<AgentCommand>,
+    },
+    Usage {
+        session: SessionId,
+        usage: Usage,
+    },
+    /// The title of the session, `None` clears it.
+    Title {
+        session: SessionId,
+        title: Option<String>,
+    },
+    /// A command other than a prompt did not work.
+    Failed {
+        request: Request,
+        message: String,
+    },
+    /// Something the user should know.
+    Warning(String),
+    /// Something for the log. Has no contents of messages, but it can have what the
+    /// agent wrote to stderr.
+    Log(String),
+    /// The last event: the agent is gone.
+    Closed(CloseReason),
+}
+
+/// The commands that can lead to [`AgentEvent::Failed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    NewSession,
+    LoadSession,
+    ListSessions,
+    SetOption,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AgentInfo {
+    pub name: String,
+    pub version: Option<String>,
+}
+
+/// What the agent can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Features {
+    pub load_session: bool,
+    pub list_sessions: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: SessionId,
+    pub cwd: PathBuf,
+    pub title: Option<String>,
+    /// ISO 8601.
+    pub updated: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnState {
+    Running,
+    Idle(StopReason),
+}
+
+/// Why a turn ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    Done,
+    MaxTokens,
+    MaxRequests,
+    Refused,
+    Cancelled,
+    /// A reason that yach does not know.
+    Other(String),
+    Error(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Agent,
+    Thought,
+}
+
+/// A tool call, or a change to it. `None` is unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ToolPatch {
+    pub title: Option<String>,
+    pub kind: Option<ToolKind>,
+    pub status: Option<ToolStatus>,
+    /// Replaces the content.
+    pub content: Option<Vec<ToolContent>>,
+    /// Output of a running tool, to be added. The content replaces it.
+    pub live_output: Option<String>,
+    pub locations: Option<Vec<Location>>,
+    /// The arguments: names, and values as text.
+    pub input: Option<Vec<(String, String)>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolKind {
+    Read,
+    Edit,
+    Delete,
+    Move,
+    Search,
+    Execute,
+    Think,
+    Fetch,
+    SwitchMode,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolStatus {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolContent {
+    Text(String),
+    Diff {
+        path: String,
+        /// `None` for a new file.
+        old: Option<String>,
+        new: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Location {
+    pub path: String,
+    pub line: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanEntry {
+    pub text: String,
+    pub state: PlanState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanState {
+    Pending,
+    Running,
+    Completed,
+}
+
+/// A question to the user: may this tool run?
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionAsk {
+    pub tool: ToolId,
+    /// What the agent says about the tool call here.
+    pub details: ToolPatch,
+    pub options: Vec<PermissionOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionOption {
+    pub id: String,
+    pub name: String,
+    pub kind: PermissionKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+    /// yach does not know what it does, only its name tells.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionAnswer {
+    /// The id of one of the options.
+    Option(String),
+    Cancelled,
+}
+
+/// A setting of the session, such as the mode or the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionOption {
+    pub id: String,
+    pub name: String,
+    /// What it is for: `mode`, `model` and others.
+    pub category: Option<String>,
+    /// The value of the current choice.
+    pub current: String,
+    pub choices: Vec<Choice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub value: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// A slash command of the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCommand {
+    pub name: String,
+    pub description: String,
+    /// What to type after it.
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Usage {
+    /// Tokens in the context.
+    pub used: Option<u64>,
+    /// Tokens that fit in the context.
+    pub size: Option<u64>,
+    pub cost: Option<Cost>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cost {
+    pub amount: f64,
+    pub currency: String,
+}
+
+/// Why the agent is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseReason {
+    /// We stopped it.
+    Stopped,
+    /// It ended by itself or did not follow the protocol.
+    Failed {
+        message: String,
+        /// The last lines it wrote to stderr.
+        stderr: Vec<String>,
+    },
+}
