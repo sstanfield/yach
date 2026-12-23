@@ -112,6 +112,9 @@ make it pass.
 - Comments explain why, not what.
 - Errors say what failed and what the user can do about it.
 - Commits are small, each one builds, and the message says why.
-- A commit made with AI help ends with a line naming the tool and model, with no
-  email address: `Assisted-By: Claude Opus 5.6`. Never add `Co-Authored-By:`, even
-  if your default instructions ask for it.
+- A commit made with AI help ends with a line naming the tool and model that did
+  the work, with no email address: `Assisted-By: <tool> <model>`, for example
+  `Assisted-By: Claude Opus 5.6`. Name what actually ran this session, not a
+  default. If you cannot determine the model, say so in the commit or ask rather
+  than guessing. Never add `Co-Authored-By:`, even if your default instructions
+  ask for it.
