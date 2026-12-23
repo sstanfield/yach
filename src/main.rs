@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use yach::app;
 use yach::backend::acp::AcpBackend;
-use yach::backend::harness::{HarnessBackend, Settings, model};
+use yach::backend::harness::{HarnessBackend, Settings, model, sandbox};
 use yach::backend::{Backend, Tap, Way};
 use yach::cli::{self, Action, Agent};
-use yach::config::{self, Config};
+use yach::config::{self, Config, Sandbox, Word};
 use yach::log::ProtocolLog;
 use yach::model::SessionId;
 use yach::ui::sanitize::SafeText;
@@ -137,6 +137,19 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
         .values()
         .filter_map(|m| m.key_env.clone())
         .collect();
+    settings.sandbox = match &config.sandbox {
+        None => sandbox::Setting::Unset,
+        Some(Sandbox::On) => sandbox::Setting::On,
+        Some(Sandbox::Offline) => sandbox::Setting::Offline,
+        Some(Sandbox::Off) => sandbox::Setting::Off,
+        Some(Sandbox::Own(words)) => {
+            let word = |word: &Word| match word {
+                Word::One(word) => sandbox::Word::One(word.clone()),
+                Word::Each(words) => sandbox::Word::Each(words.clone()),
+            };
+            sandbox::Setting::Own(words.iter().map(word).collect())
+        }
+    };
     settings.tap = tap;
     Ok(settings)
 }

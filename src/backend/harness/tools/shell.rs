@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::{
     Intent, Job, MAX_BYTES, MAX_LINES, Need, Output, Place, Spec, TICK, Tool, ToolError, text_of,
 };
+use crate::backend::harness::sandbox::{self, State};
 use crate::model::ToolKind;
 use crate::process::Process;
 
@@ -122,11 +123,20 @@ impl Tool for Shell {
 
     fn run(&self, args: &Value, intent: &Intent, job: &Job) -> Result<Output, ToolError> {
         let seconds = timeout(args)?;
-        let command = ["sh", "-c", &intent.exact].map(str::to_string);
+        let sandboxed = &job.place.sandboxed;
+        let command = job
+            .place
+            .sandbox
+            .command(*sandboxed, &intent.exact, job.place);
+        let command = command.map_err(ToolError)?;
         let mut env = ENVIRONMENT.to_vec();
         env.extend(job.place.hidden.iter().map(|name| (name.as_str(), None)));
         let temp = job.place.temp.as_deref().and_then(Path::to_str);
         env.extend(temp.map(|dir| ("TMPDIR", Some(dir))));
+        if *sandboxed != State::Off {
+            // With the socket of the user's tmux a command could start others outside.
+            env.extend([("TMUX", None), ("TMUX_TMPDIR", temp)]);
+        }
         let started = Process::start_merged(&command, &job.place.cwd, &env);
         let (process, mut pipe) =
             started.map_err(|err| ToolError(format!("Cannot run a command here: {err}.")))?;
@@ -196,12 +206,17 @@ impl Tool for Shell {
                 (None, signal) => Some(format!("ended by signal {}", signal.unwrap_or(0))),
             },
         };
+        let hint = match &why {
+            None if end.is_some() => sandbox::hint(*sandboxed, &text),
+            _ => None,
+        };
         match end {
             Some(end) => {
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
                 }
-                text.push_str(&format!("[{end}]"));
+                let hint = hint.map_or(String::new(), |hint| format!("; {hint}"));
+                text.push_str(&format!("[{end}{hint}]"));
             }
             None if text.is_empty() => text.push_str("[no output]"),
             None => {}

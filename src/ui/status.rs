@@ -23,8 +23,9 @@ pub enum Field {
 }
 
 /// Categories of options with a field, and their names.
-const SETTINGS: [(&str, &str); 3] = [
+const SETTINGS: [(&str, &str); 4] = [
     ("mode", "Mode"),
+    ("sandbox", "Sandbox"),
     ("model", "Model"),
     ("thought_level", "Effort"),
 ];
@@ -115,7 +116,11 @@ fn fields(state: &State, message: Option<&str>, numbers: bool) -> Vec<(String, O
     }
     for (category, _) in SETTINGS {
         let is_effort = category == "thought_level";
-        let name = if is_effort { "effort " } else { "" };
+        let name = match category {
+            "thought_level" => "effort ",
+            "sandbox" => "sandbox ",
+            _ => "",
+        };
         // One that cannot be another says nothing.
         let is_open = !is_effort
             || state

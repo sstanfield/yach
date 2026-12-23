@@ -48,6 +48,10 @@ key_env is the environment variable with the key, if one is needed. context is w
 fits in the model, in tokens. \"request\": {...} is added to each request. With more
 than one, \"model\": \"local\" is the one to start with, and /model changes it.
 
+Its commands run in a sandbox of the system: they change files only in the project,
+$TMPDIR and caches. Linux needs bubblewrap for it. \"sandbox\" can be \"on\", \"offline\"
+(no network), \"off\", or a command of your own. /sandbox changes it for a session.
+
 Files: the history of prompts and a log are in $XDG_STATE_HOME/yach, by default
 ~/.local/state/yach. Only you can read them.
 ";

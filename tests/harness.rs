@@ -18,6 +18,7 @@ use common::tmux::Tmux;
 use serde_json::{Value, json};
 use yach::backend::BackendError;
 use yach::backend::harness::model::Model;
+use yach::backend::harness::sandbox::{Setting, Word};
 use yach::backend::harness::{HarnessBackend, Settings};
 use yach::model::*;
 
@@ -395,6 +396,53 @@ fn nobody_answers() {
     let stopped = |event: &AgentEvent| failed(event) && format!("{event:?}").contains("stopped");
     assert_eq!(count(&events, failed), 3);
     assert_eq!(count(&events, stopped), 3, "not by the time: {events:?}");
+}
+
+/// H5: with a sandbox no command runs outside of it, also when it is not there.
+#[test]
+fn commands_run_in_the_sandbox() {
+    let project = Project::new();
+    let look = || vec![shell("echo \"in ${BOX:-none}\"")];
+    let agent_with = |program: &[&str], steps_: Vec<Vec<Say>>| {
+        let server = steps(steps_);
+        let mut settings = server.settings();
+        let words = program.iter().map(|word| Word::One((*word).into()));
+        settings.sandbox = Setting::Own(words.collect());
+        (project.agent(settings), server)
+    };
+    let end = || vec![Say::Text("end")];
+    let (mut agent, server) = agent_with(
+        &["env", "BOX=1"],
+        vec![look(), end(), look(), end(), look()],
+    );
+    let set = |agent: &mut Agent, value: &str| {
+        let session = agent.session.clone();
+        agent.backend.submit(Command::SetOption {
+            session,
+            option: "sandbox".into(),
+            value: value.into(),
+        })
+    };
+    work(&mut agent, "yes");
+    set(&mut agent, "off").unwrap();
+    let options = |event: &AgentEvent| matches!(event, AgentEvent::Options { .. });
+    assert!(format!("{:?}", agent.wait_for(options).last()).contains("current: \"off\""));
+    work(&mut agent, "yes");
+    set(&mut agent, "on").unwrap();
+    // What it cannot do is not offered, and refused.
+    assert_eq!(set(&mut agent, "offline"), Err(BackendError::UnknownOption));
+    work(&mut agent, "yes");
+    assert_eq!(results(&server), ["in 1\n", "in none\n", "in 1\n"]);
+
+    // One that is not there, and one that fails.
+    let calls = || vec![vec![shell("touch ran")]];
+    let (mut agent, server) = agent_with(&["/no/such/box"], calls());
+    work(&mut agent, "yes");
+    assert!(results(&server)[0].starts_with("Cannot run a command"));
+    let (mut agent, server) = agent_with(&["false"], calls());
+    work(&mut agent, "yes");
+    assert!(results(&server)[0].contains("exit code 1"));
+    assert!(!project.cwd().join("ran").exists());
 }
 
 #[test]

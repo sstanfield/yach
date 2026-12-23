@@ -32,6 +32,23 @@ pub struct Model {
     pub thoughts: bool,
 }
 
+/// A part of a command: a word, or some that are there once for each project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Word {
+    One(String),
+    Each(Vec<String>),
+}
+
+/// What limits the commands of the agent that is built in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sandbox {
+    On,
+    Offline,
+    Off,
+    /// A program that is put in front of each command.
+    Own(Vec<Word>),
+}
+
 /// The configuration file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -42,6 +59,8 @@ pub struct Config {
     pub models: BTreeMap<String, Model>,
     /// The one to use, there is one if there are models.
     pub model: Option<String>,
+    /// `None` if the file says nothing about it.
+    pub sandbox: Option<Sandbox>,
     /// Edit prompts as vi does.
     pub vi: bool,
     /// Show what the model thinks.
@@ -57,6 +76,7 @@ impl Default for Config {
             agents: BTreeMap::from([(name.into(), command)]),
             models: BTreeMap::new(),
             model: None,
+            sandbox: None,
             vi: false,
             thinking: true,
         }
@@ -168,12 +188,17 @@ impl Config {
                         _ => return Err(wrong("\"emacs\" or \"vi\"")),
                     }
                 }
+                "sandbox" => {
+                    config.sandbox = Some(parse_sandbox(value).ok_or_else(|| {
+                        wrong("\"on\", \"offline\", \"off\" or a program and its arguments")
+                    })?);
+                }
                 "thinking" => {
                     config.thinking = value.as_bool().ok_or_else(|| wrong("true or false"))?;
                 }
                 _ => {
                     let text = "is not known, there are \"agent\", \"agents\", \"editor\", \
-                                \"model\", \"models\" and \"thinking\"";
+                                \"model\", \"models\", \"sandbox\" and \"thinking\"";
                     return Err(error(&[key], format!("{key:?} {text}")));
                 }
             }
@@ -257,12 +282,39 @@ fn parse_model(value: &Value) -> Result<Model, (Option<String>, String)> {
     Ok(model)
 }
 
+fn parse_sandbox(value: &Value) -> Option<Sandbox> {
+    let words = match value {
+        Value::Bool(true) => return Some(Sandbox::On),
+        Value::Bool(false) => return Some(Sandbox::Off),
+        Value::String(text) => {
+            return match text.as_str() {
+                "on" => Some(Sandbox::On),
+                "offline" => Some(Sandbox::Offline),
+                "off" => Some(Sandbox::Off),
+                _ => None,
+            };
+        }
+        value => value.as_array()?,
+    };
+    let word = |word: &Value| match word {
+        Value::String(word) => Some(Word::One(word.clone())),
+        word => words_of(word).map(Word::Each),
+    };
+    let words: Vec<Word> = words.iter().map(word).collect::<Option<_>>()?;
+    let is_program = matches!(words.first(), Some(Word::One(name)) if !name.is_empty());
+    is_program.then_some(Sandbox::Own(words))
+}
+
+fn words_of(value: &Value) -> Option<Vec<String>> {
+    let words = value.as_array()?.iter();
+    words
+        .map(|word| word.as_str().map(str::to_string))
+        .collect()
+}
+
 /// A list of strings that is not empty, and names a program.
 fn words(value: &Value) -> Option<Vec<String>> {
-    let words = value.as_array()?.iter();
-    let words: Vec<String> = words
-        .map(|word| word.as_str().map(str::to_string))
-        .collect::<Option<_>>()?;
+    let words = words_of(value)?;
     words
         .first()
         .is_some_and(|w| !w.is_empty())
@@ -406,6 +458,34 @@ mod tests {
         assert_eq!(config.models["a"].request["stream_options"], Value::Null);
         // Without models it says so only when it is used.
         assert_eq!(Config::parse(r#"{"agent": "yach"}"#).unwrap().model, None);
+    }
+
+    #[test]
+    fn sandboxes() {
+        let sandbox = |text: &str| {
+            let text = format!("{{\"sandbox\": {text}}}");
+            Config::parse(&text).map(|config| config.sandbox)
+        };
+        assert_eq!(Config::default().sandbox, None);
+        assert_eq!(sandbox("true"), Ok(Some(Sandbox::On)));
+        assert_eq!(sandbox("\"offline\""), Ok(Some(Sandbox::Offline)));
+        assert_eq!(sandbox("false"), Ok(Some(Sandbox::Off)));
+        let own = Sandbox::Own(vec![
+            Word::One("box".into()),
+            Word::Each(vec!["-w".into(), "{project}".into()]),
+        ]);
+        assert_eq!(sandbox(r#"["box", ["-w", "{project}"]]"#), Ok(Some(own)));
+        for wrong in [
+            "1",
+            "\"yes\"",
+            "[]",
+            "[\"\"]",
+            "[[\"a\"]]",
+            "[\"a\", 1]",
+            "[\"a\", [1]]",
+        ] {
+            assert!(sandbox(wrong).is_err(), "{wrong}");
+        }
     }
 
     /// The exit condition of milestone 4: line and key.

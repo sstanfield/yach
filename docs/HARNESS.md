@@ -311,7 +311,7 @@ The sandbox is what protects. The modes only say how often yach asks. They are o
   or changes a setting: so a night loses 10 minutes, not 10 for each. In the other modes a
   question waits for ever.
 - `auto` is allowed without the setting `sandbox` too: yach may be in a container or a virtual machine already. The status line
-  says that yach has not set one, and not that there is none.
+  shows the state.
 - Our own tools check paths, after links and `..` are resolved: the project, and more
   directories from the configuration. `.git` is not written by them. They run inside of yach
   and not in the sandbox, so this check is what limits them.
@@ -321,23 +321,14 @@ The sandbox is what protects. The modes only say how often yach asks. They are o
 - **Project files that run something** (commands, MCP servers) load only after the user has
   trusted the directory. `AGENTS.md` loads always, as in all of them.
 
-**The sandbox is a program that exists already**, put in front of each command:
+**The sandbox is a program that exists already**, put in front of each command. yach brings the
+command for `sandbox-exec` and `bwrap`, and uses it by default. **The network is a matter of the
+sandbox** too. What it allows, the setting and its limits are in [SANDBOX.md](SANDBOX.md), section
+5. Commands from the configuration and MCP servers over stdio will get it too, unless their entry
+says no.
 
-```json
-"sandbox": ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--bind", "{project}", "{project}", "--unshare-net", "--"]
-```
-
-This one shows the form and was not tried. It leaves everything readable, secrets too.
-
-`{project}` is replaced, and `sh -c <command>` follows. Commands from the configuration and
-MCP servers over stdio get it too, unless their entry says no. yach knows nothing about the
-program. If it does not start, the command fails: it never runs without it. **The network is
-a matter of the sandbox**, so there is no setting for it in yach, but examples with and
-without it.
-
-A document `docs/SANDBOX.md` comes with step 3. Each example in it is tried on its system
-with the same script: writing in and outside of the project, reading a secret, the network,
-a build. Candidates, from their own pages on 2026-12-23, only the first one tried here:
+Candidates, from their own pages on 2026-12-23. yach has the first two built in, the others can
+be configured and were not tried:
 
 | | System | How | For us |
 |---|---|---|---|
@@ -533,6 +524,13 @@ without a question, and nothing is written outside of the project.
 the window ends well. *From here it can be used for daily work.*
 
 **Step 5. Layer 2, first half:** `grep`, `find`, `plan`, skills, commands from the configuration.
+Also, an idea of the owner, to decide when these tools are there: **`shell` can be turned off** for a session, so that there is some
+safety on a machine without a sandbox. The model is then not offered it, and yach checks every
+path of the other tools itself. Without `grep` and `find` that is of little use, so not before
+this step. The user's own commands, such as `cargo test`, could stay: the model may start them,
+but not write others. They still run code that the model has changed, so this is for accidents
+too. The list of tools is at the start of a request (H11): to switch in the middle of a session
+makes the server read all of it again.
 
 **Step 6. MCP** over stdio, both versions. Exit: works with a server of each version, and with
 one that hangs, floods or dies.
@@ -544,7 +542,7 @@ its own, when missed in daily use.
 
 | ID | Requirement | Check |
 |---|---|---|
-| H1 | No change in `ui` or `model` up to step 6. One was made: a question goes when its tool has ended, for any agent (DESIGN, section 6). | `git diff` over the milestones |
+| H1 | No change in `ui` or `model` up to step 6. Two were made, for any agent: a question goes when its tool has ended, and an option of the category `sandbox` is in the status line. | `git diff` over the milestones |
 | H2 | Every call in the history has exactly one result, whatever happens. | random test: cancel, crash, refusal and bad calls at every step |
 | H3 | Cancel ends the turn within 1 s, and no process of a command is left. | test with a command that ignores `SIGTERM` |
 | H4 | A tool that needs permission does nothing before the answer. Not by a repair, a link, `..`, or a second call in the same step. | tests for each |

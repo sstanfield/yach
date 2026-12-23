@@ -1,8 +1,8 @@
 # yach: what its own agent may touch
 
-Status: a draft for step 3 of [HARNESS.md](HARNESS.md). Section 1 is how it is now. Nothing of
-sections 2 and 3 is built. What the owner decided is marked, the rest is a proposal.
-Section 5 is empty until its examples were tried.
+Status: step 3 of [HARNESS.md](HARNESS.md) is being built. Sections 1 and 5 are how it is now.
+Nothing of sections 2 and 3 is there yet. What the owner decided is marked, the rest is a
+proposal.
 
 There are two different things here:
 
@@ -206,23 +206,71 @@ From search results about their documentation on 2026-12-23, not from reading al
 
 ## 5. A sandbox for `shell`
 
-Not built. The plan is in [HARNESS.md](HARNESS.md), section 4.5: a program that exists already,
-in front of each command.
+**It stops accidents:** a wrong `rm`, a script that writes where it should not, a build that changes
+the home directory. It does that without any work by the user. It is **not** for a model or a
+project that wants to do harm: the kernel is shared, most files can be read, and there are ways
+out such as Unix sockets. For that, run all of yach in a virtual machine, or at least in a
+container.
 
-### What it is for
+### What is there
 
-It stops accidents: a wrong `rm`, a script that writes where it should not, a build that changes
-the home directory. It should do that as well as it can without any work by the user. It is
-**not** for a model or a project that wants to do harm. The kernel is shared, most files can be
-read, and there are ways out such as Unix sockets. For that, run all of yach in a virtual
-machine, or at least in a container. The document has to say so at its start.
+Every command of `shell` starts with a program of the system in front: `sandbox-exec` on macOS,
+`bwrap` (bubblewrap) on Linux. **On by default**, in every mode. If the system has none, or
+forbids it, yach says so at the start and goes on without one. Who asked for it in the
+configuration gets no command without it.
 
-### Proposal: it works without a list
+| A command can | `on` | `offline` | `off` |
+|---|---|---|---|
+| change the project, and the git repository that it is in | yes | yes | yes |
+| change `$TMPDIR` and caches | yes | yes | yes |
+| change `.git/hooks`: git runs them later, outside | no | no | yes |
+| change anything else, also `/tmp` | no | no | yes |
+| use the network | yes | no | yes |
+| read any file, secrets too | **yes** | **yes** | yes |
 
-`"sandbox": true` takes what yach knows for this system: `sandbox-exec` on macOS, `bwrap` on
-Linux. Those are the two examples below, which yach then has built in and tests in CI. A list is
-for everything else. If the program is missing, commands fail with a text that says what to
-install: they never run without it (H5).
+- `/sandbox` shows and changes it, for this session and from the next command on. The status line
+  has it too, and a click there does the same.
+- `"sandbox": "on"`, `"offline"` or `"off"` in the configuration is what a session starts with.
+- **Caches** are what tools have downloaded or built: `registry` and `git` in `$CARGO_HOME`,
+  `$XDG_CACHE_HOME` (`~/.cache`), `$GOMODCACHE` (`~/go/pkg`), `~/.npm` and `~/Library/Caches`. Not
+  `~/.cargo/bin`: what is in there runs later. So `cargo install` fails.
+- Started in the home directory or above it, commands can change only `$TMPDIR` and caches.
+- If a command fails and it looks like the sandbox, the model is told what the limits are.
+- With it, commands do not see the tmux of the user. They could start programs in there.
+
+Known limits:
+
+- **Reading secrets.** To hide `~/.ssh` would break `git push`. Open: a list of places to hide.
+- **Unix sockets are a way out.** With the socket of docker a command can start programs outside.
+- **`/tmp` cannot be changed.** An empty one for each command was tried on Linux: what a command
+  leaves in there is gone without a word for the next one. An error is better.
+- No sandbox starts inside of another one. So programs that use one themselves fail on macOS, such
+  as `swift build` without `--disable-sandbox`.
+- Programs of macOS that belong to root and have special rights do not start in it, such as `sudo`.
+  `ps` is an exception that yach makes: it runs outside, since it only looks.
+- `sandbox-exec` is marked as deprecated by Apple, though it works.
+
+### Another program
+
+A list is a command that is put in front instead. A list inside of the list is repeated for each
+directory that the work is in. In it `{project}` is the directory and `{n}` its number, from 1.
+`{tmp}` is the directory for temporary files.
+
+```json
+"sandbox": ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--bind", "{tmp}", "{tmp}", ["--bind", "{project}", "{project}"], "--"]
+```
+
+`sh -c COMMAND` follows. yach knows nothing about the program, so there is no `offline` then. If
+it does not start, the command fails.
+
+### How it was checked
+
+A test in `sandbox.rs` runs commands in the real one, on macOS and on Linux, and in CI on both:
+writing inside and outside of the project, through a link, to a hook and to `/tmp`, reading
+outside, git, the network with and without, exit codes, and that nothing stays behind after a
+limit. By hand on 2026-12-23, macOS 15: a local model ran `cargo test` of yach in it, with all
+tests and without a question, and could not write to the home directory.
 
 ### A shell of our own, with limits
 
@@ -241,65 +289,3 @@ What it could be good for, later and apart from this: it **reads** a command as 
 So a question could show which programs start and which files `>` replaces, also in a long
 command. That needs its parser alone (`posix/parse.rs` and `ast.rs`, 4,700 lines), and is a help
 for the user, not a limit.
-
-### Proposal: the form of the setting
-
-A list inside of the list is repeated for each project. In it `{project}` is the directory and
-`{n}` its number, from 1. `{tmp}` is the directory for temporary files. Nothing else is
-needed for both systems:
-
-```json
-"sandbox": ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-            "--bind", "{tmp}", "{tmp}", ["--bind", "{project}", "{project}"],
-            "--unshare-net", "--unshare-pid", "--die-with-parent", "--"]
-```
-
-```json
-"sandbox": ["sandbox-exec", ["-D", "PROJECT_{n}={project}"], "-D", "TMP={tmp}",
-            "-f", "/Users/me/.config/yach/yach.sb"]
-```
-
-The profile for macOS names a few numbers, and leaves out those that are not there:
-
-```
-(version 1)
-(allow default)
-(deny network*)
-(deny file-write*)
-(allow file-write* (subpath (param "TMP")))
-(allow file-write* (subpath (param "PROJECT_1")) (literal "/dev/null") (literal "/dev/tty"))
-(if (param "PROJECT_2") (allow file-write* (subpath (param "PROJECT_2"))))
-(if (param "PROJECT_3") (allow file-write* (subpath (param "PROJECT_3"))))
-```
-
-### What was tried
-
-By hand on 2026-12-23, without yach, with small commands in two projects: bubblewrap 0.13.1 on
-Arch Linux, and `sandbox-exec` on macOS 15.
-
-| | Linux | macOS |
-|---|---|---|
-| Write in both projects | works | works |
-| Write in another directory, also through a link in a project | refused | refused |
-| Write in the second project when it was not added | not tried | refused |
-| Network | none | none |
-| A file in `{tmp}` is there for the next command | yes | not tried |
-| A file elsewhere in `/tmp` is there for the next command | **no, it is lost** | not tried |
-| Connect to a Unix socket outside of the projects | **works** | not tried |
-| Exit code of the command | kept | kept |
-| **Read any file, secrets too** | **works** | **works** |
-
-### To solve before these are examples to copy
-
-- Reading secrets: hide `~/.ssh` and the like, or show only what is needed.
-- **Unix sockets are a way out.** A read-only file system and `--unshare-net` do not stop a
-  command from connecting to one. With the socket of tmux or docker it could start programs
-  outside. The empty `/tmp` hides those in there, but not the ones in `/run`.
-- With that empty `/tmp`, a file in `/tmp/name` is gone after the command, and `read` does not
-  find it. With all of `/tmp` shared it works, but the sockets are there again. Proposed: keep it
-  empty, and tell the model to use `$TMPDIR`.
-- Real work: `cargo test` writes to `~/.cargo` and needs the network for new crates. Some
-  programs on macOS may not follow `TMPDIR`.
-- `.git/hooks` in a project can be written by a command, and runs later outside of the sandbox.
-- `sandbox-exec` is marked as deprecated by Apple, though it works.
-- What happens when a command runs out of time or yach is killed.

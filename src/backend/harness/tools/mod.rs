@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 pub use self::files::Seen;
+use super::sandbox::{Sandbox, State};
 use crate::model::{Diff, Location, ToolKind};
 
 /// The most lines and bytes of a result.
@@ -53,6 +54,9 @@ pub struct Place {
     pub temp: Option<PathBuf>,
     /// Variables with keys, commands do not get them.
     pub hidden: Vec<String>,
+    pub sandbox: Arc<Sandbox>,
+    /// What the user has chosen of it, for the next command.
+    pub sandboxed: State,
     pub seen: Seen,
 }
 
@@ -203,6 +207,8 @@ pub mod tests {
                     outputs: Some(base.join("outputs")),
                     temp: Some(base.join("temp")),
                     hidden: vec!["YACH_TEST_KEY".into()],
+                    sandbox: Arc::default(),
+                    sandboxed: State::Off,
                     seen: Seen::default(),
                 },
                 base,

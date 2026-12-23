@@ -33,10 +33,12 @@ jobs:
         with:
           toolchain: ${{ matrix.rust }}
           components: rustfmt, clippy
-      - name: Install tmux
+      - name: Install tmux and a sandbox
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update && sudo apt-get install -y tmux
+            sudo apt-get update && sudo apt-get install -y tmux bubblewrap
+            # Ubuntu does not let every program make namespaces.
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           else
             brew install tmux
           fi

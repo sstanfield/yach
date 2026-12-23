@@ -593,6 +593,8 @@ impl Turns {
                 ..ToolPatch::default()
             },
         );
+        // As it is now, also if the user changed it while the question was open.
+        self.place.sandboxed = self.session.settings().sandbox;
         let live = |text| {
             self.tool_event(
                 id,

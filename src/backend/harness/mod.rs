@@ -11,6 +11,7 @@ mod context;
 pub mod model;
 mod permission;
 mod repair;
+pub mod sandbox;
 mod session;
 mod tools;
 mod turn;
@@ -29,6 +30,7 @@ use std::time::{Duration, Instant, SystemTime};
 use self::context::Context;
 use self::model::Model;
 use self::permission::{Mode, Rules};
+use self::sandbox::Sandbox;
 use self::session::{Entry, Journal, Loaded};
 use self::tools::{Cancel, Place, Seen, TICK};
 use self::turn::Turns;
@@ -56,6 +58,8 @@ pub struct Settings {
     pub temp: PathBuf,
     /// Environment variables with keys.
     pub hidden: Vec<String>,
+    /// What limits commands. Off if nobody says something else.
+    pub sandbox: sandbox::Setting,
     /// Requests to the model in a turn, while the user is there to go on.
     pub max_steps: u32,
     /// How long to wait for a server that is away.
@@ -75,6 +79,7 @@ impl Settings {
             sessions: None,
             temp: std::env::temp_dir(),
             hidden: Vec::new(),
+            sandbox: sandbox::Setting::Off,
             max_steps: 100,
             patience: Duration::from_secs(60 * 60),
             pause: Duration::from_secs(1),
@@ -91,6 +96,7 @@ struct Common {
     journals: Option<PathBuf>,
     temp: Option<PathBuf>,
     hidden: Vec<String>,
+    sandbox: Arc<Sandbox>,
     max_steps: u32,
     patience: Duration,
     pause: Duration,
@@ -117,6 +123,7 @@ struct Prompt {
 #[derive(Debug, Clone, Copy, Default)]
 struct Chosen {
     mode: Mode,
+    sandbox: sandbox::State,
     /// Index of the model.
     model: usize,
 }
@@ -258,6 +265,7 @@ impl HarnessBackend {
             sessions: journals,
             temp,
             hidden,
+            sandbox,
             max_steps,
             patience,
             pause,
@@ -305,6 +313,7 @@ impl HarnessBackend {
                 journals,
                 temp,
                 hidden,
+                sandbox: Arc::new(Sandbox::new(sandbox)),
                 max_steps,
                 patience,
                 pause,
@@ -370,8 +379,11 @@ impl HarnessBackend {
                 _ => None,
             });
             let model = common.models.iter().position(|m| Some(&m.name) == last);
+            let (sandbox, warning) = common.sandbox.start();
+            warnings.extend(warning);
             let chosen = Chosen {
                 model: model.unwrap_or_default(),
+                sandbox,
                 ..Chosen::default()
             };
             session.lock().chosen = chosen;
@@ -382,6 +394,8 @@ impl HarnessBackend {
                     outputs: common.outputs.clone(),
                     temp: common.temp.clone(),
                     hidden: common.hidden.clone(),
+                    sandbox: Arc::clone(&common.sandbox),
+                    sandboxed: chosen.sandbox,
                     seen: Seen::default(),
                 },
                 context: Context::new(system),
@@ -506,7 +520,11 @@ fn options(common: &Common, session: &SessionId, chosen: Chosen) -> AgentEvent {
     };
     AgentEvent::Options {
         session: session.clone(),
-        options: vec![permission::option(chosen.mode), model],
+        options: vec![
+            permission::option(chosen.mode),
+            common.sandbox.option(chosen.sandbox),
+            model,
+        ],
     }
 }
 
@@ -627,6 +645,10 @@ impl Backend for HarnessBackend {
                     "mode" => {
                         state.chosen.mode =
                             Mode::from_value(&value).ok_or(BackendError::UnknownOption)?;
+                    }
+                    "sandbox" => {
+                        let sandbox = self.common.sandbox.state(&value);
+                        state.chosen.sandbox = sandbox.ok_or(BackendError::UnknownOption)?;
                     }
                     "model" => {
                         let mut models = self.common.models.iter();

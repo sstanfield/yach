@@ -479,7 +479,7 @@ with `i` or `n`, for insert and normal mode.
 | `/help` | Our commands, those of the agent, and the keys, as a list. Choosing a command types it. |
 | `/new` | An empty session |
 | `/sessions [all]` | Go back to a session of this directory, or of any |
-| `/mode [name]`, `/model [name]` | Change it, from a list without a name |
+| `/mode [name]`, `/sandbox [name]`, `/model [name]` | Change it, from a list without a name |
 | `/effort [name]` | Change how much the model thinks, if the agent has an option of ACP's category `thought_level` |
 | `/thinking [on\|off]` | Show thoughts or hide them; without a word the other way round |
 | `/options` | Change any setting the agent has |

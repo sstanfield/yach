@@ -27,8 +27,7 @@ const MODES: [(Mode, &str, &str, &str); 2] = [
     (
         Mode::Auto,
         "auto",
-        // yach cannot know whether it is in a container.
-        "auto (yach set no sandbox)",
+        "auto",
         "runs every command and changes files of the project, asks only about other files",
     ),
 ];

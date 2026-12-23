@@ -39,6 +39,10 @@ const HELP: &[(&str, &str)] = &[
         "go back to another session, of this directory or of all",
     ),
     ("/mode [NAME]", "change how the agent asks for permission"),
+    (
+        "/sandbox [on|offline|off]",
+        "show or change what limits the commands of the agent",
+    ),
     ("/model [NAME]", "change the model"),
     ("/effort [NAME]", "change how much the model thinks"),
     (
@@ -112,6 +116,7 @@ pub fn parse(prompt: &str) -> Option<Result<Own, String>> {
         "status" => alone(Own::Status),
         "restart" => alone(Own::Restart),
         "mode" => Ok(Own::Option("mode", text)),
+        "sandbox" => Ok(Own::Option("sandbox", text)),
         "model" => Ok(Own::Option("model", text)),
         "effort" => Ok(Own::Option("thought_level", text)),
         "thinking" => match rest {
