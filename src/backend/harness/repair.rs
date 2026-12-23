@@ -22,6 +22,20 @@ const ALIASES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "write",
+        &["write_file", "writefile", "create_file", "create"],
+    ),
+    (
+        "edit",
+        &[
+            "edit_file",
+            "multi_edit",
+            "multiedit",
+            "replace",
+            "str_replace",
+        ],
+    ),
+    (
         "shell",
         &[
             "bash",
@@ -229,7 +243,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const TOOLS: [&str; 2] = ["read", "shell"];
+    const TOOLS: [&str; 4] = ["read", "write", "edit", "shell"];
 
     #[test]
     fn names() {

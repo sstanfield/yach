@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::model::Model;
-use super::model::chat::Reply;
+use super::session::{Call, Entry};
 use super::tools;
 
 const INSTRUCTIONS: &str = include_str!("prompt.md");
@@ -22,21 +22,17 @@ const PROJECT_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 /// The most of one of them.
 const MAX_FILE: u64 = 64 * 1024;
 
-/// A call as it goes back to the model, with its result.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Answered {
-    pub id: String,
-    pub name: String,
-    /// JSON that is valid: servers read it again.
-    pub arguments: String,
-    pub result: String,
-}
+/// The result of a call that has none, because yach was stopped.
+pub const LOST: &str = "yach was stopped before this ended. Nobody knows whether it ran, or how \
+                        much of it: look before you do it again.";
 
 pub struct Context {
     system: String,
     messages: Vec<Value>,
     /// Of all calls. A server may use one twice, and then no longer knows which is meant.
     ids: HashSet<String>,
+    /// Calls without a result.
+    open: Vec<String>,
 }
 
 impl Context {
@@ -45,10 +41,60 @@ impl Context {
             system,
             messages: Vec::new(),
             ids: HashSet::new(),
+            open: Vec::new(),
         }
     }
 
-    pub fn user(&mut self, text: &str) {
+    /// Add what comes next, while it happens or from the file of a session. Whatever that
+    /// has, each call gets exactly one result, right after it: servers refuse a history
+    /// where one is missing.
+    pub fn add(&mut self, entry: &Entry, keep_thoughts: bool) {
+        match entry {
+            Entry::Prompt(text) | Entry::Note(text) => {
+                self.close();
+                self.user(text);
+            }
+            Entry::Answer {
+                text,
+                thoughts,
+                field,
+                calls,
+                ..
+            } => {
+                self.close();
+                let thoughts = field.as_ref().filter(|_| keep_thoughts).zip(Some(thoughts));
+                self.answer(text, thoughts, calls);
+            }
+            Entry::Result { id, text, .. } => {
+                if let Some(at) = self.open.iter().position(|open| open == id) {
+                    self.open.remove(at);
+                    self.result(id, text);
+                }
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    /// Calls that wait for their result.
+    pub fn open(&self) -> &[String] {
+        &self.open
+    }
+
+    fn close(&mut self) {
+        for id in std::mem::take(&mut self.open) {
+            self.result(&id, LOST);
+        }
+    }
+
+    fn result(&mut self, id: &str, text: &str) {
+        self.messages
+            .push(json!({"role": "tool", "tool_call_id": id, "content": text}));
+    }
+
+    fn user(&mut self, text: &str) {
         // Two in a row, after an error or a cancel: some models know only one after the
         // other, and refuse that.
         if let Some(last) = self
@@ -65,30 +111,29 @@ impl Context {
 
     /// An id for a call: the one of the server, or a new one if that is of no use.
     pub fn call_id(&mut self, id: &str) -> String {
-        let id = if id.is_empty() || self.ids.contains(id) {
-            format!("call_{}", self.ids.len())
-        } else {
-            id.to_string()
-        };
-        self.ids.insert(id.clone());
-        id
+        let mut number = self.ids.len();
+        let mut new = id.to_string();
+        while new.is_empty() || self.ids.contains(&new) {
+            new = format!("call_{number}");
+            number += 1;
+        }
+        self.ids.insert(new.clone());
+        new
     }
 
-    /// Add an answer. All its calls have a result, there is no other way to add them:
-    /// servers refuse a history where one is missing.
-    pub fn answer(&mut self, reply: &Reply, calls: &[Answered], keep_thoughts: bool) {
-        if reply.text.is_empty() && calls.is_empty() {
+    fn answer(&mut self, text: &str, thoughts: Option<(&String, &String)>, calls: &[Call]) {
+        if text.is_empty() && calls.is_empty() {
             return;
         }
-        let content = match reply.text.as_str() {
+        let content = match text {
             "" => Value::Null,
             text => text.into(),
         };
         let mut message = json!({"role": "assistant", "content": content});
-        if let (Some(field), true) = (reply.thoughts_field, keep_thoughts)
-            && !reply.thoughts.is_empty()
+        if let Some((field, thoughts)) = thoughts
+            && !thoughts.is_empty()
         {
-            message[field] = reply.thoughts.as_str().into();
+            message[field] = thoughts.as_str().into();
         }
         if !calls.is_empty() {
             let list = calls.iter().map(|call| {
@@ -96,12 +141,10 @@ impl Context {
                        "function": {"name": call.name, "arguments": call.arguments}})
             });
             message["tool_calls"] = list.collect();
+            self.open = calls.iter().map(|call| call.id.clone()).collect();
+            self.ids.extend(self.open.iter().cloned());
         }
         self.messages.push(message);
-        for call in calls {
-            self.messages
-                .push(json!({"role": "tool", "tool_call_id": call.id, "content": call.result}));
-        }
     }
 
     /// The body of a request.
@@ -187,12 +230,31 @@ mod tests {
         Model::new("m", "http://localhost/v1", "id", None).unwrap()
     }
 
-    fn reply(text: &str) -> Reply {
-        Reply {
+    fn prompt(text: &str) -> Entry {
+        Entry::Prompt(text.into())
+    }
+
+    fn answer(text: &str, calls: &[&str]) -> Entry {
+        let call = |id: &&str| Call {
+            id: (*id).into(),
+            name: "read".into(),
+            arguments: "{}".into(),
+        };
+        Entry::Answer {
             text: text.into(),
             thoughts: "hm".into(),
-            thoughts_field: Some("reasoning"),
-            ..Reply::default()
+            field: Some("reasoning".into()),
+            calls: calls.iter().map(call).collect(),
+            model: String::new(),
+            used: None,
+        }
+    }
+
+    fn result(id: &str) -> Entry {
+        Entry::Result {
+            id: id.into(),
+            text: "x".into(),
+            failed: false,
         }
     }
 
@@ -200,7 +262,7 @@ mod tests {
     fn requests_only_grow() {
         let mut context = Context::new("system".into());
         let mut model = model();
-        context.user("hello");
+        context.add(&prompt("hello"), true);
         let messages = |context: &Context, model: &Model| {
             let body: Value = serde_json::from_slice(&context.request(model)).unwrap();
             body["messages"].to_string()
@@ -210,18 +272,13 @@ mod tests {
             before,
             r#"[{"content":"system","role":"system"},{"content":"hello","role":"user"}]"#
         );
-        let call = Answered {
-            id: context.call_id("a"),
-            name: "read".into(),
-            arguments: "{}".into(),
-            result: "x".into(),
-        };
-        for step in 0..3 {
-            match step {
-                0 => context.answer(&reply(""), std::slice::from_ref(&call), true),
-                1 => context.answer(&reply("done"), &[], true),
-                _ => context.user("more"),
-            }
+        for entry in [
+            answer("", &["a"]),
+            result("a"),
+            answer("done", &[]),
+            prompt("more"),
+        ] {
+            context.add(&entry, true);
             let now = messages(&context, &model);
             assert!(now.starts_with(before.trim_end_matches(']')), "{now}");
             before = now;
@@ -242,31 +299,65 @@ mod tests {
     #[test]
     fn users_and_the_model_take_turns() {
         let mut context = Context::new(String::new());
-        context.user("a");
-        context.user("b");
+        context.add(&prompt("a"), true);
+        context.add(&Entry::Note("b".into()), true);
         assert_eq!(
             context.messages,
             [json!({"role": "user", "content": "a\n\nb"})]
         );
     }
 
+    /// H2: also from a file where lines are missing.
+    #[test]
+    fn each_call_has_one_result() {
+        for (entries, roles) in [
+            (
+                vec![answer("", &["a", "b"]), result("b"), prompt("p")],
+                "ATTU",
+            ),
+            (
+                vec![
+                    answer("", &["a"]),
+                    answer("", &["b"]),
+                    result("a"),
+                    result("b"),
+                ],
+                "ATAT",
+            ),
+            (
+                vec![answer("", &["a"]), result("a"), result("a"), prompt("p")],
+                "ATU",
+            ),
+            (vec![result("a"), prompt("p"), result("b")], "U"),
+        ] {
+            let mut context = Context::new(String::new());
+            entries.iter().for_each(|entry| context.add(entry, true));
+            let role = |m: &Value| m["role"].as_str().unwrap()[..1].to_uppercase();
+            let found: String = context.messages.iter().map(role).collect();
+            assert_eq!(found, roles, "{entries:?}");
+            assert!(context.open().is_empty());
+        }
+    }
+
     #[test]
     fn ids_are_used_once() {
         let mut context = Context::new(String::new());
-        let ids: Vec<_> = ["a", "a", "", "call_1", "b"]
+        let ids: Vec<_> = ["a", "call_2", "a", "", "call_1", "b"]
             .map(|id| context.call_id(id))
             .into();
-        assert_eq!(ids[0], "a");
-        assert_eq!(ids[4], "b");
-        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 5, "{ids:?}");
+        assert_eq!((ids[0].as_str(), ids[5].as_str()), ("a", "b"));
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 6, "{ids:?}");
+        // Those of a file count too.
+        context.add(&answer("", &["old"]), true);
+        assert_ne!(context.call_id("old"), "old");
     }
 
     #[test]
     fn nothing_and_no_thoughts() {
         let mut context = Context::new(String::new());
-        context.answer(&reply(""), &[], true);
+        context.add(&answer("", &[]), true);
         assert!(context.messages.is_empty());
-        context.answer(&reply("a"), &[], false);
+        context.add(&answer("a", &[]), false);
         assert_eq!(
             context.messages[0],
             json!({"role": "assistant", "content": "a"})

@@ -131,6 +131,7 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
     }
     let mut settings = Settings::new(models);
     settings.outputs = config::state_dir().map(|dir| dir.join("outputs"));
+    settings.sessions = config::state_dir().map(|dir| dir.join("sessions"));
     settings.hidden = config
         .models
         .values()

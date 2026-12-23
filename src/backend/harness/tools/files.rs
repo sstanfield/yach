@@ -1,0 +1,215 @@
+//! What the tools for files share: where a path really is, whether a file changed since the
+//! model read it, and how a file is replaced.
+
+use std::collections::HashMap;
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use super::{Place, ToolError};
+
+/// The largest text that is shown as a whole, to see a change with its line numbers.
+pub const MAX_SHOWN: usize = 1024 * 1024;
+
+/// What we look at to see whether it is text.
+pub const PROBE: usize = 8 * 1024;
+
+pub fn error(path: &Path, err: &io::Error) -> ToolError {
+    ToolError(match err.kind() {
+        io::ErrorKind::NotFound => format!("There is no {}.", path.display()),
+        _ => format!("Cannot use {}: {err}.", path.display()),
+    })
+}
+
+fn joined(given: &str, place: &Place) -> Result<PathBuf, ToolError> {
+    // Only a shell knows it, here it would be a strange name.
+    if given == "~" || given.starts_with("~/") {
+        let text = "~ is not known here, use an absolute path.";
+        return Err(ToolError(text.into()));
+    }
+    Ok(place.cwd.join(given))
+}
+
+/// Where something is, without links and `..`.
+pub fn existing(given: &str, place: &Place) -> Result<PathBuf, ToolError> {
+    let path = joined(given, place)?.canonicalize();
+    path.map_err(|err| error(Path::new(given), &err))
+}
+
+/// As [`existing`], for a file that may not be there, nor its directories.
+pub fn target(given: &str, place: &Place) -> Result<PathBuf, ToolError> {
+    let path = joined(given, place)?;
+    let mut rest = Vec::new();
+    let mut at = path.as_path();
+    loop {
+        match at.canonicalize() {
+            Ok(found) => return Ok(rest.iter().rev().fold(found, |path, name| path.join(name))),
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                return Err(error(Path::new(given), &err));
+            }
+            Err(_) => {}
+        }
+        if at.is_symlink() {
+            let text = format!("{} is a link to something that is not there.", at.display());
+            return Err(ToolError(text));
+        }
+        match (at.components().next_back(), at.parent()) {
+            (Some(Component::Normal(name)), Some(parent)) => {
+                rest.push(name);
+                at = parent;
+            }
+            _ => return Err(ToolError(format!("Cannot tell where {given} is."))),
+        }
+    }
+}
+
+/// Files that usually have passwords. Examples of them do not.
+fn is_secret(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let example = [".example", ".sample", ".template"];
+    (name == ".env" || name.starts_with(".env.")) && !example.iter().any(|e| name.ends_with(e))
+}
+
+/// Why a file that is really at this path is not free to read.
+pub fn why_not_read(given: &str, path: &Path, place: &Place) -> Option<String> {
+    let outputs = place
+        .outputs
+        .as_ref()
+        .and_then(|dir| dir.canonicalize().ok());
+    if is_secret(path) || is_secret(Path::new(given)) {
+        Some(format!("{given} may have passwords"))
+    } else if outputs.is_some_and(|dir| path.starts_with(dir)) {
+        None
+    } else {
+        why_not_inside(path, place)
+    }
+}
+
+pub fn why_not_inside(path: &Path, place: &Place) -> Option<String> {
+    let is_inside = path.starts_with(&place.cwd);
+    (!is_inside).then(|| format!("{} is outside of the project", path.display()))
+}
+
+/// git's own files: a hook in them would run at the next commit.
+pub fn is_in_git(path: &Path) -> bool {
+    // Some file systems do not care about case.
+    path.components()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+}
+
+/// How the user and the model see a path.
+pub fn shown(path: &Path, place: &Place) -> String {
+    match path.strip_prefix(&place.cwd) {
+        Ok(rest) if rest.as_os_str().is_empty() => ".".into(),
+        Ok(rest) => rest.display().to_string(),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// The same for a path as the model gave it, without a look at what is there.
+pub fn as_given(given: &str, place: &Place) -> String {
+    shown(Path::new(given), place)
+}
+
+/// Tells two states of a file apart without reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    file: (u64, u64),
+    size: u64,
+    time: (i64, i64),
+}
+
+impl From<&Metadata> for Stamp {
+    fn from(data: &Metadata) -> Self {
+        Self {
+            file: (data.dev(), data.ino()),
+            size: data.size(),
+            time: (data.mtime(), data.mtime_nsec()),
+        }
+    }
+}
+
+/// The files that the model has seen, as they were then.
+#[derive(Debug, Default)]
+pub struct Seen(Mutex<HashMap<PathBuf, Stamp>>);
+
+impl Seen {
+    pub fn add(&self, path: &Path, stamp: Stamp) {
+        let mut files = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        files.insert(path.into(), stamp);
+    }
+
+    /// Whether it is as the model has seen it. `None` if it never has.
+    pub fn is_same(&self, path: &Path, stamp: Stamp) -> Option<bool> {
+        let files = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        files.get(path).map(|seen| *seen == stamp)
+    }
+}
+
+pub fn changed(shown: &str) -> ToolError {
+    ToolError(format!(
+        "{shown} has changed since you read it. Nothing was written. Read it again first."
+    ))
+}
+
+/// Put a file in place of another one, or make it with its directories. It is there as a
+/// whole or not at all, also when we are killed. `before` is what is there now.
+pub fn put(path: &Path, bytes: &[u8], before: Option<&Metadata>) -> Result<Stamp, ToolError> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let failed = |err: io::Error| {
+        ToolError(format!(
+            "Cannot write {}: {err}. It is as it was.",
+            path.display()
+        ))
+    };
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    if before.is_none() {
+        DirBuilder::new()
+            .recursive(true)
+            .create(dir)
+            .map_err(failed)?;
+    }
+    // A link that came since we were allowed to write here would lead to another place.
+    if dir.canonicalize().map_err(failed)? != dir {
+        return Err(ToolError(format!(
+            "{} has moved. Nothing was written.",
+            dir.display()
+        )));
+    }
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let new = dir.join(format!(".yach-{}-{number}.tmp", std::process::id()));
+    let write = || -> io::Result<Option<Stamp>> {
+        let mut options = OpenOptions::new();
+        // The mode of a new file is up to the user's umask.
+        let mode = if before.is_some() { 0o600 } else { 0o666 };
+        let mut file: File = options.write(true).create_new(true).mode(mode).open(&new)?;
+        file.write_all(bytes)?;
+        if let Some(before) = before {
+            file.set_permissions(before.permissions())?;
+        }
+        let stamp = Stamp::from(&file.metadata()?);
+        // As late as possible: somebody may have written it in the meantime.
+        let now = match fs::symlink_metadata(path) {
+            Ok(data) => Some(Stamp::from(&data)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        if now != before.map(Stamp::from) {
+            return Ok(None);
+        }
+        fs::rename(&new, path)?;
+        Ok(Some(stamp))
+    };
+    let written = write();
+    if !matches!(written, Ok(Some(_))) {
+        let _ = fs::remove_file(&new);
+    }
+    match written {
+        Ok(Some(stamp)) => Ok(stamp),
+        Ok(None) => Err(changed(&path.display().to_string())),
+        Err(err) => Err(failed(err)),
+    }
+}

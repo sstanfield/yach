@@ -1,6 +1,6 @@
 # yach: plan for the built-in harness and its tools
 
-Status: steps 0 and 1 of section 7 are built, the rest is a plan. It expands milestones 6 (MCP) and 7 (built-in
+Status: steps 0 to 2 of section 7 are built, the rest is a plan. It expands milestones 6 (MCP) and 7 (built-in
 harness) of [DESIGN.md](DESIGN.md), section 9. Requirement ids here start with H.
 
 Facts about other programs come from reading their source on 2026-12-22 and 23, at the
@@ -133,21 +133,29 @@ harnesses (`bash`, `read_file`, `str_replace`) are mapped.
 
 | Tool | Arguments | Result | ACP kind | Permission |
 |---|---|---|---|---|
-| `read` | `path`, `offset?`, `limit?` | Text from that line. The list of names for a directory. | read | free in the project, ask outside and for `.env` |
+| `read` | `path`, `offset?`, `limit?` | Text from that line, each with its number. The list of names for a directory. | read | free in the project, ask outside and for `.env` |
 | `write` | `path`, `content` | "Created src/a.rs (12 lines)" | edit | ask, or free in mode `edit` |
 | `edit` | `path`, `edits: [{old, new}]`, all or none | "Changed 2 places in src/a.rs, lines 10 and 40" | edit | as `write` |
 | `shell` | `command`, `timeout?` (seconds) | Output of both streams in order, exit code | execute | ask, or free in mode `auto` |
 
 Rules:
 
+- **read** puts the number and a tab before each line. `edit` accepts a text that was copied
+  with them.
 - **read:** at most 2,000 lines or 50 KiB, the note gives the next `offset`. One line that
   is longer is cut. Files that are not text give their size and type.
 - **write** makes directories. It writes a temporary file next to the real one and renames
   it, keeps the mode, and follows a symbolic link to its target.
 - **edit** compares every `old` with the file as it was, not with the result of the edit
-  before. They must not overlap. Line ends and BOM of the file stay.
+  before. They must not overlap. Line ends and BOM of the file stay: `old` is found whatever
+  its line ends are, and new lines get those of that place. In a file with both kinds a text
+  that is there twice, once with each, is refused.
 - **write and edit** refuse if the file changed since the model last read it. This protects
   what the user types in an editor at the same time. The error says to read it again.
+  `write` also refuses to replace a file that the model never read. `edit` does not, the right
+  `old` shows that it knows the file, from a command maybe.
+- **Paths** are resolved with their links, also of files that do not exist yet, before the
+  question. Before the change they are resolved again. `.git` is never written.
 - **shell** starts a new process group each time in the project directory, without a
   terminal and with stdin closed, so that a question for a password fails at once.
   `PAGER=cat` and `GIT_TERMINAL_PROMPT=0` are set. What is left of its processes is stopped
@@ -295,7 +303,8 @@ The sandbox is what protects. The modes only say how often yach asks. They are o
   directories from the configuration. `.git` is not written by them. They run inside of yach
   and not in the sandbox, so this check is what limits them.
 - **No lists of commands.** "Always" is for the session, and covers either exactly this
-  command or the whole tool.
+  command or file, or all commands, or all files of the project for `write` and `edit`
+  together. Outside of the project only one file at a time.
 - **Project files that run something** (commands, MCP servers) load only after the user has
   trusted the directory. `AGENTS.md` loads always, as in all of them.
 
@@ -353,9 +362,20 @@ of the model.
 ### 4.7 Sessions
 
 One file for each session with one JSON object on a line, only ever appended to: `meta`,
-`message`, `call`, `result`, `summary`. A line that is cut off by a crash is ignored, and a
-call without a result gets one that says so. Loading sends the usual events, so
-`/sessions` and `--resume` work as they are. Mode 0600, as the log.
+`prompt`, `note` (what yach told the model), `answer` with its calls, `result`, later
+`summary`. An answer is written before its calls run. A line that is cut off by a crash is
+ignored, and a call without a result gets one that says that nobody knows whether it ran.
+Loading sends the usual events, so `/sessions` and `--resume` work as they are. Mode 0600, as
+the log.
+
+- What the model is told goes through the same code while it happens and when it is loaded. So
+  the next request starts with the same bytes, and H2 holds for any file.
+- A session belongs to its directory, and loads in another one only if the old one is gone.
+- Only one yach has a session at a time, by a lock on its file.
+- The model comes back with a session. The mode does not, nor what was allowed: `auto` is
+  something to choose each time.
+- The file is made with the first prompt. If it cannot be written, the user is told once and the
+  work goes on.
 
 ## 5. How a new tool is made
 
@@ -421,6 +441,8 @@ So:
 ```rust
 pub trait Tool: Send + Sync {
     fn spec(&self) -> &Spec;                       // name, description, JSON Schema, kind
+    /// How to show a call without a look at the files: also one of an old session.
+    fn view(&self, args: &Value, at: &Place) -> Intent;
     /// What it would do, for the question and the title. No side effects.
     fn plan(&self, args: &Value, at: &Place) -> Result<Intent, ToolError>;
     /// Do it. Looks at `job.cancelled()` and sends output while it runs.
@@ -428,7 +450,8 @@ pub trait Tool: Send + Sync {
 }
 ```
 
-- `Intent` has the title, places, what it needs (nothing, to run something, to read outside),
+- `plan` is called right before a call runs, since the calls before it may have changed things.
+- `Intent` has the title, places, diffs, what it needs (nothing, run, write, read or write outside),
   and the file without links: what was allowed is what is opened. **Only the loop decides about permission**, never the tool.
 - `Output` has the text for the model, and content for the interface (diffs) apart from it.
 - `ToolError` is text for the model, and says what to do next.
@@ -484,7 +507,7 @@ with the four tools to any server and reports what comes back. Its recordings ar
 `auto`, `AGENTS.md`. Started with `yach --agent yach`. Exit: contract tests pass with a
 scripted model server. A question about this repository is answered with the local model.
 
-**Step 2. `write` and `edit`, sessions.** Exit: a small bug in a scratch copy of yach is fixed and
+**Step 2. `write` and `edit`, sessions.** Done on 2026-12-23, see section 9. Exit: a small bug in a scratch copy of yach is fixed and
 tested by the local model. Killed in the middle, the session loads and goes on.
 
 **Step 3. Sandbox and modes.** The prefix, `plan`, `edit` and `auto`, `docs/SANDBOX.md` with
@@ -604,15 +627,32 @@ schemas of the four tools:
 - It answered a question about this repository, on events and on the time before a key counts as
   an answer. Files, names and values were right. `--print` refused its commands, and it went on
   with `read`.
-- **Its line numbers were wrong by 2 to 8**, since `read` shows none and it counts by itself.
-  To decide in step 2: numbers in the output of `read` help to name places, but must not get
-  into the text of an `edit`.
+- **Its line numbers were wrong by 2 to 8**, since `read` showed none and it counted by itself.
 - In a terminal: a question with "allow once", `auto`, a prompt while it worked, a cancel (the
   process was gone), a server that is not there, and a window of 24 by 6.
 - An `https` address worked with `rustls` and, built without `tls`, with `curl`: `example.com`
   answered that it does not take such requests. A hosted model was not tried, that needs a key.
 
-**Not tried:** other models and servers, a long history, and many steps in a row.
+**Numbers in `read` (step 2).** The same model named the lines of functions in four files, and
+made five edits, once with each form:
+
+| | without | with |
+|---|---|---|
+| Lines named right | 26 of 30 | 32 of 32 |
+| Edits right | 5 of 5 | 5 of 5 |
+| Tokens | 103,000 | 63,000 |
+| Time | 203 s | 95 s |
+
+Without numbers it counted in its thoughts, for up to a minute. One run each and a server that
+may have done other work, so only the direction counts.
+
+**A bug in a scratch copy of yach (step 2)**, in the date of the log. The same model had to find
+it from a failing test, fix it and run the test. yach was killed with `kill -9` while it asked
+about the first edit, and started again with `--resume`. The model looked whether that edit was
+there, as it was told, and went on. It took two wrong ideas and one more resume, then the bug
+was fixed, its other changes were undone, and the test passed.
+
+**Not tried:** other models and servers, and a long history.
 
 ## 10. Sources
 

@@ -22,14 +22,14 @@ const MODES: [(Mode, &str, &str, &str); 2] = [
         Mode::Ask,
         "ask",
         "ask",
-        "asks before every command, and before it reads outside of the project",
+        "asks before every command and change, and before it reads outside of the project",
     ),
     (
         Mode::Auto,
         "auto",
         // yach cannot know whether it is in a container.
         "auto (yach set no sandbox)",
-        "never asks: runs every command, and refuses to read outside of the project",
+        "never asks: runs every command, changes files of the project, and refuses others",
     ),
 ];
 
@@ -72,41 +72,55 @@ pub enum Decision {
 /// Ids of the answers.
 const ONCE: &str = "yes";
 const SAME: &str = "same";
-const TOOL: &str = "tool";
+const ALL: &str = "all";
 const NO: &str = "no";
 
 /// What the user has allowed in this session.
 #[derive(Debug, Default)]
 pub struct Rules {
-    tools: BTreeSet<&'static str>,
-    /// A tool, and exactly what it does.
+    all: BTreeSet<&'static str>,
+    /// Exactly this command, or this file.
     same: BTreeSet<(&'static str, String)>,
 }
 
+/// What an "always" is about. `write` and `edit` do the same to a file. Everything outside
+/// of the project is apart: who allows changes in it has not thought of that.
+fn group(need: &Need) -> &'static str {
+    match need {
+        Need::Nothing => "nothing",
+        Need::Run => "run",
+        Need::ReadOutside(_) => "read outside",
+        Need::Write => "write",
+        Need::WriteOutside(_) => "write outside",
+    }
+}
+
 impl Rules {
-    pub fn decide(&self, mode: Mode, tool: &'static str, intent: &Intent) -> Decision {
+    pub fn decide(&self, mode: Mode, intent: &Intent) -> Decision {
+        let group = group(&intent.need);
         let allowed =
-            || self.tools.contains(tool) || self.same.contains(&(tool, intent.exact.clone()));
+            || self.all.contains(group) || self.same.contains(&(group, intent.exact.clone()));
         match (&intent.need, mode) {
-            (Need::Nothing, _) | (Need::Run, Mode::Auto) => Decision::Run,
+            (Need::Nothing, _) | (Need::Run | Need::Write, Mode::Auto) => Decision::Run,
             _ if allowed() => Decision::Run,
             (_, Mode::Ask) => Decision::Ask,
-            (Need::ReadOutside(why), Mode::Auto) => Decision::Refuse(format!(
-                "Not allowed: {why}. Nobody is there to ask. Go on without it."
-            )),
+            (Need::ReadOutside(why) | Need::WriteOutside(why), Mode::Auto) => Decision::Refuse(
+                format!("Not allowed: {why}. Nobody is there to ask. Go on without it."),
+            ),
         }
     }
 
-    /// Take an answer. Whether it may run.
-    pub fn answer(&mut self, option: Option<&str>, tool: &'static str, intent: &Intent) -> bool {
+    /// Take an answer, one of [`options`]. Whether it may run.
+    pub fn answer(&mut self, option: Option<&str>, intent: &Intent) -> bool {
+        let group = group(&intent.need);
         match option {
             Some(ONCE) => true,
             Some(SAME) => {
-                self.same.insert((tool, intent.exact.clone()));
+                self.same.insert((group, intent.exact.clone()));
                 true
             }
-            Some(TOOL) => {
-                self.tools.insert(tool);
+            Some(ALL) => {
+                self.all.insert(group);
                 true
             }
             _ => false,
@@ -115,28 +129,33 @@ impl Rules {
 }
 
 /// The answers to choose from.
-pub fn options(tool: &str, intent: &Intent) -> Vec<PermissionOption> {
-    let same = match intent.need {
-        Need::Run => "Allow exactly this command until yach ends",
-        _ => "Allow exactly this path until yach ends",
+pub fn options(intent: &Intent) -> Vec<PermissionOption> {
+    let (same, all) = match intent.need {
+        Need::Run => ("Allow exactly this command", Some("Allow every command")),
+        Need::Write => (
+            "Allow changes to this file",
+            Some("Allow changes to all files of the project"),
+        ),
+        Need::WriteOutside(_) => ("Allow changes to this file", None),
+        Need::ReadOutside(_) | Need::Nothing => (
+            "Allow to read exactly this",
+            Some("Allow to read everything"),
+        ),
     };
-    let all = match intent.need {
-        Need::Run => "Allow every command until yach ends".to_string(),
-        _ => format!("Allow {tool} everywhere until yach ends"),
-    };
-    [
+    let always = PermissionKind::AllowAlways;
+    let until = |text: &str| format!("{text} until yach ends");
+    let mut options = vec![
         (ONCE, "Allow once".to_string(), PermissionKind::AllowOnce),
-        (SAME, same.into(), PermissionKind::AllowAlways),
-        (TOOL, all, PermissionKind::AllowAlways),
-        (NO, "Reject".into(), PermissionKind::RejectOnce),
-    ]
-    .into_iter()
-    .map(|(id, name, kind)| PermissionOption {
+        (SAME, until(same), always),
+    ];
+    options.extend(all.map(|all| (ALL, until(all), always)));
+    options.push((NO, "Reject".into(), PermissionKind::RejectOnce));
+    let option = |(id, name, kind): (&str, String, _)| PermissionOption {
         id: id.into(),
         name,
         kind,
-    })
-    .collect()
+    };
+    options.into_iter().map(option).collect()
 }
 
 #[cfg(test)]
@@ -154,18 +173,22 @@ mod tests {
     #[test]
     fn who_is_asked() {
         let rules = Rules::default();
-        let run = intent(Need::Run, "ls");
-        let outside = intent(Need::ReadOutside("it is outside".into()), "/etc/x");
-        let free = intent(Need::Nothing, "a");
-        assert_eq!(rules.decide(Mode::Ask, "shell", &run), Decision::Ask);
-        assert_eq!(rules.decide(Mode::Auto, "shell", &run), Decision::Run);
-        assert_eq!(rules.decide(Mode::Ask, "read", &outside), Decision::Ask);
-        assert!(matches!(
-            rules.decide(Mode::Auto, "read", &outside),
-            Decision::Refuse(_)
-        ));
-        for mode in [Mode::Ask, Mode::Auto] {
-            assert_eq!(rules.decide(mode, "read", &free), Decision::Run);
+        let why = || "it is outside".to_string();
+        for (need, ask, auto) in [
+            (Need::Nothing, "run", "run"),
+            (Need::Run, "ask", "run"),
+            (Need::Write, "ask", "run"),
+            (Need::ReadOutside(why()), "ask", "refuse"),
+            (Need::WriteOutside(why()), "ask", "refuse"),
+        ] {
+            for (mode, expected) in [(Mode::Ask, ask), (Mode::Auto, auto)] {
+                let got = match rules.decide(mode, &intent(need.clone(), "x")) {
+                    Decision::Run => "run",
+                    Decision::Ask => "ask",
+                    Decision::Refuse(_) => "refuse",
+                };
+                assert_eq!(got, expected, "{need:?} {mode:?}");
+            }
         }
     }
 
@@ -174,28 +197,49 @@ mod tests {
         let mut rules = Rules::default();
         let ls = intent(Need::Run, "ls");
         for no in [None, Some("no"), Some("other")] {
-            assert!(!rules.answer(no, "shell", &ls));
+            assert!(!rules.answer(no, &ls));
         }
-        assert!(rules.answer(Some("yes"), "shell", &ls));
-        assert_eq!(
-            rules.decide(Mode::Ask, "shell", &ls),
-            Decision::Ask,
-            "only once"
-        );
-        assert!(rules.answer(Some("same"), "shell", &ls));
-        assert_eq!(rules.decide(Mode::Ask, "shell", &ls), Decision::Run);
-        // Not a longer one, and not another tool.
-        for (tool, other) in [("shell", "ls; rm x"), ("shell", "ls "), ("read", "ls")] {
-            let decision = rules.decide(Mode::Ask, tool, &intent(Need::Run, other));
-            assert_eq!(decision, Decision::Ask, "{tool} {other}");
+        assert!(rules.answer(Some("yes"), &ls));
+        assert_eq!(rules.decide(Mode::Ask, &ls), Decision::Ask, "only once");
+        assert!(rules.answer(Some("same"), &ls));
+        assert_eq!(rules.decide(Mode::Ask, &ls), Decision::Run);
+        // Not a longer one, and nothing of another kind.
+        for (need, other) in [
+            (Need::Run, "ls; rm x"),
+            (Need::Run, "ls "),
+            (Need::Write, "ls"),
+        ] {
+            assert_eq!(
+                rules.decide(Mode::Ask, &intent(need, other)),
+                Decision::Ask,
+                "{other}"
+            );
         }
-        assert!(rules.answer(Some("tool"), "shell", &ls));
+        assert!(rules.answer(Some("all"), &ls));
         assert_eq!(
-            rules.decide(Mode::Ask, "shell", &intent(Need::Run, "rm x")),
+            rules.decide(Mode::Ask, &intent(Need::Run, "rm x")),
             Decision::Run
         );
-        // Every answer that can be chosen is known, and one of them is no.
-        let ids: Vec<_> = options("shell", &ls).into_iter().map(|o| o.id).collect();
-        assert_eq!(ids, ["yes", "same", "tool", "no"]);
+
+        // All files of the project, and none outside.
+        assert!(rules.answer(Some("all"), &intent(Need::Write, "a")));
+        assert_eq!(
+            rules.decide(Mode::Ask, &intent(Need::Write, "b")),
+            Decision::Run
+        );
+        let outside = |path| intent(Need::WriteOutside(String::new()), path);
+        assert_eq!(rules.decide(Mode::Ask, &outside("/a")), Decision::Ask);
+        assert!(rules.answer(Some("same"), &outside("/a")));
+        assert_eq!(rules.decide(Mode::Ask, &outside("/a")), Decision::Run);
+        assert_eq!(rules.decide(Mode::Ask, &outside("/b")), Decision::Ask);
+
+        let ids = |intent| {
+            options(intent)
+                .into_iter()
+                .map(|o| o.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&ls), ["yes", "same", "all", "no"]);
+        assert_eq!(ids(&outside("/a")), ["yes", "same", "no"]);
     }
 }

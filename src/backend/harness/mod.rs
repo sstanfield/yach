@@ -11,6 +11,7 @@ mod context;
 pub mod model;
 mod permission;
 mod repair;
+mod session;
 mod tools;
 mod turn;
 
@@ -26,12 +27,13 @@ use std::time::{Duration, SystemTime};
 use self::context::Context;
 use self::model::Model;
 use self::permission::{Mode, Rules};
-use self::tools::{Cancel, Place, TICK};
+use self::session::{Entry, Journal, Loaded};
+use self::tools::{Cancel, Place, Seen, TICK};
 use self::turn::Turns;
 use super::{Backend, BackendError, EventSink, Tap};
 use crate::model::{
     AgentEvent, AgentInfo, Choice, CloseReason, Command, Fate, Features, PermissionAnswer,
-    PermissionId, Request, SessionId, SessionOption, SteerId, StopReason, TurnState, Usage,
+    PermissionId, Request, SessionId, SessionOption, SteerId, StopReason, TurnState,
 };
 
 /// How long files with long output are kept.
@@ -46,6 +48,8 @@ pub struct Settings {
     pub models: Vec<Model>,
     /// For long output. `None` keeps nothing.
     pub outputs: Option<PathBuf>,
+    /// For the files of sessions. `None` keeps nothing.
+    pub sessions: Option<PathBuf>,
     /// Environment variables with keys.
     pub hidden: Vec<String>,
     /// Requests to the model in a turn, while the user is there to go on.
@@ -62,6 +66,7 @@ impl Settings {
         Self {
             models,
             outputs: None,
+            sessions: None,
             hidden: Vec::new(),
             max_steps: 100,
             patience: Duration::from_secs(60 * 60),
@@ -75,6 +80,7 @@ impl Settings {
 struct Common {
     models: Vec<Model>,
     outputs: Option<PathBuf>,
+    journals: Option<PathBuf>,
     hidden: Vec<String>,
     max_steps: u32,
     patience: Duration,
@@ -216,12 +222,14 @@ impl HarnessBackend {
         let Settings {
             models,
             outputs,
+            sessions: journals,
             hidden,
             max_steps,
             patience,
             pause,
             tap,
         } = settings;
+        let keeps_sessions = journals.is_some();
         if let Some(dir) = outputs.clone() {
             thread::spawn(move || remove_old(&dir));
         }
@@ -232,8 +240,8 @@ impl HarnessBackend {
                     version: Some(env!("CARGO_PKG_VERSION").into()),
                 },
                 features: Features {
-                    load_session: false,
-                    list_sessions: false,
+                    load_session: keeps_sessions,
+                    list_sessions: keeps_sessions,
                     steer: true,
                 },
             });
@@ -247,6 +255,7 @@ impl HarnessBackend {
             common: Arc::new(Common {
                 models,
                 outputs,
+                journals,
                 hidden,
                 max_steps,
                 patience,
@@ -261,14 +270,19 @@ impl HarnessBackend {
         }
     }
 
-    fn new_session(&mut self, cwd: PathBuf, events: Sender<AgentEvent>) {
-        let id = SessionId(format!(
-            "{}-{}",
-            std::process::id(),
-            self.sessions.len() + 1
-        ));
+    /// Start a session, or go on with an old one.
+    fn open(&mut self, old: Option<SessionId>, cwd: PathBuf, events: Sender<AgentEvent>) {
+        let request = match old {
+            Some(_) => Request::LoadSession,
+            None => Request::NewSession,
+        };
+        let is_old = old.is_some();
+        let id = old.unwrap_or_else(session::new_id);
         let session = Arc::new(Session::default());
-        self.sessions.insert(id.clone(), Arc::clone(&session));
+        if let Some(open) = self.sessions.insert(id.clone(), Arc::clone(&session)) {
+            // We have it ourselves. Its thread leaves the file, and the new one waits.
+            open.close();
+        }
         let (common, alive) = (Arc::clone(&self.common), self.alive.clone());
         thread::spawn(move || {
             let guard = Guard {
@@ -277,50 +291,65 @@ impl HarnessBackend {
                 events: events.clone(),
                 _alive: alive,
             };
+            let failed = |message| {
+                session.close();
+                let _ = events.send(AgentEvent::Failed { request, message });
+            };
             // Without links, paths are compared with it.
             let cwd = match cwd
                 .canonicalize()
                 .and_then(|cwd| fs::read_dir(&cwd).map(|_| cwd))
             {
                 Ok(cwd) => cwd,
-                Err(err) => {
-                    session.close();
-                    let _ = events.send(AgentEvent::Failed {
-                        request: Request::NewSession,
-                        message: format!("cannot work in {}: {err}", cwd.display()),
-                    });
-                    return;
-                }
+                Err(err) => return failed(format!("cannot work in {}: {err}", cwd.display())),
             };
-            let (system, warnings) = context::instructions(&cwd);
-            let turns = Turns {
+            let (system, mut warnings) = context::instructions(&cwd);
+            let journal = match (&common.journals, is_old) {
+                (Some(dir), true) => load(dir, &id, &cwd, &mut warnings),
+                (dir, _) => Ok(Loaded {
+                    journal: Journal::new(dir.clone(), id.clone(), cwd.clone()),
+                    entries: Vec::new(),
+                }),
+            };
+            let Loaded { journal, entries } = match journal {
+                Ok(loaded) => loaded,
+                Err(why) => return failed(why),
+            };
+            // With the model that it had, if there is one of that name.
+            let last = entries.iter().rev().find_map(|entry| match entry {
+                Entry::Answer { model, .. } => Some(model),
+                _ => None,
+            });
+            let model = common.models.iter().position(|m| Some(&m.name) == last);
+            let chosen = Chosen {
+                model: model.unwrap_or_default(),
+                ..Chosen::default()
+            };
+            session.lock().chosen = chosen;
+            let keep_thoughts = common.models.get(chosen.model).is_none_or(|m| m.thoughts);
+            let mut turns = Turns {
                 place: Place {
                     cwd,
                     outputs: common.outputs.clone(),
                     hidden: common.hidden.clone(),
+                    seen: Seen::default(),
                 },
                 context: Context::new(system),
+                journal,
                 rules: Rules::default(),
                 next_message: 0,
                 next_tool: 0,
                 has_worked: false,
                 id: id.clone(),
-                session,
+                session: Arc::clone(&session),
                 common,
-                events,
+                events: events.clone(),
             };
+            turns.replay(entries, keep_thoughts);
             turns.send(AgentEvent::SessionStarted {
                 session: id.clone(),
             });
-            turns.send(options(&turns.common, &id, Chosen::default()));
-            turns.send(AgentEvent::Usage {
-                session: id,
-                usage: Usage {
-                    used: None,
-                    size: turns.common.models.first().and_then(|model| model.context),
-                    cost: None,
-                },
-            });
+            turns.send(options(&turns.common, &id, chosen));
             warnings
                 .into_iter()
                 .for_each(|text| turns.send(AgentEvent::Warning(text)));
@@ -338,6 +367,29 @@ impl HarnessBackend {
         // Nobody sends anything: this waits for the last thread.
         let _ = self.ended.recv_timeout(grace);
     }
+}
+
+/// Open the file of a session that belongs to this directory.
+fn load(
+    dir: &Path,
+    id: &SessionId,
+    cwd: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Loaded, String> {
+    let loaded = Journal::load(dir, id)?;
+    let old = loaded.journal.cwd().to_path_buf();
+    if old.is_dir() && old != cwd {
+        // The model knows paths there, and would change files here.
+        let old = old.display();
+        return Err(format!("this session belongs to {old}, start yach there"));
+    }
+    if old != cwd {
+        warnings.push(format!(
+            "this session was in {}, which is gone",
+            old.display()
+        ));
+    }
+    Ok(loaded)
 }
 
 /// Tells the user when the thread of a session ends with a bug.
@@ -403,9 +455,22 @@ impl Backend for HarnessBackend {
         let events = self.events.clone().ok_or(BackendError::Closed)?;
         let find = |id: &SessionId| self.sessions.get(id).ok_or(BackendError::Closed);
         match command {
-            Command::NewSession { cwd } => self.new_session(cwd, events),
-            Command::LoadSession { .. } | Command::ListSessions { .. } => {
-                return Err(BackendError::Unsupported);
+            Command::NewSession { cwd } => self.open(None, cwd, events),
+            Command::LoadSession { id, cwd } => {
+                if self.common.journals.is_none() {
+                    return Err(BackendError::Unsupported);
+                }
+                self.open(Some(id), cwd, events);
+            }
+            Command::ListSessions { cwd } => {
+                let dir = self.common.journals.clone();
+                let dir = dir.ok_or(BackendError::Unsupported)?;
+                thread::spawn(move || {
+                    // As sessions have it.
+                    let cwd = cwd.map(|cwd| cwd.canonicalize().unwrap_or(cwd));
+                    let list = session::list(&dir, cwd.as_deref());
+                    let _ = events.send(AgentEvent::Sessions(list));
+                });
             }
             Command::Prompt { session, text } => {
                 let session = find(&session)?;

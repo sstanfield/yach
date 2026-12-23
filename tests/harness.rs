@@ -157,7 +157,7 @@ fn reads_and_runs() {
     let mut agent = project.agent(server.settings());
     let (events, reason) = work(&mut agent, "yes");
     assert_eq!(reason, StopReason::Done);
-    assert_eq!(results(&server), ["content\n", "out\n[exit code 2]"]);
+    assert_eq!(results(&server), ["1\tcontent\n", "out\n[exit code 2]"]);
     assert_eq!(count(&events, is_question), 1, "not for the file");
     let tokens = events.iter().find_map(|event| match event {
         AgentEvent::Tokens { tokens, .. } => Some((tokens.total, tokens.written)),
@@ -663,7 +663,7 @@ fn the_key_is_secret() {
     assert_eq!((code, out.as_str()), (Some(0), "end\n"), "{err}");
     let heads = server.heads();
     assert!(heads.len() == 2 && heads[0].contains(&format!("Bearer {KEY}")));
-    let mut logs = 0;
+    let (mut logs, mut sessions) = (0, 0);
     let mut dirs = vec![project.0.join("state")];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(dir).unwrap() {
@@ -675,9 +675,12 @@ fn the_key_is_secret() {
             let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
             assert!(!text.contains(KEY), "{}", path.display());
             logs += usize::from(text.contains("messages"));
+            sessions += usize::from(
+                path.extension().is_some_and(|e| e == "jsonl") && text.contains("\"prompt\""),
+            );
         }
     }
-    assert_eq!(logs, 1, "the protocol log has the requests");
+    assert_eq!((logs, sessions), (1, 1), "the protocol log and the session");
 }
 
 #[test]
@@ -722,6 +725,264 @@ fn settings_of_a_session() {
     assert!(format!("{:?}", failed.last()).contains("cannot work in /no/such"));
 }
 
+/// A change to a file, from the model.
+fn edit(path: &str, old: &str, new: &str) -> Say {
+    let args = json!({"path": path, "edits": [{"old": old, "new": new}]});
+    Say::call("edit", &args.to_string())
+}
+
+fn write(path: &str, content: &str) -> Say {
+    Say::call(
+        "write",
+        &json!({"path": path, "content": content}).to_string(),
+    )
+}
+
+/// H4 for changes, and what the user sees before.
+#[test]
+fn changes_files() {
+    let project = Project::new();
+    let file = project.cwd().join("a");
+    fs::write(&file, "1\n2\n3\n").unwrap();
+    // The later calls build on the ones before.
+    let calls = || {
+        vec![vec![
+            edit("a", "2", "two"),
+            edit("a", "two", "zwei"),
+            write("new/b", "x\n"),
+            edit("new/b", "x", "y"),
+            Say::call("read", r#"{"path": "new/b"}"#),
+        ]]
+    };
+    let server = steps(calls());
+    let mut agent = project.agent(server.settings());
+    let (events, _) = work(&mut agent, "no");
+    assert_eq!(count(&events, is_question), 2, "the others cannot work");
+    assert_eq!(fs::read(&file).unwrap(), b"1\n2\n3\n");
+    assert_eq!(fs::read_dir(project.cwd()).unwrap().count(), 1);
+    let ask = events.iter().find_map(|event| match event {
+        AgentEvent::Permission { ask, .. } => ask.details.edits.clone(),
+        _ => None,
+    });
+    let expected = Diff {
+        path: "a".into(),
+        old: Some("1\n2\n3\n".into()),
+        new: "1\ntwo\n3\n".into(),
+        is_part: false,
+    };
+    assert_eq!(ask, Some(vec![expected]));
+
+    let server = steps(calls());
+    let (events, _) = work(&mut project.agent(server.settings()), "all");
+    assert_eq!(count(&events, is_question), 1);
+    assert_eq!(fs::read(&file).unwrap(), b"1\nzwei\n3\n");
+    assert_eq!(
+        results(&server),
+        [
+            "Changed a at line 2.",
+            "Changed a at line 2.",
+            "Created new/b (1 line).",
+            "Changed new/b at line 1.",
+            "1\ty\n"
+        ]
+    );
+
+    // H15: nothing outside of the project in auto, and no hooks.
+    std::os::unix::fs::symlink(&project.0, project.cwd().join("up")).unwrap();
+    fs::write(project.0.join("theirs"), "text").unwrap();
+    let server = steps(vec![vec![
+        write("../out", "x"),
+        write("up/out", "x"),
+        edit("up/theirs", "text", "x"),
+        write(".git/hooks/pre-commit", "x"),
+        edit("a", "zwei", "2"),
+    ]]);
+    let mut agent = project.agent(server.settings());
+    set_mode(&mut agent, "auto");
+    let (events, _) = work(&mut agent, "");
+    assert_eq!(count(&events, is_question), 0);
+    let results = results(&server);
+    let refused = |text: &String| text.starts_with("Not allowed: ");
+    assert!(results[..3].iter().all(refused), "{results:?}");
+    assert!(results[3].contains("Use git") && results[4].starts_with("Changed a"));
+    assert!(!project.0.join("out").exists() && !project.cwd().join(".git").exists());
+    assert_eq!(fs::read(project.0.join("theirs")).unwrap(), b"text");
+}
+
+fn load(agent: &mut Agent, id: &SessionId, cwd: PathBuf) -> Vec<AgentEvent> {
+    let id = id.clone();
+    agent.submit(Command::LoadSession { id, cwd });
+    agent.wait_for(|e| {
+        matches!(
+            e,
+            AgentEvent::SessionStarted { .. } | AgentEvent::Failed { .. }
+        )
+    })
+}
+
+/// What a session shows: texts, and tools with their state.
+fn shown(events: &[AgentEvent]) -> Vec<String> {
+    let mut shown: Vec<String> = Vec::new();
+    for event in events {
+        match event {
+            AgentEvent::Text { role, text, .. } => shown.push(format!("{role:?}: {text}")),
+            AgentEvent::Tool { patch, .. } => {
+                let title = patch.title.iter().map(|title| format!("tool: {title}"));
+                let is_first = patch.status == Some(ToolStatus::Pending);
+                shown.extend(title.filter(|_| is_first));
+                let content = patch.content.iter().flatten();
+                shown.extend(content.map(|c| format!("{:?} {c:?}", patch.status)));
+            }
+            _ => {}
+        }
+    }
+    shown
+}
+
+#[test]
+fn a_session_goes_on() {
+    let project = Project::new();
+    let sessions = project.0.join("sessions");
+    let absolute = project.cwd().join("f").display().to_string();
+    let server = steps(vec![
+        vec![
+            Say::Text("I do."),
+            shell("echo a"),
+            write(&absolute, "x\n"),
+            shell("exit 1"),
+        ],
+        vec![Say::Finish("length")],
+        vec![Say::Text("done")],
+    ]);
+    let settings = || {
+        let mut settings = server.settings();
+        settings.sessions = Some(sessions.clone());
+        settings
+            .models
+            .push(Model::new("other", &server.url(), "x", None).unwrap());
+        settings
+    };
+    let mut agent = project.agent(settings());
+    assert!(!sessions.exists(), "nothing was said");
+    let (id, option, value) = (agent.session.clone(), "model".into(), "other".into());
+    agent.submit(Command::SetOption {
+        session: id.clone(),
+        option,
+        value,
+    });
+    let (events, _) = work(&mut agent, "yes");
+    let before = shown(&events);
+    assert!(before.contains(&"tool: f".into()), "short: {before:?}");
+    let bodies = server.bodies().len();
+    agent.shutdown();
+
+    // Another yach.
+    let mut agent = project.agent(settings());
+    agent.submit(Command::ListSessions {
+        cwd: Some(project.cwd()),
+    });
+    let list = agent.wait_for(|e| matches!(e, AgentEvent::Sessions(_)));
+    let Some(AgentEvent::Sessions(list)) = list.last() else {
+        unreachable!();
+    };
+    assert_eq!(
+        (list.len(), &list[0].id, list[0].title.as_deref()),
+        (1, &id, Some("go"))
+    );
+    let events = load(&mut agent, &id, project.cwd());
+    let mut after = shown(&events);
+    assert_eq!(after.remove(0), "User: go");
+    assert_eq!(after, before);
+    let used =
+        |e: &AgentEvent| matches!(e, AgentEvent::Usage { usage, .. } if usage.used == Some(110));
+    assert_eq!(count(&events, used), 1);
+    let is_other = |e: &AgentEvent| match e {
+        AgentEvent::Options { options, .. } => options.iter().any(|o| o.current == "other"),
+        _ => false,
+    };
+    agent.wait_for(is_other);
+    // H11: the server gets the same as before, and more.
+    agent.session = id.clone();
+    work(&mut agent, "yes");
+    let bodies = server.bodies()[bodies - 1..].to_vec();
+    let [old, new] = &bodies[..] else {
+        panic!("one more request");
+    };
+    let (old, new) = (messages(old), messages(new));
+    assert!(
+        new.starts_with(&old) && new.len() == old.len() + 2,
+        "{new:?}"
+    );
+    check_history(&bodies[1]);
+
+    // In the same yach: it leaves the session and comes back.
+    let events = load(&mut agent, &id, project.cwd());
+    assert_eq!(shown(&events).last().unwrap(), "Agent: end");
+    assert!(agent.prompt("go").is_ok());
+    agent.wait_for(is_idle);
+
+    // Not in another directory, and not what is no session.
+    for (id, cwd, part) in [
+        (id.0.as_str(), project.0.clone(), "belongs to"),
+        ("../x", project.cwd(), "no id"),
+        ("x", project.cwd(), "there is no session x"),
+    ] {
+        let events = load(&mut agent, &SessionId(id.into()), cwd);
+        let failed = format!("{:?}", events.last());
+        assert!(
+            failed.contains("LoadSession") && failed.contains(part),
+            "{failed}"
+        );
+    }
+}
+
+/// H2 and H14: killed while a command runs. The next yach says so to the model.
+#[test]
+fn killed_in_the_middle() {
+    let project = Project::new();
+    let server = steps(vec![
+        vec![
+            Say::call("read", r#"{"path": "."}"#),
+            shell("touch ran; sleep 60"),
+        ],
+        vec![Say::Text("I look again.")],
+    ]);
+    let mut settings = server.settings();
+    settings.sessions = Some(project.0.join("sessions"));
+    let mut agent = project.agent(settings);
+    set_mode(&mut agent, "auto");
+    agent.prompt("go").unwrap();
+    while !project.cwd().join("ran").exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // What a crash leaves is what is in the file now. The one of this agent stays locked.
+    let crashed = project.0.join("crashed");
+    fs::create_dir(&crashed).unwrap();
+    let name = format!("{}.jsonl", agent.session.0);
+    fs::copy(project.0.join("sessions").join(&name), crashed.join(&name)).unwrap();
+    let id = agent.session.clone();
+    agent.shutdown();
+
+    let mut settings = server.settings();
+    settings.sessions = Some(crashed);
+    let mut agent = project.agent(settings);
+    let events = load(&mut agent, &id, project.cwd());
+    let last = shown(&events).pop().unwrap();
+    assert!(
+        last.contains("Failed") && last.contains("Nobody knows whether it ran"),
+        "{last}"
+    );
+    agent.session = id;
+    work(&mut agent, "yes");
+    let body = server.bodies().pop().unwrap();
+    check_history(&body);
+    let results = results(&server);
+    assert_eq!(results.len(), 2);
+    assert!(
+        results[0].contains("[The directory is empty.]") && results[1].contains("Nobody knows")
+    );
+}
+
 /// The whole program: a question in the interface, and its answer.
 #[test]
 fn in_a_terminal() {
@@ -737,8 +998,10 @@ fn in_a_terminal() {
         "tiny": {"url": server.url(), "model": "x", "context": 1000}}});
     fs::write(config.join("config.json"), models.to_string()).unwrap();
     let command = format!(
-        "cd {}; XDG_CONFIG_HOME={} {} --agent yach; echo code $?; sleep 60",
+        "cd {}; export XDG_CONFIG_HOME={} XDG_STATE_HOME={}/state; {} --agent yach; \
+         echo code $?; sleep 60",
         project.cwd().display(),
+        project.0.display(),
         project.0.display(),
         env!("CARGO_BIN_EXE_yach")
     );
@@ -757,5 +1020,21 @@ fn in_a_terminal() {
     assert_eq!(results(&server), ["from-42\n"]);
     t.keys(&["C-d"]);
     let screen = t.wait_for("code 0");
-    assert!(!screen.contains("--resume"), "{screen}");
+    let resume = screen
+        .lines()
+        .find_map(|line| line.split_once("Go on with: yach "));
+    let resume = resume.unwrap_or_else(|| panic!("{screen}")).1.trim();
+
+    // As the summary says.
+    let command = command.replace("--agent yach", resume);
+    let t = Tmux::new((80, 24), &command);
+    let screen = t.wait("the old answer", |s| {
+        s.contains("end") && s.contains("idle")
+    });
+    assert!(
+        screen.contains("I run it.") && screen.contains("❯ go"),
+        "{screen}"
+    );
+    t.prompt("more");
+    t.wait("another one", |s| s.matches("end").count() == 2);
 }

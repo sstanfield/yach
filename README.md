@@ -16,8 +16,8 @@ its next step. The fields of the
 status line can be clicked. Drag selects and copies; with Shift (Option in iTerm2, Fn
 in Terminal.app) the terminal selects by itself.
 
-yach has an agent of its own as well, `yach --agent yach`. It is new, and can only read files
-and run commands so far. It talks to any server with an OpenAI chat API, such as a local one:
+yach has an agent of its own as well, `yach --agent yach`. It is new. It reads
+and changes files, runs commands and keeps its sessions. It talks to any server with an OpenAI chat API, such as a local one:
 `yach --help` shows how to set it up. For `https` it has `rustls`; built with
 `--no-default-features` it is smaller and runs `curl` instead.
 

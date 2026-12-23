@@ -2,15 +2,15 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read as _, Seek};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{Intent, Job, MAX_BYTES, MAX_LINES, Need, Output, Place, Spec, Tool, ToolError};
+use super::files::{self, PROBE, Stamp};
+use super::{
+    Intent, Job, MAX_BYTES, MAX_LINES, Need, Output, Place, Spec, Tool, ToolError, text_of,
+};
 use crate::model::{Location, ToolKind};
-
-/// What we look at to see whether it is text.
-const PROBE: u64 = 8 * 1024;
 
 pub struct Read(Spec);
 
@@ -18,7 +18,8 @@ impl Read {
     pub fn new() -> Self {
         Self(Spec {
             name: "read",
-            description: "Read a text file, or list a directory. A long file is cut after 2000 \
+            description: "Read a text file, or list a directory. Each line starts with its number \
+                          and a tab, which are not in the file. A long file is cut after 2000 \
                           lines or 50 KiB, go on with offset.",
             input: json!({
                 "type": "object",
@@ -33,20 +34,6 @@ impl Read {
             kind: ToolKind::Read,
         })
     }
-}
-
-fn error(path: &Path, err: &io::Error) -> ToolError {
-    ToolError(match err.kind() {
-        io::ErrorKind::NotFound => format!("There is no {}.", path.display()),
-        _ => format!("Cannot read {}: {err}.", path.display()),
-    })
-}
-
-/// Files that usually have passwords. Examples of them do not.
-fn is_secret(path: &Path) -> bool {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let example = [".example", ".sample", ".template"];
-    (name == ".env" || name.starts_with(".env.")) && !example.iter().any(|e| name.ends_with(e))
 }
 
 /// A number of lines, at least 1.
@@ -66,53 +53,54 @@ impl Tool for Read {
         &self.0
     }
 
-    fn plan(&self, args: &Value, place: &Place) -> Result<Intent, ToolError> {
-        let given = args.get("path").and_then(Value::as_str).unwrap_or_default();
-        let (offset, limit) = (count(args, "offset")?, count(args, "limit")?);
-        // Without links and "..": what counts is where it really is.
-        let path = place.cwd.join(given);
-        let path = path
-            .canonicalize()
-            .map_err(|err| error(Path::new(given), &err))?;
-        let is_inside = |dir: &PathBuf| path.starts_with(dir);
-        let is_output = place
-            .outputs
-            .as_ref()
-            .and_then(|dir| dir.canonicalize().ok());
-        let need = if is_secret(&path) || is_secret(Path::new(given)) {
-            Need::ReadOutside(format!("{given} may have passwords"))
-        } else if is_inside(&place.cwd) || is_output.as_ref().is_some_and(is_inside) {
-            Need::Nothing
-        } else {
-            Need::ReadOutside(format!("{} is outside of the project", path.display()))
-        };
-        let shown = path.strip_prefix(&place.cwd).unwrap_or(&path);
-        let shown = if shown.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            shown
-        };
-        let shown = shown.display().to_string();
-        let mut input = vec![("path".to_string(), path.display().to_string())];
-        for (name, value) in [("offset", offset), ("limit", limit)] {
-            input.extend(value.map(|value| (name.to_string(), value.to_string())));
+    fn view(&self, args: &Value, place: &Place) -> Intent {
+        let path = text_of(args, "path");
+        let shown = files::as_given(path, place);
+        let lines = |name| count(args, name).ok().flatten();
+        let mut input = vec![("path".to_string(), path.to_string())];
+        for name in ["offset", "limit"] {
+            input.extend(lines(name).map(|value| (name.to_string(), value.to_string())));
         }
-        Ok(Intent {
+        Intent {
             title: shown.clone(),
-            need,
-            exact: path.display().to_string(),
             locations: vec![Location {
                 path: shown,
-                line: offset.map(|line| line as u64),
+                line: lines("offset").map(|line| line as u64),
             }],
             input,
+            ..Intent::default()
+        }
+    }
+
+    fn plan(&self, args: &Value, place: &Place) -> Result<Intent, ToolError> {
+        let given = text_of(args, "path");
+        for name in ["offset", "limit"] {
+            count(args, name)?;
+        }
+        let path = files::existing(given, place)?;
+        let need =
+            files::why_not_read(given, &path, place).map_or(Need::Nothing, Need::ReadOutside);
+        let shown = files::shown(&path, place);
+        let mut intent = self.view(args, place);
+        // Where it really is.
+        for (_, value) in intent.input.iter_mut().filter(|(name, _)| name == "path") {
+            *value = path.display().to_string();
+        }
+        for location in &mut intent.locations {
+            location.path.clone_from(&shown);
+        }
+        Ok(Intent {
+            title: shown,
+            need,
+            exact: path.display().to_string(),
             path,
+            ..intent
         })
     }
 
     fn run(&self, args: &Value, intent: &Intent, job: &Job) -> Result<Output, ToolError> {
         let path = intent.path.as_path();
-        let failed = |err| error(path, &err);
+        let failed = |err| files::error(path, &err);
         // A pipe or a device could block for ever, it is not opened.
         let data = fs::symlink_metadata(path).map_err(failed)?;
         let offset = count(args, "offset")?.unwrap_or(1);
@@ -121,9 +109,11 @@ impl Tool for Read {
             list(path, offset, limit).map_err(failed)?
         } else if data.is_file() {
             let mut file = File::open(path).map_err(failed)?;
+            // As it is before we read it: a later change is one that the model did not see.
+            let stamp = Stamp::from(&file.metadata().map_err(failed)?);
             let mut start = Vec::new();
             (&mut file)
-                .take(PROBE)
+                .take(PROBE as u64)
                 .read_to_end(&mut start)
                 .map_err(failed)?;
             if start.contains(&0) {
@@ -134,7 +124,9 @@ impl Tool for Read {
                 )));
             }
             file.rewind().map_err(failed)?;
-            lines(BufReader::new(file), offset, limit, job)?
+            let text = lines(BufReader::new(file), offset, limit, job)?;
+            job.place.seen.add(path, stamp);
+            text
         } else {
             return Err(ToolError("This is neither a file nor a directory.".into()));
         };
@@ -222,7 +214,12 @@ fn lines(
             continue;
         }
         let is_full = number - offset == limit;
-        let room = if is_full { 0 } else { MAX_BYTES - out.len() };
+        let label = format!("{number}\t");
+        let room = if is_full {
+            0
+        } else {
+            MAX_BYTES.saturating_sub(out.len() + label.len())
+        };
         let Some((line, is_whole)) = next_line(&mut reader, room).map_err(failed)? else {
             break;
         };
@@ -233,6 +230,8 @@ fn lines(
             );
             break;
         }
+        // Models cannot count: without these they name wrong lines.
+        out.extend_from_slice(label.as_bytes());
         out.extend_from_slice(&line);
         if !is_whole {
             note = format!(
@@ -296,15 +295,18 @@ mod tests {
             read(&p, json!({"path": ".", "limit": 2})),
             "a.txt\nempty\n[3 names in all. Go on with offset=3.]"
         );
-        // Exactly as it is: an edit needs that.
-        assert_eq!(read(&p, json!({"path": "a.txt"})), "one\r\ntwo\n\nfour");
+        // Exactly as it is after the numbers: an edit needs that.
+        assert_eq!(
+            read(&p, json!({"path": "a.txt"})),
+            "1\tone\r\n2\ttwo\n3\t\n4\tfour"
+        );
         assert_eq!(
             read(&p, json!({"path": "a.txt", "offset": 2, "limit": 1})),
-            "two\n[Lines 2 to 2. Go on with offset=3.]"
+            "2\ttwo\n[Lines 2 to 2. Go on with offset=3.]"
         );
         assert_eq!(
             read(&p, json!({"path": "a.txt", "offset": 4, "limit": 1})),
-            "four"
+            "4\tfour"
         );
         assert_eq!(read(&p, json!({"path": "empty"})), "[The file is empty.]");
         for (args, part) in [
@@ -327,15 +329,18 @@ mod tests {
         let numbers = |range: std::ops::RangeInclusive<usize>| {
             range.map(|n| format!("{n}\n")).collect::<String>()
         };
+        let labeled = |range: std::ops::RangeInclusive<usize>| {
+            range.map(|n| format!("{n}\t{n}\n")).collect::<String>()
+        };
         fs::write(&file, numbers(1..=5000)).unwrap();
         let text = read(&p, json!({"path": "long", "limit": 100_000}));
         assert_eq!(
             text,
-            numbers(1..=2000) + "[Lines 1 to 2000. Go on with offset=2001.]"
+            labeled(1..=2000) + "[Lines 1 to 2000. Go on with offset=2001.]"
         );
         // Exactly the limit is no reason to go on.
         fs::write(&file, numbers(1..=2000)).unwrap();
-        assert_eq!(read(&p, json!({"path": "long"})), numbers(1..=2000));
+        assert_eq!(read(&p, json!({"path": "long"})), labeled(1..=2000));
 
         // By bytes, at the end of a line.
         fs::write(&file, format!("{}\n", "x".repeat(20_000)).repeat(5)).unwrap();
@@ -349,7 +354,7 @@ mod tests {
         let text = read(&p, json!({"path": "long"}));
         assert!(!text.contains('\u{fffd}') && text.len() < MAX_BYTES + 200);
         assert!(text.ends_with("left out. Go on with offset=2.]"));
-        assert_eq!(read(&p, json!({"path": "long", "offset": 2})), "next\n");
+        assert_eq!(read(&p, json!({"path": "long", "offset": 2})), "2\tnext\n");
 
         fs::write(&file, b"a\xffb\n").unwrap();
         assert!(read(&p, json!({"path": "long"})).contains("not UTF-8"));

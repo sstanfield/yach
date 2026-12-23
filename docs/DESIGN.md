@@ -82,6 +82,7 @@ src/
                    (modes, features, keys), markdown, diff, transcript/find
   config.rs        the configuration file, and where files go
   log.rs           log and protocol log
+  clock.rs         the time as text
   sys.rs           the only module with unsafe code
 ```
 
@@ -91,10 +92,11 @@ Allowed imports, checked by `tests/architecture.rs`:
 |---|---|
 | `model` | nothing else in the crate |
 | `rpc`, `process` | `sys` |
-| `backend/*` | `model`, `rpc`, `process` |
+| `log` | `clock` |
+| `backend/*` | `model`, `rpc`, `process`, `clock` |
 | `ui` | `model` |
 | `app`, `main` | everything |
-| `cli`, `config`, `log`, `sys` | nothing else in the crate |
+| `cli`, `clock`, `config`, `sys` | nothing else in the crate |
 
 One backend does not use another. `serde_json` types stay inside `rpc`, `backend`,
 `config` and `log`, those of `rustls` inside `backend`.
@@ -549,6 +551,7 @@ In `$XDG_STATE_HOME/yach`, by default `~/.local/state/yach`, a directory with mo
   `tests/fixtures`.
 - `outputs/`: output of commands that is too long for the model of our own agent. Removed
   after 7 days.
+- `sessions/`: the sessions of our own agent, see HARNESS.md 4.7. yach never removes them.
 - `transcript-*.md`: what was not saved when a signal or a panic ended yach.
 
 ### On exit

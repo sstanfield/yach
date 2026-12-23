@@ -35,7 +35,7 @@ The configuration file is $XDG_CONFIG_HOME/yach/config.json, by default
 
 The editor can be \"vi\" too, and \"thinking\": false hides thoughts.
 
-The agent \"yach\" is built in, and new: so far it can read files and run commands.
+The agent \"yach\" is built in, and new. It reads and changes files and runs commands.
 It needs a model on a server with an OpenAI chat API:
 
     \"agent\": \"yach\",

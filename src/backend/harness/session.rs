@@ -1,0 +1,500 @@
+//! The file of a session: one JSON object on a line, only ever added to. What it has is
+//! what the model was told, so a session goes on where it was, also after a crash.
+
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
+use std::io::{self, BufRead, BufReader, Read as _, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::{Value, json};
+
+use super::tools::TICK;
+use crate::clock::utc;
+use crate::model::{SessionId, SessionSummary};
+
+/// A file with a larger one was made by a later yach.
+const VERSION: u64 = 1;
+
+/// How much of a file is read to find its title.
+const HEAD: u64 = 64 * 1024;
+
+const MAX_TITLE: usize = 80;
+
+/// How long another thread of ours may take to leave the session.
+const LEAVE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub id: String,
+    pub name: String,
+    /// JSON that is valid: servers read it again.
+    pub arguments: String,
+}
+
+/// Something that the model was told, or said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    /// By the user.
+    Prompt(String),
+    /// By yach, the user does not see it.
+    Note(String),
+    Answer {
+        text: String,
+        thoughts: String,
+        /// The field that thoughts came in, if it was one.
+        field: Option<String>,
+        /// What it wants to run. Written before anything runs.
+        calls: Vec<Call>,
+        /// The name of the model.
+        model: String,
+        /// Tokens in the context after it.
+        used: Option<u64>,
+    },
+    Result {
+        id: String,
+        text: String,
+        failed: bool,
+    },
+}
+
+impl Entry {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Prompt(text) => json!({"type": "prompt", "text": text}),
+            Self::Note(text) => json!({"type": "note", "text": text}),
+            Self::Answer {
+                text,
+                thoughts,
+                field,
+                calls,
+                model,
+                used,
+            } => {
+                let call = |call: &Call| json!({"id": call.id, "name": call.name, "arguments": call.arguments});
+                let calls: Vec<_> = calls.iter().map(call).collect();
+                json!({"type": "answer", "text": text, "thoughts": thoughts, "field": field,
+                       "calls": calls, "model": model, "used": used})
+            }
+            Self::Result { id, text, failed } => {
+                json!({"type": "result", "id": id, "text": text, "failed": failed})
+            }
+        }
+    }
+
+    /// `None` for what this version does not know.
+    fn from_json(value: &Value) -> Option<Self> {
+        let of = |value: &Value, name: &str| Some(value.get(name)?.as_str()?.to_string());
+        let text = of(value, "text")?;
+        Some(match value.get("type")?.as_str()? {
+            "prompt" => Self::Prompt(text),
+            "note" => Self::Note(text),
+            "answer" => {
+                let call = |call: &Value| {
+                    let arguments = of(call, "arguments")?;
+                    let is_object = serde_json::from_str::<Value>(&arguments).ok()?.is_object();
+                    is_object.then_some(Call {
+                        id: of(call, "id")?,
+                        name: of(call, "name")?,
+                        arguments,
+                    })
+                };
+                let calls = value.get("calls")?.as_array()?;
+                Self::Answer {
+                    text,
+                    thoughts: of(value, "thoughts").unwrap_or_default(),
+                    field: of(value, "field"),
+                    calls: calls.iter().map(call).collect::<Option<_>>()?,
+                    model: of(value, "model").unwrap_or_default(),
+                    used: value.get("used").and_then(Value::as_u64),
+                }
+            }
+            "result" => Self::Result {
+                id: of(value, "id")?,
+                text,
+                failed: value.get("failed").and_then(Value::as_bool).unwrap_or(true),
+            },
+            _ => return None,
+        })
+    }
+}
+
+/// The first line of a prompt.
+pub fn title(prompt: &str) -> String {
+    let line = prompt.trim().lines().next().unwrap_or_default();
+    match line.char_indices().nth(MAX_TITLE) {
+        Some((at, _)) => format!("{}…", line.get(..at).unwrap_or_default().trim_end()),
+        None => line.into(),
+    }
+}
+
+/// Where a session is written. Nobody else has the file at the same time.
+#[derive(Debug)]
+pub struct Journal {
+    /// `None` keeps nothing.
+    dir: Option<PathBuf>,
+    id: SessionId,
+    cwd: PathBuf,
+    /// Made with the first entry: a session where nothing was said is not worth a file.
+    file: Option<File>,
+}
+
+/// What a file has.
+#[derive(Debug)]
+pub struct Loaded {
+    pub journal: Journal,
+    pub entries: Vec<Entry>,
+}
+
+/// An id that no other session has.
+pub fn new_id() -> SessionId {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let time = utc(SystemTime::now()).replace(['-', ':'], "");
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    SessionId(format!("{time}-{}-{number}", std::process::id()))
+}
+
+fn path_of(dir: &Path, id: &SessionId) -> Option<PathBuf> {
+    // It comes from the command line too, and must not lead somewhere else.
+    let is_ours = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    let is_id = !id.0.is_empty() && id.0.chars().all(is_ours);
+    is_id.then(|| dir.join(format!("{}.jsonl", id.0)))
+}
+
+fn parse(line: &[u8]) -> Option<Value> {
+    serde_json::from_slice(line).ok()
+}
+
+/// The directory of a session, from its first line.
+fn cwd_of(meta: &Value) -> Option<PathBuf> {
+    (meta.get("type")?.as_str()? == "meta").then_some(())?;
+    Some(meta.get("cwd")?.as_str()?.into())
+}
+
+impl Journal {
+    pub fn new(dir: Option<PathBuf>, id: SessionId, cwd: PathBuf) -> Self {
+        Self {
+            dir,
+            id,
+            cwd,
+            file: None,
+        }
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// Add an entry. The error is for the user, and comes once: nothing is written after.
+    pub fn add(&mut self, entry: &Entry) -> Result<(), String> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        let written = match &mut self.file {
+            Some(file) => write_line(file, &entry.to_json()),
+            None => create(dir, &self.id, &self.cwd).and_then(|mut file| {
+                write_line(&mut file, &entry.to_json())?;
+                self.file = Some(file);
+                Ok(())
+            }),
+        };
+        let Err(err) = written else {
+            return Ok(());
+        };
+        let why = format!(
+            "this session is no longer saved, cannot write to {}: {err}",
+            dir.display()
+        );
+        self.dir = None;
+        self.file = None;
+        Err(why)
+    }
+
+    /// Open a session to go on with it. The error is for the user.
+    pub fn load(dir: &Path, id: &SessionId) -> Result<Loaded, String> {
+        let path = path_of(dir, id).ok_or("this is no id of a session")?;
+        let failed = |err: io::Error| match err.kind() {
+            io::ErrorKind::NotFound => format!("there is no session {}", id.0),
+            _ => format!("cannot open {}: {err}", path.display()),
+        };
+        let mut options = OpenOptions::new();
+        let mut file = options
+            .read(true)
+            .append(true)
+            .open(&path)
+            .map_err(failed)?;
+        // This thread or program may be about to leave it.
+        let start = Instant::now();
+        while let Err(TryLockError::WouldBlock) = file.try_lock() {
+            if start.elapsed() > LEAVE {
+                return Err("another yach works in this session".into());
+            }
+            thread::sleep(TICK);
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(failed)?;
+        let mut lines = bytes.split(|b| *b == b'\n');
+        let meta = lines.next().and_then(parse);
+        let version = meta.as_ref().and_then(|meta| meta.get("version")?.as_u64());
+        if version.is_some_and(|version| version > VERSION) {
+            return Err("a newer yach wrote this session".into());
+        }
+        let cwd = meta.as_ref().and_then(cwd_of);
+        let cwd = cwd.ok_or(format!("{} is damaged", path.display()))?;
+        if bytes.last() != Some(&b'\n') {
+            // A crash cut the last line. What follows must not become part of it.
+            file.write_all(b"\n").map_err(failed)?;
+        }
+        Ok(Loaded {
+            // A line that cannot be read is left out: results without a call are not used,
+            // and a call without a result gets one.
+            entries: lines
+                .filter_map(|line| Entry::from_json(&parse(line)?))
+                .collect(),
+            journal: Self {
+                dir: Some(dir.into()),
+                id: id.clone(),
+                cwd,
+                file: Some(file),
+            },
+        })
+    }
+}
+
+fn write_line(file: &mut File, value: &Value) -> io::Result<()> {
+    // In one piece, so that a crash cuts at most this line.
+    file.write_all(format!("{value}\n").as_bytes())
+}
+
+fn create(dir: &Path, id: &SessionId, cwd: &Path) -> io::Result<File> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let path = path_of(dir, id).ok_or(io::ErrorKind::InvalidInput)?;
+    let mut options = OpenOptions::new();
+    let mut file = options
+        .append(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    // Some network file systems have no locks, that is no reason to lose the session.
+    let _ = file.try_lock();
+    let meta = json!({"type": "meta", "version": VERSION, "id": id.0,
+                      "cwd": cwd.to_string_lossy(), "created": utc(SystemTime::now())});
+    write_line(&mut file, &meta)?;
+    Ok(file)
+}
+
+/// The sessions of a directory, or all. The last one is first.
+pub fn list(dir: &Path, cwd: Option<&Path>) -> Vec<SessionSummary> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let id = path.file_stem().unwrap_or_default().to_string_lossy();
+        let is_ours = path.extension().is_some_and(|end| end == "jsonl");
+        let data = entry
+            .metadata()
+            .ok()
+            .filter(|data| data.is_file() && is_ours);
+        let Some(data) = data else {
+            continue;
+        };
+        let Some((session_cwd, title)) = head(&path) else {
+            continue;
+        };
+        if cwd.is_some_and(|cwd| cwd != session_cwd) {
+            continue;
+        }
+        let updated = data.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let summary = SessionSummary {
+            id: SessionId(id.into_owned()),
+            cwd: session_cwd,
+            title,
+            updated: Some(utc(updated)),
+        };
+        found.push((updated, summary));
+    }
+    found.sort_by(|(a, one), (b, other)| b.cmp(a).then_with(|| other.id.cmp(&one.id)));
+    found.into_iter().map(|(_, summary)| summary).collect()
+}
+
+/// The directory and the title.
+fn head(path: &Path) -> Option<(PathBuf, Option<String>)> {
+    let mut reader = BufReader::new(File::open(path).ok()?.take(HEAD));
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line).ok()?;
+    let cwd = cwd_of(&parse(&line)?)?;
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line).ok()?;
+    let title = match parse(&line).as_ref().and_then(Entry::from_json) {
+        Some(Entry::Prompt(text)) => Some(title(&text)),
+        _ => None,
+    };
+    Some((cwd, title))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::harness::tools::tests::Project;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn entries() -> Vec<Entry> {
+        let call = |id: &str| Call {
+            id: id.into(),
+            name: "shell".into(),
+            arguments: r#"{"command":"ä\n"}"#.into(),
+        };
+        let result = |id: &str| Entry::Result {
+            id: id.into(),
+            text: "x\ny \u{1f600}".into(),
+            failed: false,
+        };
+        vec![
+            Entry::Prompt("do\nit".into()),
+            Entry::Answer {
+                text: String::new(),
+                thoughts: "hm".into(),
+                field: Some("reasoning".into()),
+                calls: vec![call("a"), call("b")],
+                model: "m".into(),
+                used: Some(7),
+            },
+            result("a"),
+            result("b"),
+            Entry::Note("told".into()),
+            Entry::Answer {
+                text: "done".into(),
+                thoughts: String::new(),
+                field: None,
+                calls: Vec::new(),
+                model: "m".into(),
+                used: None,
+            },
+        ]
+    }
+
+    fn written(dir: &Path, cwd: &Path) -> SessionId {
+        let id = new_id();
+        let mut journal = Journal::new(Some(dir.into()), id.clone(), cwd.into());
+        entries()
+            .iter()
+            .for_each(|entry| journal.add(entry).unwrap());
+        id
+    }
+
+    #[test]
+    fn comes_back_as_it_was() {
+        let p = Project::new();
+        let dir = p.base.join("sessions");
+        let id = written(&dir, Path::new("/x"));
+        let Loaded {
+            mut journal,
+            entries: found,
+        } = Journal::load(&dir, &id).unwrap();
+        assert_eq!((found, journal.cwd()), (entries(), Path::new("/x")));
+        journal.add(&Entry::Prompt("more".into())).unwrap();
+        drop(journal);
+        assert_eq!(Journal::load(&dir, &id).unwrap().entries.len(), 7);
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            (mode(&dir), mode(&path_of(&dir, &id).unwrap())),
+            (0o700, 0o600)
+        );
+    }
+
+    /// H14: it loads after a crash at any byte, and goes on.
+    #[test]
+    fn a_crash_at_any_byte() {
+        let p = Project::new();
+        let dir = p.base.join("sessions");
+        let id = written(&dir, Path::new("/x"));
+        let path = path_of(&dir, &id).unwrap();
+        let whole = fs::read(&path).unwrap();
+        let first = whole.iter().position(|b| *b == b'\n').unwrap();
+        for end in 0..=whole.len() {
+            fs::write(&path, &whole[..end]).unwrap();
+            let loaded = Journal::load(&dir, &id);
+            if end < first {
+                assert!(loaded.unwrap_err().contains("is damaged"), "{end}");
+                continue;
+            }
+            let Loaded {
+                mut journal,
+                entries: found,
+            } = loaded.unwrap();
+            assert!(entries().starts_with(&found), "{end}: {found:?}");
+            // Every line that is whole counts.
+            let lines = whole[..end].iter().filter(|b| **b == b'\n').count();
+            assert!(found.len() + 1 >= lines, "{end}");
+            let more = Entry::Prompt("more".into());
+            journal.add(&more).unwrap();
+            drop(journal);
+            let again = Journal::load(&dir, &id).unwrap().entries;
+            assert_eq!(again, [found, vec![more]].concat(), "{end}");
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_opened() {
+        let p = Project::new();
+        let dir = p.base.join("sessions");
+        let id = written(&dir, Path::new("/x"));
+        let error = |id: &str| Journal::load(&dir, &SessionId(id.into())).unwrap_err();
+        fs::write(p.base.join("x.jsonl"), "{}").unwrap();
+        for bad in ["", "../x", "/etc/passwd", "a.b"] {
+            assert!(error(bad).contains("no id"), "{bad}");
+        }
+        assert!(error("nothing").contains("there is no session nothing"));
+        fs::write(dir.join("new.jsonl"), "{\"type\":\"meta\",\"version\":2}\n").unwrap();
+        assert!(error("new").contains("newer yach"));
+        fs::write(dir.join("bad.jsonl"), b"\xff\0\n{}\n[]\n").unwrap();
+        assert!(error("bad").contains("damaged"));
+        // Only one at a time, and it waits a moment for the other one.
+        let first = Journal::load(&dir, &id).unwrap();
+        let leaves = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(first);
+        });
+        let start = Instant::now();
+        assert!(Journal::load(&dir, &id).is_ok() && start.elapsed() > TICK);
+        leaves.join().unwrap();
+    }
+
+    #[test]
+    fn a_full_disk_is_no_end() {
+        let p = Project::new();
+        // A file where the directory should be.
+        let dir = p.base.join("sessions");
+        fs::write(&dir, "").unwrap();
+        let mut journal = Journal::new(Some(dir), new_id(), "/".into());
+        let error = journal.add(&Entry::Prompt("a".into())).unwrap_err();
+        assert!(error.contains("no longer saved"), "{error}");
+        assert_eq!(journal.add(&Entry::Prompt("b".into())), Ok(()), "said once");
+    }
+
+    #[test]
+    fn lists() {
+        let p = Project::new();
+        let dir = p.base.join("sessions");
+        assert_eq!(list(&dir, None), []);
+        let ids = ["/a", "/b", "/a"].map(|cwd| written(&dir, Path::new(cwd)));
+        fs::write(dir.join("bad.jsonl"), "no").unwrap();
+        fs::write(dir.join("other.txt"), "no").unwrap();
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
+        let first = File::options()
+            .append(true)
+            .open(path_of(&dir, &ids[2]).unwrap());
+        first.unwrap().set_modified(old).unwrap();
+        let of = |cwd: Option<&str>| {
+            let list = list(&dir, cwd.map(Path::new));
+            list.into_iter().map(|s| s.id).collect::<Vec<_>>()
+        };
+        assert_eq!(of(Some("/a")), [ids[0].clone(), ids[2].clone()]);
+        assert_eq!(of(None).len(), 3);
+        let last = list(&dir, None).pop().unwrap();
+        assert_eq!(last.title.as_deref(), Some("do"));
+        assert_eq!(last.updated.as_deref(), Some("1970-01-02T00:00:00Z"));
+        assert_eq!(title(&"ä".repeat(100)).chars().count(), MAX_TITLE + 1);
+    }
+}

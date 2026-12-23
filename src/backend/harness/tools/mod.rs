@@ -1,8 +1,11 @@
 //! What the model can do. A tool says what it would do, and the loop decides whether it
 //! may: a tool never asks.
 
+mod edit;
+mod files;
 mod read;
 mod shell;
+mod write;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +14,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::model::{Location, ToolKind};
+pub use self::files::Seen;
+use crate::model::{Diff, Location, ToolKind};
 
 /// The most lines and bytes of a result.
 pub const MAX_LINES: usize = 2000;
@@ -43,6 +47,7 @@ pub struct Place {
     pub outputs: Option<PathBuf>,
     /// Variables with keys, commands do not get them.
     pub hidden: Vec<String>,
+    pub seen: Seen,
 }
 
 pub struct Spec {
@@ -62,6 +67,9 @@ pub enum Need {
     Run,
     /// And what is wrong with the path.
     ReadOutside(String),
+    /// To change a file of the project.
+    Write,
+    WriteOutside(String),
 }
 
 /// What a call would do.
@@ -74,6 +82,8 @@ pub struct Intent {
     pub locations: Vec<Location>,
     /// What the user is shown: names and values.
     pub input: Vec<(String, String)>,
+    /// What will change in files.
+    pub edits: Vec<Diff>,
     /// The file, without links: what was allowed is what is opened.
     pub path: PathBuf,
 }
@@ -95,6 +105,15 @@ pub struct Output {
     pub is_stopped: bool,
 }
 
+impl Output {
+    fn text(text: String) -> Self {
+        Self {
+            text,
+            is_stopped: false,
+        }
+    }
+}
+
 /// Text for the model: what is wrong, and what to do about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolError(pub String);
@@ -102,7 +121,10 @@ pub struct ToolError(pub String);
 pub trait Tool: Send + Sync {
     fn spec(&self) -> &Spec;
 
-    /// What it would do. Changes nothing.
+    /// How to show a call without a look at the files: also one that is long gone.
+    fn view(&self, args: &Value, place: &Place) -> Intent;
+
+    /// What it would do as things are now. Changes nothing.
     fn plan(&self, args: &Value, place: &Place) -> Result<Intent, ToolError>;
 
     /// Do what was planned. Looks at `job.cancel` all the time.
@@ -111,9 +133,20 @@ pub trait Tool: Send + Sync {
 
 /// All tools, always in this order: the server keeps the start of a request.
 pub fn all() -> &'static [Box<dyn Tool>] {
-    static TOOLS: LazyLock<Vec<Box<dyn Tool>>> =
-        LazyLock::new(|| vec![Box::new(read::Read::new()), Box::new(shell::Shell::new())]);
+    static TOOLS: LazyLock<Vec<Box<dyn Tool>>> = LazyLock::new(|| {
+        vec![
+            Box::new(read::Read::new()),
+            Box::new(write::Write::new()),
+            Box::new(edit::Edit::new()),
+            Box::new(shell::Shell::new()),
+        ]
+    });
     &TOOLS
+}
+
+/// An argument that is a text. The schema was checked before.
+fn text_of<'a>(args: &'a Value, name: &str) -> &'a str {
+    args.get(name).and_then(Value::as_str).unwrap_or_default()
 }
 
 pub fn names() -> Vec<&'static str> {
@@ -154,6 +187,7 @@ pub mod tests {
                     cwd: base.join("project"),
                     outputs: Some(base.join("outputs")),
                     hidden: vec!["YACH_TEST_KEY".into()],
+                    seen: Seen::default(),
                 },
                 base,
             }

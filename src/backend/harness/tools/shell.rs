@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Intent, Job, MAX_BYTES, MAX_LINES, Need, Output, Place, Spec, TICK, Tool, ToolError};
+use super::{
+    Intent, Job, MAX_BYTES, MAX_LINES, Need, Output, Place, Spec, TICK, Tool, ToolError, text_of,
+};
 use crate::model::ToolKind;
 use crate::process::Process;
 
@@ -89,28 +91,32 @@ impl Tool for Shell {
         &self.0
     }
 
-    fn plan(&self, args: &Value, _: &Place) -> Result<Intent, ToolError> {
-        let command = args
-            .get("command")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+    fn view(&self, args: &Value, _: &Place) -> Intent {
+        let command = text_of(args, "command");
+        let mut input = vec![("command".to_string(), command.to_string())];
+        if let Some(seconds) = args.get("timeout").and_then(Value::as_u64) {
+            input.push(("timeout".into(), format!("{seconds} s")));
+        }
+        Intent {
+            title: command.into(),
+            input,
+            ..Intent::default()
+        }
+    }
+
+    fn plan(&self, args: &Value, place: &Place) -> Result<Intent, ToolError> {
+        let command = text_of(args, "command");
         if command.trim().is_empty() {
             return Err(ToolError("The command is empty.".into()));
         }
         if command.contains('\0') {
             return Err(ToolError("The command has a zero byte.".into()));
         }
-        let seconds = timeout(args)?;
-        let mut input = vec![("command".to_string(), command.to_string())];
-        if seconds != TIMEOUT {
-            input.push(("timeout".into(), format!("{seconds} s")));
-        }
+        timeout(args)?;
         Ok(Intent {
-            title: command.into(),
             need: Need::Run,
             exact: command.into(),
-            input,
-            ..Intent::default()
+            ..self.view(args, place)
         })
     }
 

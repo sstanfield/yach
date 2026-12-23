@@ -1,19 +1,22 @@
 //! A session: it takes prompts, asks the model, runs what it calls, and goes on until the
 //! model has nothing more to call.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use super::context::{Answered, Context};
+use serde_json::Value;
+
+use super::context::{Context, LOST};
 use super::model::Model;
 use super::model::chat::{self, Delta, Parser, RawCall, Reply};
 use super::model::http::{self, Piece};
 use super::permission::{self, Decision, Rules};
 use super::repair;
-use super::tools::{self, Cancel, Intent, Job, Place, TICK, Tool, ToolError};
+use super::session::{self, Call, Entry, Journal};
+use super::tools::{self, Cancel, Intent, Job, Output, Place, TICK, Tool, ToolError};
 use super::{Common, Prompt, Session};
 use crate::backend::Way;
 use crate::model::{
@@ -53,8 +56,8 @@ enum Failure {
     Final(String),
 }
 
-/// A call that is understood: the tool, its arguments, and what it would do.
-type Planned = (&'static dyn Tool, serde_json::Value, Intent);
+/// A call that is understood: the tool and its arguments.
+type Known = (&'static dyn Tool, Value);
 
 pub struct Turns {
     pub id: SessionId,
@@ -63,6 +66,7 @@ pub struct Turns {
     pub events: Sender<AgentEvent>,
     pub place: Place,
     pub context: Context,
+    pub journal: Journal,
     pub rules: Rules,
     pub next_message: u64,
     pub next_tool: u64,
@@ -74,6 +78,122 @@ impl Turns {
     pub fn send(&self, event: AgentEvent) {
         // Nobody listens any more: the turn is cancelled as well.
         let _ = self.events.send(event);
+    }
+
+    /// The model gets this, and the session keeps it.
+    fn record(&mut self, entry: &Entry, keep_thoughts: bool) {
+        self.context.add(entry, keep_thoughts);
+        if let Err(why) = self.journal.add(entry) {
+            self.send(AgentEvent::Warning(why));
+        }
+    }
+
+    fn user(&mut self, text: String) {
+        if self.context.is_empty() {
+            self.title(&text);
+        }
+        self.record(&Entry::Prompt(text), true);
+    }
+
+    fn note(&mut self, text: &str) {
+        self.record(&Entry::Note(text.into()), true);
+    }
+
+    fn title(&self, prompt: &str) {
+        self.send(AgentEvent::Title {
+            session: self.id.clone(),
+            title: Some(session::title(prompt)),
+        });
+    }
+
+    /// Take in what was said before, and show it.
+    pub fn replay(&mut self, entries: Vec<Entry>, keep_thoughts: bool) {
+        let mut tools = HashMap::new();
+        let mut used = None;
+        for entry in entries {
+            if let (Entry::Prompt(text), true) = (&entry, self.context.is_empty()) {
+                self.title(text);
+            }
+            self.context.add(&entry, keep_thoughts);
+            match entry {
+                Entry::Prompt(text) => self.text(Role::User, text),
+                // The user has not seen it then either.
+                Entry::Note(_) => {}
+                Entry::Answer {
+                    text,
+                    thoughts,
+                    calls,
+                    used: now,
+                    ..
+                } => {
+                    used = now.or(used);
+                    self.text(Role::Thought, thoughts);
+                    self.text(Role::Agent, text);
+                    for call in calls {
+                        let id = self.tool_id();
+                        let known = known(&call.name, &call.arguments);
+                        self.tool_event(&id, self.announced(&call.name, &call.arguments, &known));
+                        tools.insert(call.id, id);
+                    }
+                }
+                Entry::Result { id, text, failed } => {
+                    if let Some(id) = tools.remove(&id) {
+                        self.ended(&id, text, failed);
+                    }
+                }
+            }
+        }
+        for id in self.context.open().to_vec() {
+            let entry = Entry::Result {
+                id: id.clone(),
+                text: LOST.into(),
+                failed: true,
+            };
+            self.record(&entry, keep_thoughts);
+            if let Some(id) = tools.remove(&id) {
+                self.ended(&id, LOST.into(), true);
+            }
+        }
+        let model = self.common.models.get(self.session.settings().model);
+        self.usage(used, model.and_then(|model| model.context));
+    }
+
+    /// A message of its own.
+    fn text(&mut self, role: Role, text: String) {
+        self.next_message += 1;
+        if !text.is_empty() {
+            self.send(AgentEvent::Text {
+                session: self.id.clone(),
+                role,
+                message: Some(self.message()),
+                text,
+            });
+        }
+    }
+
+    fn message(&self) -> MessageId {
+        MessageId(format!("m{}", self.next_message))
+    }
+
+    fn tool_id(&mut self) -> ToolId {
+        self.next_tool += 1;
+        ToolId(format!("t{}", self.next_tool))
+    }
+
+    fn ended(&self, id: &ToolId, text: String, failed: bool) {
+        let status = if failed {
+            ToolStatus::Failed
+        } else {
+            ToolStatus::Completed
+        };
+        self.tool_event(
+            id,
+            ToolPatch {
+                status: Some(status),
+                content: Some(vec![ToolContent::Text(text)]),
+                ..ToolPatch::default()
+            },
+        );
     }
 
     /// Work until the session is closed.
@@ -90,7 +210,7 @@ impl Turns {
             });
             let mut tokens = Tokens::default();
             self.take(before);
-            self.context.user(&text);
+            self.user(text);
             let reason = loop {
                 let reason = self.turn(&cancel, &mut tokens);
                 // Prompts that came with the last answer go on in the same turn.
@@ -126,7 +246,7 @@ impl Turns {
 
     fn take(&mut self, steers: Vec<(SteerId, String)>) {
         for (id, text) in steers {
-            self.context.user(&text);
+            self.user(text);
             self.steered(id, Fate::Taken);
         }
     }
@@ -167,16 +287,16 @@ impl Turns {
                 self.usage(Some(count.read + count.written), model.context);
             }
             if reply.calls.is_empty() {
-                self.context.answer(&reply, &[], model.thoughts);
+                self.record(&entry(&reply, Vec::new(), model), model.thoughts);
                 if reply.is_cut() {
                     cut += 1;
                     if !reply.text.is_empty() || cut > MAX_CUT {
                         return StopReason::MaxTokens;
                     }
-                    self.context.user(CUT);
+                    self.note(CUT);
                 } else if !told_in_text && repair::is_call_in_text(&reply.text, &tools::names()) {
                     told_in_text = true;
-                    self.context.user(IN_TEXT);
+                    self.note(IN_TEXT);
                 } else if reply.finish.as_deref() == Some("content_filter") {
                     return StopReason::Refused;
                 } else {
@@ -188,8 +308,7 @@ impl Turns {
                 continue;
             }
             cut = 0;
-            let calls = self.calls(&reply, cancel, &mut last);
-            self.context.answer(&reply, &calls, model.thoughts);
+            self.calls(&reply, model, cancel, &mut last);
             if cancel.is_cancelled() {
                 return StopReason::Cancelled;
             }
@@ -270,7 +389,7 @@ impl Turns {
                     text: parser.text().into(),
                     ..Reply::default()
                 };
-                self.context.answer(&reply, &[], false);
+                self.record(&entry(&reply, Vec::new(), model), false);
                 return Err(Failure::Cancelled);
             }
             let piece = match answer.next(TICK) {
@@ -316,7 +435,7 @@ impl Turns {
             self.send(AgentEvent::Text {
                 session: self.id.clone(),
                 role,
-                message: Some(MessageId(format!("m{}", self.next_message))),
+                message: Some(self.message()),
                 text,
             });
         }
@@ -332,86 +451,102 @@ impl Turns {
         });
     }
 
+    /// How a call is shown first.
+    fn announced(
+        &self,
+        name: &str,
+        arguments: &str,
+        known: &Result<Known, ToolError>,
+    ) -> ToolPatch {
+        let patch = match known {
+            Ok((tool, args)) => details(tool.spec().kind, &tool.view(args, &self.place)),
+            Err(_) => ToolPatch {
+                title: Some(name.into()),
+                kind: Some(ToolKind::Other),
+                input: Some(vec![("arguments".into(), arguments.into())]),
+                ..ToolPatch::default()
+            },
+        };
+        ToolPatch {
+            status: Some(ToolStatus::Pending),
+            ..patch
+        }
+    }
+
     /// Run the calls of an answer, one after another. Each one gets a result.
-    fn calls(&mut self, reply: &Reply, cancel: &Cancel, last: &mut VecDeque<u64>) -> Vec<Answered> {
-        // First all of them are shown.
-        let calls: Vec<_> = reply
-            .calls
-            .iter()
-            .map(|call| {
-                self.next_tool += 1;
-                let id = ToolId(format!("t{}", self.next_tool));
-                let planned = if reply.is_cut() {
-                    let text = "Not run: your answer reached the limit of tokens, this call may \
-                                not be complete. Do it in smaller steps.";
-                    Err(ToolError(text.into()))
-                } else {
-                    plan(call, &self.place)
-                };
-                self.tool_event(&id, announced(call, &planned));
-                (call, id, planned)
-            })
-            .collect();
-        let mut answered = Vec::new();
-        for (call, id, planned) in calls {
-            let (name, arguments) = match &planned {
-                Ok((tool, args, _)) => (tool.spec().name.to_string(), args.to_string()),
-                Err(_) => (call.name.clone(), valid(&call.arguments)),
+    fn calls(&mut self, reply: &Reply, model: &Model, cancel: &Cancel, last: &mut VecDeque<u64>) {
+        let mut calls = Vec::new();
+        for RawCall {
+            id,
+            name,
+            arguments,
+        } in &reply.calls
+        {
+            let known = if reply.is_cut() {
+                let text = "Not run: your answer reached the limit of tokens, this call may not \
+                            be complete. Do it in smaller steps.";
+                Err(ToolError(text.into()))
+            } else {
+                known(name, arguments)
             };
-            let (status, mut result) = self.call(&id, planned, cancel);
-            self.tool_event(
-                &id,
-                ToolPatch {
-                    status: Some(status),
-                    content: Some(vec![ToolContent::Text(result.clone())]),
-                    ..ToolPatch::default()
-                },
-            );
+            let tool = self.tool_id();
+            // All of them are shown before the first one runs.
+            self.tool_event(&tool, self.announced(name, arguments, &known));
+            let (name, arguments) = match &known {
+                Ok((tool, args)) => (tool.spec().name.to_string(), args.to_string()),
+                Err(_) => (name.clone(), valid(arguments)),
+            };
+            let call = Call {
+                id: self.context.call_id(id),
+                name,
+                arguments,
+            };
+            calls.push((call, tool, known));
+        }
+        let list = calls.iter().map(|(call, ..)| call.clone()).collect();
+        self.record(&entry(reply, list, model), model.thoughts);
+        for (call, id, known) in calls {
+            let (failed, mut text) = match self.call(&id, known, cancel) {
+                Ok(Output { text, is_stopped }) => (is_stopped, text),
+                Err(ToolError(text)) => (true, text),
+            };
+            self.ended(&id, text.clone(), failed);
             let mut hasher = DefaultHasher::new();
-            (&name, &arguments, &result).hash(&mut hasher);
+            (&call.name, &call.arguments, &text).hash(&mut hasher);
             let hash = hasher.finish();
             last.push_back(hash);
             if last.len() > LAST_CALLS {
                 last.pop_front();
             }
             if same(last, &hash) >= SAME_TOLD {
-                result.push_str(&format!("\n{LOOP}"));
+                text.push_str(&format!("\n{LOOP}"));
             }
-            answered.push(Answered {
-                id: self.context.call_id(&call.id),
-                name,
-                arguments,
-                result,
-            });
+            let id = call.id;
+            self.record(&Entry::Result { id, text, failed }, true);
         }
-        answered
     }
 
-    /// Ask if needed, and run it. The status and the result.
+    /// Ask if needed, and run it.
     fn call(
         &mut self,
         id: &ToolId,
-        planned: Result<Planned, ToolError>,
+        known: Result<Known, ToolError>,
         cancel: &Cancel,
-    ) -> (ToolStatus, String) {
-        let failed = |text: String| (ToolStatus::Failed, text);
-        let (tool, args, intent) = match planned {
-            Ok(planned) => planned,
-            Err(ToolError(text)) => return failed(text),
-        };
+    ) -> Result<Output, ToolError> {
+        let (tool, args) = known?;
+        let stopped = || ToolError("Not run: the user stopped the turn.".into());
         if cancel.is_cancelled() {
-            return failed("Not run: the user stopped the turn.".into());
+            return Err(stopped());
         }
-        let name = tool.spec().name;
+        // Only now: the calls before it may have changed what it does.
+        let intent = tool.plan(&args, &self.place)?;
+        let details = details(tool.spec().kind, &intent);
         // The mode as it is now, the user may have changed it a moment ago.
-        match self
-            .rules
-            .decide(self.session.settings().mode, name, &intent)
-        {
-            Decision::Run => {}
-            Decision::Refuse(why) => return failed(why),
+        match self.rules.decide(self.session.settings().mode, &intent) {
+            Decision::Run => self.tool_event(id, details),
+            Decision::Refuse(why) => return Err(ToolError(why)),
             Decision::Ask => {
-                let options = permission::options(name, &intent);
+                let options = permission::options(&intent);
                 let ids = options.iter().map(|option| option.id.clone()).collect();
                 let request = self.common.next_permission();
                 self.session.open(request, ids);
@@ -420,16 +555,17 @@ impl Turns {
                     request,
                     ask: Box::new(PermissionAsk {
                         tool: id.clone(),
-                        details: details(tool.spec().kind, &intent),
+                        details,
                         options,
                     }),
                 });
                 let answer = self.session.wait_for_answer(cancel);
                 if cancel.is_cancelled() {
-                    return failed("Not run: the user stopped the turn.".into());
+                    return Err(stopped());
                 }
-                if !self.rules.answer(answer.as_deref(), name, &intent) {
-                    return failed("The user did not allow this. It did not run.".into());
+                if !self.rules.answer(answer.as_deref(), &intent) {
+                    let text = "The user did not allow this. It did not run.";
+                    return Err(ToolError(text.into()));
                 }
             }
         }
@@ -454,11 +590,19 @@ impl Turns {
             place: &self.place,
             live: &live,
         };
-        match tool.run(&args, &intent, &job) {
-            Ok(output) if output.is_stopped => failed(output.text),
-            Ok(output) => (ToolStatus::Completed, output.text),
-            Err(ToolError(text)) => failed(text),
-        }
+        tool.run(&args, &intent, &job)
+    }
+}
+
+/// What a session keeps of an answer.
+fn entry(reply: &Reply, calls: Vec<Call>, model: &Model) -> Entry {
+    Entry::Answer {
+        text: reply.text.clone(),
+        thoughts: reply.thoughts.clone(),
+        field: reply.thoughts_field.map(str::to_string),
+        calls,
+        model: model.name.clone(),
+        used: reply.count.map(|count| count.read + count.written),
     }
 }
 
@@ -489,23 +633,22 @@ fn refused(model: &Model, status: u16, later: Option<Duration>, body: &[u8]) -> 
     }
 }
 
-/// Find the tool, repair the arguments, and see what it would do.
-fn plan(call: &RawCall, place: &Place) -> Result<Planned, ToolError> {
+/// Find the tool, and repair the arguments.
+fn known(name: &str, arguments: &str) -> Result<Known, ToolError> {
     let names = tools::names();
-    let name = repair::tool_name(&call.name, &names);
-    let tool = name.and_then(|name| tools::all().iter().find(|tool| tool.spec().name == name));
+    let known = repair::tool_name(name, &names);
+    let tool = known.and_then(|name| tools::all().iter().find(|tool| tool.spec().name == name));
     let tool = tool.ok_or_else(|| {
         let names = names.join(", ");
-        ToolError(format!("There is no tool {:?}, only: {names}.", call.name))
+        ToolError(format!("There is no tool {name:?}, only: {names}."))
     })?;
-    let args = repair::arguments(&call.arguments, &tool.spec().input).map_err(ToolError)?;
-    let intent = tool.plan(&args, place)?;
-    Ok((tool.as_ref(), args, intent))
+    let args = repair::arguments(arguments, &tool.spec().input).map_err(ToolError)?;
+    Ok((tool.as_ref(), args))
 }
 
 /// Arguments that could not be used, in a form that servers accept.
 fn valid(arguments: &str) -> String {
-    match serde_json::from_str::<serde_json::Value>(arguments) {
+    match serde_json::from_str::<Value>(arguments) {
         Ok(value) if value.is_object() => arguments.into(),
         _ => "{}".into(),
     }
@@ -517,23 +660,7 @@ fn details(kind: ToolKind, intent: &Intent) -> ToolPatch {
         kind: Some(kind),
         locations: Some(intent.locations.clone()),
         input: Some(intent.input.clone()),
+        edits: Some(intent.edits.clone()),
         ..ToolPatch::default()
-    }
-}
-
-/// How a call is shown first.
-fn announced(call: &RawCall, planned: &Result<Planned, ToolError>) -> ToolPatch {
-    let patch = match planned {
-        Ok((tool, _, intent)) => details(tool.spec().kind, intent),
-        Err(_) => ToolPatch {
-            title: Some(call.name.clone()),
-            kind: Some(ToolKind::Other),
-            input: Some(vec![("arguments".into(), call.arguments.clone())]),
-            ..ToolPatch::default()
-        },
-    };
-    ToolPatch {
-        status: Some(ToolStatus::Pending),
-        ..patch
     }
 }
