@@ -634,7 +634,7 @@ and pins the exact commits.
 TLS is not something to write ourselves. That will be the largest dependency
 decision in the project. It can wait: a first built-in harness can talk to a
 local model server over plain HTTP using `std::net`. The decision is
-`rustls`; its crypto provider is open, see [HARNESS.md](HARNESS.md), section 8.
+`rustls` as an optional feature, see [HARNESS.md](HARNESS.md), section 8.
 
 Rules for adding a dependency are in `AGENTS.md`.
 

@@ -121,8 +121,8 @@ There are three schools:
   block the network. It asks when a command needs more than that.
 
 A program that asks for everything trains people to say yes. A parser of shell commands is
-a security border made of string matching. **A sandbox plus asking for what leaves it is
-the better design**, and it is small on macOS (section 9).
+a security border made of string matching. **A sandbox is the better protection**, and
+programs for it exist (4.5).
 
 ## 3. Tools
 
@@ -136,7 +136,7 @@ harnesses (`bash`, `read_file`, `str_replace`) are mapped.
 | `read` | `path`, `offset?`, `limit?` | Text from that line. The list of names for a directory. | read | free in the project, ask outside and for `.env` |
 | `write` | `path`, `content` | "Created src/a.rs (12 lines)" | edit | ask, or free in mode `edit` |
 | `edit` | `path`, `edits: [{old, new}]`, all or none | "Changed 2 places in src/a.rs, lines 10 and 40" | edit | as `write` |
-| `shell` | `command`, `timeout?` (seconds) | Output of both streams in order, exit code | execute | ask, or free in the sandbox |
+| `shell` | `command`, `timeout?` (seconds) | Output of both streams in order, exit code | execute | ask, or free in mode `auto` |
 
 Rules:
 
@@ -202,6 +202,7 @@ prompt -> context -> model stream -> text and thought events
 - **Every call gets a result**, also when cancelled, refused or lost in a crash. Model
   servers refuse a history in which one is missing.
 - A turn stops after 100 steps, and sooner in a loop (same call and result 5 times in 10).
+  Section 4.6 has what happens then.
 - What an answer that was cut off has in it as calls is not run.
 
 ### 4.2 The model
@@ -248,29 +249,79 @@ command or a path is never repaired.**
 
 ### 4.5 Permissions and sandbox
 
-Four modes, offered as a `SessionOption` of the category `mode`, which the status line shows
-and changes already:
+The sandbox is what protects. The modes only say how often yach asks. They are offered as a
+`SessionOption` of the category `mode`, which the status line shows and changes already:
 
 | Mode | read, search | write, edit | shell |
 |---|---|---|---|
-| `plan` | free | refused | in the sandbox, nothing can be written |
+| `plan` | free | refused | ask |
 | `ask` (default) | free | ask | ask |
-| `edit` | free | free in the project | free in the sandbox, ask to leave it |
-| `all` | free | free | free, no sandbox. Said clearly on the screen. |
+| `edit` | free | free in the project | ask |
+| `auto` | free | free in the project | free. **Never asks anything.** |
 
-- "Free" is for paths in the project, after links and `..` are resolved.
-- `.git` and yach's own files cannot be written by tools in mode `edit`: a hook in `.git`
-  runs code later, outside of any sandbox. So a commit asks.
-- "Always" is for a session, and for the first words of a command: `cargo test`, not `cargo`.
-  It is never offered for a command with `;`, `|`, `&`, `$(`, `` ` ``, `>` or a new line.
-- Without a sandbox (Linux before Landlock is there) mode `edit` asks for every command.
+- **`auto` never waits for the user.** What another mode would ask about in `read`, `write` or
+  `edit` is refused, with a reason the model can use. Without a sandbox it is allowed too, and
+  the status line says so.
+- Our own tools check paths, after links and `..` are resolved: the project, and more
+  directories from the configuration. `.git` is not written by them. They run inside of yach
+  and not in the sandbox, so this check is what limits them.
+- **No lists of commands.** "Always" is for the session, and covers either exactly this
+  command or the whole tool.
 - **Project files that run something** (commands, MCP servers) load only after the user has
   trusted the directory. `AGENTS.md` loads always, as in all of them.
 
-This is a border against accidents. It limits a model that is misled by a text in a file, but
-reading is not limited, so with the network allowed it can still send files away.
+**The sandbox is a program that exists already**, put in front of each command:
 
-### 4.6 Sessions
+```json
+"sandbox": ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--bind", "{project}", "{project}", "--unshare-net", "--"]
+```
+
+This one shows the form and was not tried. It leaves everything readable, secrets too.
+
+`{project}` is replaced, and `sh -c <command>` follows. Commands from the configuration and
+MCP servers over stdio get it too, unless their entry says no. yach knows nothing about the
+program. If it does not start, the command fails: it never runs without it. **The network is
+a matter of the sandbox**, so there is no setting for it in yach, but examples with and
+without it.
+
+A document `docs/SANDBOX.md` comes with step 3. Each example in it is tried on its system
+with the same script: writing in and outside of the project, reading a secret, the network,
+a build. Candidates, from their own pages on 2026-12-23, only the first one tried here:
+
+| | System | How | For us |
+|---|---|---|---|
+| `sandbox-exec` | macOS | Seatbelt | Nothing to install. We write a profile of some lines. |
+| [bubblewrap](https://github.com/containers/bubblewrap) | Linux | namespaces | In all distributions, used by Flatpak. What is not mounted cannot be seen. Network on or off. Ubuntu 24.04 may need an AppArmor profile. |
+| [landrun](https://github.com/Zouuup/landrun) | Linux | Landlock | A plain prefix, no root. Network by port. For where namespaces are not allowed. |
+| [agent-safehouse](https://github.com/eugene1g/agent-safehouse) | macOS | Seatbelt | Made for agents, with profiles that are kept up to date. |
+| [nono](https://github.com/nolabs-ai/nono) | both | not said | Prefix with profiles, can filter by host. Before 1.0. |
+| [ai-jail](https://github.com/akitaonrails/ai-jail) | both | the first two, and Landlock | Can filter by host. Made for a whole agent. |
+| [sandvault](https://github.com/webcoyote/sandvault) | macOS, Apple silicon | another user, and Seatbelt | The separate Unix user, ready made. Needs an administrator once. |
+| [sandbox-runtime](https://github.com/anthropics/sandbox-runtime) | both | the first two | Can filter by host. Needs Node. |
+
+The other way is to start all of yach in one of them. This works today, with goose as well,
+but the network cannot be off then, since the model is reached through it.
+
+### 4.6 Keeping at it
+
+Work should go on without the user as far as it can. In every mode:
+
+- A server that is away or busy: try again with growing pauses, for up to an hour.
+- A full context: compact and go on.
+- A loop: first tell the model, stop only if it goes on.
+
+Only in `auto`, since the user is not there:
+
+- If the model ends its turn with open points in its plan, it is told to go on. If it ends
+  with a question, it is told to decide and to note what it assumed.
+- After 3 such reminders in a row without a call to a tool, the turn ends.
+- A limit for time and one for steps can be set. The 100 steps of 4.1 do not count here.
+
+No separate mode for the night, then. **Later, an idea: `/until <command>`.** The work goes
+on until this command succeeds, for example `cargo test`. That is a better end than the word
+of the model.
+
+### 4.7 Sessions
 
 One file for each session with one JSON object on a line, only ever appended to: `meta`,
 `message`, `call`, `result`, `summary`. A line that is cut off by a crash is ignored, and a
@@ -373,14 +424,13 @@ backend/
     repair.rs     bad calls
     prompt.md     the instructions
     model/
-      http.rs     request and stream, over TCP or rustls
+      http.rs     HTTP/1.1 and its stream, over TCP, rustls or curl
       chat.rs     OpenAI chat completions
     tools/
       mod.rs      Tool, registry, limits
       read.rs write.rs edit.rs shell.rs search.rs plan.rs
       command.rs  from the configuration
       mcp.rs      MCP servers
-sandbox.rs        the profile for Seatbelt, later Landlock through sys.rs
 ```
 
 `harness` does not know `acp`, and the other way round. `tests/architecture.rs` checks this.
@@ -403,14 +453,15 @@ tools to the local server, raw stream recorded as a fixture. Exit: we know how o
 thoughts, calls and usage, and what Qwen gets wrong. *Everything after this depends on it.*
 
 **Step 1. Loop, `read` and `shell`.** `http.rs`, `chat.rs`, loop, repair, limits, modes `ask` and
-`all`, `AGENTS.md`. Started with `yach --agent yach`. Exit: contract tests pass with a
+`auto`, `AGENTS.md`. Started with `yach --agent yach`. Exit: contract tests pass with a
 scripted model server. A question about this repository is answered with the local model.
 
 **Step 2. `write` and `edit`, sessions.** Exit: a small bug in a scratch copy of yach is fixed and
 tested by the local model. Killed in the middle, the session loads and goes on.
 
-**Step 3. Sandbox and modes** for macOS: `plan` and `edit`. Exit: `cargo test` runs without a
-question, and cannot write outside of the project.
+**Step 3. Sandbox and modes.** The prefix, `plan`, `edit` and `auto`, `docs/SANDBOX.md` with
+examples for macOS and Linux. Exit: in `auto` with the example for macOS, `cargo test` runs
+without a question, and nothing is written outside of the project.
 
 **Step 4. Context.** Compaction, `/compact`, loop detection. Exit: a task that needs three times
 the window ends well. *From here it can be used for daily work.*
@@ -420,7 +471,7 @@ the window ends well. *From here it can be used for daily work.*
 **Step 6. MCP** over stdio, both versions. Exit: works with a server of each version, and with
 one that hangs, floods or dies.
 
-**Step 7. Layer 2, second half:** background commands, `ask`, images, `agent`, Landlock. Each on
+**Step 7. Layer 2, second half:** background commands, `ask`, images, `agent`. Each on
 its own, when missed in daily use.
 
 ### Requirements
@@ -431,7 +482,7 @@ its own, when missed in daily use.
 | H2 | Every call in the history has exactly one result, whatever happens. | random test: cancel, crash, refusal and bad calls at every step |
 | H3 | Cancel ends the turn within 1 s, and no process of a command is left. | test with a command that ignores `SIGTERM` |
 | H4 | A tool that needs permission does nothing before the answer. Not by a repair, a link, `..`, or a second call in the same step. | tests for each |
-| H5 | In the sandbox nothing is written outside of the project and the temporary directory, and `.git` stays as it is. | test on macOS that tries 10 ways |
+| H5 | With a sandbox set, no command runs outside of it, also when it is missing or fails. Every example in `SANDBOX.md` does what it says. | test with a prefix that records, one that fails, and one that is missing; the script on macOS and Linux |
 | H6 | `edit` changes nothing but the places it names: line ends, BOM, mode and the last newline stay. | random test against a simple reference |
 | H7 | A file that changed after it was read is not overwritten. | test |
 | H8 | Any bytes from the model or a tool give an error for the model or the user, never a panic or endless memory. | random bytes at the stream, the arguments and the output |
@@ -441,19 +492,25 @@ its own, when missed in daily use.
 | H12 | Tools and instructions of layer 1 are at most 1,500 tokens (estimated as bytes / 4). | test |
 | H13 | A project that is not trusted starts nothing by itself. | test |
 | H14 | A session loads after a crash at any byte of its file. | test that cuts the file at every byte |
+| H15 | In `auto` nothing waits for the user. | test: everything that asks in `ask` |
+| H16 | yach builds and reaches a hosted server without the feature `tls`. | build and contract test in CI with and without |
 
 ## 8. Decisions
 
 | | Question | State |
 |---|---|---|
-| 1 | HTTPS for hosted models | **Decided: built in, with `rustls`,** only Rust and no system libraries. HTTP/1.1 by hand on top. `curl` is only for the model's own use in the shell. **Open: the crypto provider**, below. |
+| 1 | HTTPS for hosted models | **Decided: `rustls` with `graviola`,** as the feature `tls`, on by default. Without it, yach runs `curl` for `https` addresses. |
 | 2 | Local server | **Decided: the same client** over plain TCP |
 | 3 | Search in layer 2 | **Decided: run `rg`**, else `git grep` |
-| 4 | Sandbox | **Open.** Mostly the user's own matter, as in pi, with something simple that comes with yach. |
-| 5 | Default mode | **Decided: `ask` at first.** The aim is a harness that can run overnight without questions, inside a sandbox. No lists of allowed and refused commands as strings. Simple checks in our own `read`, `write` and `edit` are fine. Section 4.5 has to follow decision 4. |
+| 4 | Sandbox | **Decided: programs that exist,** as a prefix that the user sets, with examples that were tried. No setuid program and no sandbox of our own. The network is part of it. |
+| 5 | Default mode | **Decided: `ask` at first.** The aim is to work on without questions, inside a sandbox, and no lists of commands. **Proposed:** the modes in 4.5 and the rules in 4.6. |
 | 6 | Order | **Decided: steps 0 to 4 before MCP** |
 
-`rustls` leaves the cryptography to a provider:
+**One HTTP client, three ways to connect.** Plain TCP, `rustls`, or `curl -i --raw --http1.1`,
+which gives the answer as it came, with headers and chunks. The same code reads all three, so
+`curl` is a way to connect and not a second client. It gets the key and the body on stdin.
+
+`rustls` leaves the cryptography to a provider. `graviola` was chosen from these:
 
 | Provider | Crates, with build | C files | Notes |
 |---|---|---|---|
@@ -473,13 +530,13 @@ On macOS 15, on 2026-12-22 and 23, by hand and once. These are not tests.
 **`rustls` with `graviola`.** A program of 25 lines got answers over TLS 1.3 from four hosts,
 three of them model APIs. It refused an expired, a wrong and a self-signed certificate.
 
-**`curl` as the client**, not chosen. Against a small server that sends an event every 0.3 s:
+**`curl` as a way to connect**, against a small server that sends an event every 0.3 s:
 
-- With `-N` each event arrived when it was sent. A request of 300 kB was no problem.
-- The key was given on stdin as a configuration (`-K -`) and was not in the list of
-  processes. The body was in a file, which has to have mode 0600 and be removed.
-- `-w` gives the status at the end. `--fail-with-body` should give the text of an error.
-- Not tried: an answer with an error, a hosted server, a slow or broken connection, stopping in the middle.
+- With `-N -i --raw --http1.1` the headers and chunks came as they were sent, each in time.
+- The key and a body of 5 MB went through stdin as a configuration (`-K -`). Neither was in
+  the list of processes or in a file.
+- An answer 404 came with its text. A refused connection gave code 7 and a message.
+- Not tried: a hosted server, a slow connection, stopping in the middle.
 
 **`sandbox-exec`** with a profile of one line, which allows everything but the network and
 writing outside of the project and the temporary directories:

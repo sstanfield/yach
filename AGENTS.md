@@ -21,7 +21,9 @@ changing structure or behavior; it has the requirements and their ids.
 
 ## Dependencies
 
-Approved: `sl-liner`, `sl-console`, `serde_json`, `unicode-width`, `libc`.
+Approved: `sl-liner`, `sl-console`, `serde_json`, `unicode-width`, `libc`. For the built-in
+harness: `rustls`, `rustls-graviola`, `webpki-roots`, only behind the feature `tls` (on by
+default). yach must build and work without it.
 
 Add an approved one to `Cargo.toml` when something first uses it. Do not add
 another, dev-dependencies included, without the owner's approval. To
