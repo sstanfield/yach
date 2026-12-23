@@ -1,8 +1,8 @@
 //! An agent that runs as a child process and speaks ACP.
 //!
 //! Threads: a reader for stdout, a writer for stdin, one that drains stderr, one
-//! that waits for the process to exit, and a supervisor that stops it. Only the
-//! reader, the writer and the supervisor send events. The thread that calls
+//! that waits for the process to exit, and a supervisor that stops it. All but the
+//! one that waits send events. The thread that calls
 //! [`Backend::submit`] never waits for any of them.
 
 mod connection;
@@ -46,6 +46,17 @@ const STDERR_LINES: usize = 20;
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// Which way a message went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    ToAgent,
+    FromAgent,
+}
+
+/// Sees every message, for a protocol log. Called from the threads that read and
+/// write.
+pub type Tap = Arc<dyn Fn(Way, &[u8]) + Send + Sync>;
 
 /// Something for the writer thread.
 enum Outgoing {
@@ -121,6 +132,16 @@ pub struct AcpBackend {
 impl AcpBackend {
     /// Start command, the program and its arguments, in the directory cwd.
     pub fn start(command: &[String], cwd: &Path, sink: EventSink) -> io::Result<Self> {
+        Self::start_with_tap(command, cwd, sink, None)
+    }
+
+    /// As [`AcpBackend::start`], and show all messages to tap.
+    pub fn start_with_tap(
+        command: &[String],
+        cwd: &Path,
+        sink: EventSink,
+        tap: Option<Tap>,
+    ) -> io::Result<Self> {
         let (process, pipes) = Process::start(command, cwd)?;
         let Pipes {
             stdin,
@@ -152,15 +173,17 @@ impl AcpBackend {
             let _ = exited.send(Control::Exited);
         });
         let writer_events = Arc::clone(&events);
-        thread::spawn(move || write(stdin, &to_write, &writer_events));
+        let writer_tap = tap.clone();
+        thread::spawn(move || write(stdin, &to_write, &writer_events, writer_tap.as_ref()));
         let (errors, held) = (Arc::clone(&last_errors), ended_tx.clone());
+        let stderr_events = Arc::clone(&events);
         thread::spawn(move || {
-            drain(stderr, &errors);
+            drain(stderr, &errors, &stderr_events);
             drop(held);
         });
         let reader = (Arc::clone(&shared), Arc::clone(&events), control.clone());
         thread::spawn(move || {
-            read(stdout, &reader.0, &reader.1);
+            read(stdout, &reader.0, &reader.1, tap.as_ref());
             let _ = reader.2.send(Control::OutputEnded);
             drop(ended_tx);
         });
@@ -224,10 +247,13 @@ impl Drop for AcpBackend {
 
 /// The writer thread. It ends, and closes the agent's stdin, when the queue is
 /// closed and empty or the agent is gone.
-fn write(mut stdin: ChildStdin, to_write: &Receiver<Outgoing>, events: &Events) {
+fn write(mut stdin: ChildStdin, to_write: &Receiver<Outgoing>, events: &Events, tap: Option<&Tap>) {
     for item in to_write {
         match item {
             Outgoing::Line(line) => {
+                if let Some(tap) = tap {
+                    tap(Way::ToAgent, &line);
+                }
                 if stdin.write_all(&line).is_err() {
                     return;
                 }
@@ -238,7 +264,7 @@ fn write(mut stdin: ChildStdin, to_write: &Receiver<Outgoing>, events: &Events) 
 }
 
 /// The reader thread.
-fn read(stdout: ChildStdout, shared: &Mutex<Shared>, events: &Events) {
+fn read(stdout: ChildStdout, shared: &Mutex<Shared>, events: &Events, tap: Option<&Tap>) {
     let mut reader = BufReader::with_capacity(64 * 1024, stdout);
     let mut line = Vec::new();
     loop {
@@ -246,6 +272,9 @@ fn read(stdout: ChildStdout, shared: &Mutex<Shared>, events: &Events) {
         let is_last = matches!(end, Ok(LineEnd::Eof));
         let (sent, fail) = match end {
             Ok(LineEnd::Line | LineEnd::Eof) => {
+                if let Some(tap) = tap.filter(|_| !line.is_empty()) {
+                    tap(Way::FromAgent, &line);
+                }
                 let mut shared = lock(shared);
                 let Output {
                     lines,
@@ -281,16 +310,20 @@ fn read(stdout: ChildStdout, shared: &Mutex<Shared>, events: &Events) {
 }
 
 /// The thread that reads stderr.
-fn drain(stderr: ChildStderr, last: &Mutex<VecDeque<String>>) {
+fn drain(stderr: ChildStderr, last: &Mutex<VecDeque<String>>, events: &Events) {
     let mut reader = BufReader::new(stderr);
     let mut line = Vec::new();
     while let Ok(end) = rpc::read_line(&mut reader, &mut line, STDERR_LINE) {
         if !line.is_empty() {
-            let mut last = lock(last);
-            if last.len() == STDERR_LINES {
-                last.pop_front();
+            let line = String::from_utf8_lossy(&line).into_owned();
+            {
+                let mut last = lock(last);
+                if last.len() == STDERR_LINES {
+                    last.pop_front();
+                }
+                last.push_back(line.clone());
             }
-            last.push_back(String::from_utf8_lossy(&line).into_owned());
+            events.send(AgentEvent::Log(format!("stderr: {line}")));
         }
         if end == LineEnd::Eof {
             break;

@@ -238,6 +238,19 @@ fn live_output(value: &Value) -> Option<String> {
     Some(chunks.iter().filter_map(|c| string(c, "output")).collect())
 }
 
+/// goose sends no kind, but the names of its own tools.
+fn goose_kind(value: &Value) -> Option<ToolKind> {
+    let tool = value.pointer("/_meta/goose/toolCall")?;
+    if tool.get("extensionName").and_then(Value::as_str) != Some("developer") {
+        return None;
+    }
+    match tool.get("toolName").and_then(Value::as_str)? {
+        "edit" | "write" => Some(ToolKind::Edit),
+        "shell" => Some(ToolKind::Execute),
+        _ => None,
+    }
+}
+
 fn tool_patch(value: &Value) -> ToolPatch {
     let locations = optional_list(value, "locations").map(|all| {
         let location = |l: &Value| {
@@ -248,14 +261,26 @@ fn tool_patch(value: &Value) -> ToolPatch {
         };
         all.iter().filter_map(location).collect()
     });
+    let input = tool_input(value);
+    let kind = string(value, "kind").as_deref().map(tool_kind);
+    let kind = kind.or_else(|| goose_kind(value));
+    // goose names the file of an edit only in the arguments, until it is done.
+    let locations = locations.or_else(|| {
+        let input = input.as_ref().filter(|_| kind == Some(ToolKind::Edit))?;
+        let (_, path) = input.iter().find(|(name, _)| name == "path")?;
+        Some(vec![Location {
+            path: path.clone(),
+            line: None,
+        }])
+    });
     ToolPatch {
         title: string(value, "title"),
-        kind: string(value, "kind").as_deref().map(tool_kind),
+        kind,
         status: string(value, "status").as_deref().and_then(tool_status),
         content: optional_list(value, "content").map(|c| c.iter().map(tool_content).collect()),
         live_output: live_output(value),
         locations,
-        input: tool_input(value),
+        input,
     }
 }
 
@@ -394,6 +419,28 @@ mod tests {
 
     fn decode(value: Value) -> Update {
         update(SessionId("s".into()), &value)
+    }
+
+    #[test]
+    fn edits_by_goose() {
+        let call = |name: &str, extension: &str| {
+            tool(
+                json!({"sessionUpdate": "tool_call", "toolCallId": "1", "title": "x",
+                "rawInput": {"path": "a.rs", "after": "b"},
+                "_meta": {"goose": {"toolCall":
+                    {"toolName": name, "extensionName": extension}}}}),
+            )
+        };
+        let edit = call("edit", "developer");
+        assert_eq!(edit.kind, Some(ToolKind::Edit));
+        assert_eq!(edit.locations.unwrap()[0].path, "a.rs");
+        let shell = call("shell", "developer");
+        assert_eq!(
+            (shell.kind, shell.locations),
+            (Some(ToolKind::Execute), None)
+        );
+        // Other extensions can have an edit that is something else.
+        assert_eq!(call("edit", "calendar").kind, None);
     }
 
     fn tool(value: Value) -> ToolPatch {
