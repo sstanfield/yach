@@ -374,9 +374,11 @@ restored, and the slowest frame took 3 ms. Rules that came out of the tests:
 - **Read input with a 100 ms timeout and join the input thread before leaving raw
   mode.** sl-console needs the input lock to change modes, and `RawTerminal`
   ignores the failure on drop, which would leave the terminal raw.
-- **Call `set_escape_timeout(50 ms)`.** Without it, mouse sequences split in
-  transit are read as typed text: 406 stray keys from 3,000 events in a test.
-  With it, none.
+- **Call `set_escape_timeout`.** Without it, mouse sequences split in transit are
+  read as typed text: 406 stray keys from 3,000 events in a test. With it the bytes
+  after `ESC [` may take 500 ms each. After an Esc that comes alone we wait 150 ms,
+  and so does the Esc key; 50 ms was too short on a busy machine. With the kitty
+  protocol the key is a sequence too, so no key waits and we allow 500 ms.
 
 ### Mouse
 
@@ -678,7 +680,7 @@ Rules for adding a dependency are in `AGENTS.md`.
 |---|---|---|
 | M1 | Copied text is exactly the source text: wrapped lines joined, no marks or padding, wide characters and combining marks whole. | unit tests; tmux test through OSC 52 |
 | M2 | Every mouse action has a keyboard equivalent. | review against the tables, one test each |
-| M3 | Mouse input that is split, flooded or malformed never types into the prompt. | pty test: 3,000 events in 100 byte chunks |
+| M3 | Mouse input that is split, flooded or malformed never types into the prompt. | pty test: 3,000 events in 100 byte chunks, and events in slow pieces |
 | M4 | Mouse capture stays on through redraws, and yach never uses Shift with the mouse, so that the terminal's own selection works with it. | tmux flag test; by hand in patter and pitter |
 | M5 | With no optional feature at all, every action still works. | tmux test with a terminal that answers no queries |
 | M6 | With the kitty flag on, shortcuts work with Caps Lock and Num Lock on. | input test |

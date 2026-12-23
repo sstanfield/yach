@@ -15,8 +15,12 @@ use super::line::Look;
 /// How often the input thread looks whether it should stop.
 const POLL: Duration = Duration::from_millis(100);
 
-/// How long the rest of an escape sequence may take.
-const ESCAPE: Duration = Duration::from_millis(50);
+/// How long the rest may take after an Esc that comes alone. It may be the key, which
+/// waits this long.
+const ESCAPE: Duration = Duration::from_millis(150);
+/// The same with the kitty protocol. It sends the key as a sequence, so Esc alone is
+/// always the start of one, and no key waits.
+const ESCAPE_KITTY: Duration = Duration::from_millis(500);
 
 /// Alternate screen, bracketed paste, the mouse, and the question which kitty
 /// keyboard flags are on. A terminal without that protocol does not answer.
@@ -67,7 +71,14 @@ impl Terminal {
             while !stop.load(Ordering::Relaxed) {
                 match read() {
                     Ok(items) if items.is_empty() => {}
-                    Ok(items) => sink(Some(Input(items))),
+                    Ok(items) => {
+                        // Here and not in use_kitty: this thread holds the lock most
+                        // of the time, the main thread would wait for it.
+                        if items.iter().any(|item| is_kitty_answer(&item.raw)) {
+                            conin().set_escape_timeout(Some(ESCAPE_KITTY));
+                        }
+                        sink(Some(Input(items)));
+                    }
                     Err(()) => {
                         sink(None);
                         return;

@@ -270,7 +270,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "sl-console"
 version = "0.11.0"
-source = "git+https://github.com/sl-sh-dev/sl-console.git?branch=modernize-2024#9812b3645778e12d491a4192be6abef59ed29da8"
+source = "git+https://github.com/sl-sh-dev/sl-console.git?branch=modernize-2024#99c3c88207c47bf10c50a440bc8087ebfb83cbbd"
 dependencies = [
  "libc",
  "log",

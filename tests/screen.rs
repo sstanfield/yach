@@ -480,6 +480,28 @@ fn mouse_events_in_pieces() {
     assert_eq!(screen.lines().nth(22), Some("> done"), "{screen}");
 }
 
+/// M3: pieces that arrive slowly, as over a bad connection.
+#[test]
+fn mouse_events_in_slow_pieces() {
+    skip_without_tmux!();
+    let t = Tmux::demo(SIZE);
+    t.wait_for("idle");
+    let slowly = |pieces: &[&[u8]]| {
+        for piece in pieces {
+            t.bytes(piece);
+            std::thread::sleep(Duration::from_millis(220));
+        }
+    };
+    slowly(&[b"\x1b[<64;1", b"0;", b"5M"]);
+    // With the kitty protocol Esc alone is never the key. tmux does not answer the
+    // question about it, so the test does.
+    t.bytes(b"\x1b[?0u");
+    slowly(&[b"\x1b", b"[<64;10;5M"]);
+    t.typed("done");
+    let screen = t.wait_for("done");
+    assert_eq!(screen.lines().nth(22), Some("> done"), "{screen}");
+}
+
 /// The editor turns the mouse off when it draws, that must not get through.
 #[test]
 fn the_mouse_stays_on() {
