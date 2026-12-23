@@ -1,6 +1,6 @@
 //! Start, watch and stop a child process with everything it starts.
 
-use std::io;
+use std::io::{self, PipeReader};
 use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
@@ -58,6 +58,42 @@ impl Process {
             // They are always there after Stdio::piped.
             _ => Err(io::Error::other("no pipes to the process")),
         }
+    }
+
+    /// Start a command that gets no input. Its output and its errors come from one
+    /// pipe, in the order it wrote them. The environment is ours with these changes,
+    /// `None` takes a variable away.
+    pub fn start_merged(
+        command: &[String],
+        cwd: &Path,
+        env: &[(&str, Option<&str>)],
+    ) -> io::Result<(Self, PipeReader)> {
+        let Some((program, args)) = command.split_first() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the command is empty",
+            ));
+        };
+        let (reader, writer) = io::pipe()?;
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(writer.try_clone()?)
+            .stderr(writer);
+        for (name, value) in env {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        sys::new_session(&mut command);
+        let child = command.spawn()?;
+        // The command holds our copies of the write end: dropped here, so that the
+        // pipe ends with the processes.
+        drop(command);
+        Ok((Self { child }, reader))
     }
 
     /// The process id. Also the id of its session.
@@ -170,6 +206,17 @@ mod tests {
         drop(pipes);
         assert!(process.stop(LONG, SHORT).unwrap().success());
         assert!(sys::session_members(session).is_empty());
+    }
+
+    #[test]
+    fn output_and_errors_in_order() {
+        let script = "echo a; echo b >&2; echo c; read x || echo $GONE$NEW; tty";
+        let command = ["env", "GONE=1", "sh", "-c", script].map(String::from);
+        let env = [("NEW", Some("new")), ("HOME", None)];
+        let (process, reader) = Process::start_merged(&command, Path::new("/"), &env).unwrap();
+        let text = io::read_to_string(reader).unwrap();
+        assert_eq!(text, "a\nb\nc\n1new\nnot a tty\n");
+        process.stop(LONG, LONG).unwrap();
     }
 
     #[test]
