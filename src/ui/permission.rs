@@ -114,7 +114,7 @@ impl Panel {
             Layout {
                 width: width.saturating_sub(2),
                 wrap: Wrap::Anywhere,
-                hidden: &[],
+                cover: text::Cover::default(),
                 margins: &[],
             },
             &mut wrapped,

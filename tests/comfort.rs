@@ -51,7 +51,8 @@ fn markdown_while_it_streams() {
         "     says in many more words than fit in a row.",
         "  2. Bold item",
         "  > A quote",
-        "  | 1 | **2** |",
+        "  ├───┼───┤",
+        "  │ 1 │ 2 │",
         "  ```rust",
         "  let a = **b;",
     ] {

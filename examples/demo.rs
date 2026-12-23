@@ -15,7 +15,7 @@ use yach::model::*;
 
 const HELP: &str = "\
 Prompts: hello, count N (lines at once), stream N (slowly), fast N (10,000 a second), flood N (as fast as \
-possible), tools, work, plan, evil (control sequences), ask, long, two (requests), edit, \
+possible), tools, work, table, plan, evil (control sequences), ask, long, two (requests), edit, \
 markdown, commands (to complete), wait, crash, panic";
 
 fn sid() -> SessionId {
@@ -219,6 +219,11 @@ fn script(prompt: &str) -> Vec<Step> {
                 }),
             ]
         }
+        "table" => vec![say(
+            "Two kinds:\n\n| Name | Count | What it is |\n|---|--:|---|\n| `a.rs` | 7 | **short** |\n\
+             | much_longer.rs | 1234 | one that says a lot more, so that it does not fit into one \
+             row of the window |\n\nThat is all.",
+        )],
         "plan" => {
             use PlanState::{Completed, Pending, Running};
             vec![

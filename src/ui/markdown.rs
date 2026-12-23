@@ -1,12 +1,14 @@
 //! Styles for the part of Markdown that agents write most: headings, emphasis,
-//! lists, quotes and code.
+//! lists, quotes, code and tables.
 //!
 //! The text itself stays as it is, so that copying gives the source. This only
 //! says how parts of it look, and which marks are not shown. When in doubt a
 //! character is text: better a star too much than one missing in a command.
 
-use super::line::{Color, Style};
-use super::text::Margin;
+mod table;
+
+use super::line::{Color, Look, Style};
+use super::text::{Cover, Glyph, Margin, shown};
 
 /// How a text looks. All positions are bytes of the text, in order.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -16,6 +18,8 @@ pub struct Marks {
     /// Marks that are not shown.
     pub hidden: Vec<(usize, usize)>,
     pub margins: Vec<Margin>,
+    /// The lines and the padding of tables.
+    pub glyphs: Vec<Glyph>,
 }
 
 impl Marks {
@@ -31,6 +35,15 @@ impl Marks {
             .truncate(self.hidden.partition_point(|(at, _)| *at < from));
         self.margins
             .truncate(self.margins.partition_point(|m| m.line < from));
+        self.glyphs
+            .truncate(self.glyphs.partition_point(|g| g.at < from));
+    }
+
+    pub fn cover(&self) -> Cover<'_> {
+        Cover {
+            hidden: &self.hidden,
+            glyphs: &self.glyphs,
+        }
     }
 
     pub fn style(&mut self, at: usize, style: Style) {
@@ -58,6 +71,18 @@ struct Fence {
 pub struct Markdown {
     /// The code block that the last line is in.
     open: Option<Fence>,
+    /// Where the lines with a | start that the last line follows or belongs to. The
+    /// next one can change how wide the columns are.
+    table: Option<usize>,
+}
+
+/// What Markdown is drawn on.
+#[derive(Debug, Clone, Copy)]
+pub struct Paper {
+    /// The style of plain text.
+    pub base: Style,
+    pub width: usize,
+    pub look: Look,
 }
 
 const CODE: Style = Style::color(Color::Cyan);
@@ -65,27 +90,57 @@ const CODE: Style = Style::color(Color::Cyan);
 /// The longest line with emphasis. Nobody writes longer ones.
 const LONGEST: usize = 16 * 1024;
 
+/// The longest table that is aligned again for each new line.
+const LONGEST_TABLE: usize = 64 * 1024;
+
+/// The least columns for the last cells of a table, when they are wrapped.
+const LAST_COLUMN: usize = 16;
+
 impl Markdown {
     /// Mark the lines from this byte on, the start of a line. The last one may get
-    /// more text, then it is marked again.
-    pub fn mark(&mut self, text: &str, from: usize, base: Style, color: bool, marks: &mut Marks) {
+    /// more text, then it is marked again. Returns where the marks changed: earlier if
+    /// a table goes on.
+    pub fn mark(&mut self, text: &str, from: usize, paper: Paper, marks: &mut Marks) -> usize {
+        let table = self.table.take();
+        let table = table.filter(|start| *start <= from && from - start <= LONGEST_TABLE);
+        let from = table.unwrap_or(from);
         marks.cut(from);
         let mut at = from;
-        for line in text.get(from..).unwrap_or_default().split_inclusive('\n') {
+        while let Some(rest) = text.get(at..).filter(|rest| !rest.is_empty()) {
+            let line = rest.split_inclusive('\n').next().unwrap_or(rest);
+            if self.open.is_none() && is_row(line) {
+                let rows = rest.split_inclusive('\n').take_while(|line| is_row(line));
+                let len = rows.map(str::len).sum();
+                let rows = rest.get(..len).unwrap_or(rest);
+                if !table::mark(rows, at, paper, marks) {
+                    marks.style(at, paper.base);
+                }
+                if len == rest.len() {
+                    self.table = Some(at);
+                }
+                at += len;
+                continue;
+            }
             let content = line.strip_suffix('\n').unwrap_or(line);
             let mut line_marks = LineMarks {
                 line: content,
                 at,
-                color,
+                color: paper.look.color,
                 marks,
             };
-            let open = line_marks.line(self.open, base);
+            let open = line_marks.line(self.open, paper.base);
             if line.ends_with('\n') {
                 self.open = open;
             }
             at += line.len();
         }
+        from
     }
+}
+
+/// Whether this can be a line of a table.
+fn is_row(line: &str) -> bool {
+    line.trim_start_matches(' ').starts_with('|')
 }
 
 /// Marks one line.
@@ -126,8 +181,6 @@ impl LineMarks<'_> {
                 self.marks.style(self.at, base.and(Style::DIM));
                 self.inline(indent + 1, self.line.len(), base.and(Style::DIM));
             }
-            // A table is aligned with its marks.
-            '|' => self.marks.style(self.at, base),
             _ => {
                 let bullet = bullet_len(content);
                 if bullet > 0 {
@@ -287,10 +340,20 @@ fn bullet_len(content: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::text;
+
+    const PAPER: Paper = Paper {
+        base: Style::PLAIN,
+        width: 40,
+        look: Look {
+            color: true,
+            unicode: true,
+        },
+    };
 
     fn marks(text: &str) -> Marks {
         let mut marks = Marks::default();
-        Markdown::default().mark(text, 0, Style::PLAIN, true, &mut marks);
+        Markdown::default().mark(text, 0, PAPER, &mut marks);
         marks
     }
 
@@ -383,27 +446,128 @@ mod tests {
     /// However it arrives, it looks the same.
     #[test]
     fn piece_by_piece() {
-        let text = "# A\n\n- **b** and `c`\n\n```\nx **y**\n```\n> 漢 *d*\n1. e\n";
+        let text = "# A\n\n- **b** and `c`\n\n```\nx **y**\n```\n> 漢 *d*\n1. e\n\
+                    | a | *b* |\n|--|:-:|\n| cde | f |\n| g |\n\n| h |\n";
         let mut state = Markdown::default();
         let mut pieces = Marks::default();
         for (at, c) in text.char_indices() {
             let from = text[..at].rfind('\n').map_or(0, |at| at + 1);
             let end = at + c.len_utf8();
-            state.mark(&text[..end], from, Style::PLAIN, true, &mut pieces);
+            state.mark(&text[..end], from, PAPER, &mut pieces);
         }
         assert_eq!(pieces, marks(text));
+    }
+
+    /// The rows as they are on the screen, spaces at the end left out.
+    fn rows(source: &str, width: usize, unicode: bool) -> Vec<String> {
+        let look = Look {
+            color: true,
+            unicode,
+        };
+        let paper = Paper {
+            width,
+            look,
+            ..PAPER
+        };
+        let mut marks = Marks::default();
+        Markdown::default().mark(source, 0, paper, &mut marks);
+        let layout = text::Layout {
+            width,
+            wrap: text::Wrap::Words,
+            cover: marks.cover(),
+            margins: &marks.margins,
+        };
+        let mut rows = Vec::new();
+        text::wrap(source, 0, layout, &mut rows);
+        let draw = |row: &text::Row| {
+            let clusters = text::shown(&source[row.start..row.end], row.start, marks.cover());
+            let clusters: Vec<_> = clusters.filter(|c| c.width > 0).collect();
+            let wide: usize = clusters.iter().map(|c| c.width).sum();
+            let line: String = clusters.iter().map(|c| c.text).collect();
+            let line = " ".repeat(row.indent) + &line;
+            assert!(
+                row.indent + wide <= width || line.ends_with(' '),
+                "{line:?}"
+            );
+            line.trim_end().to_string()
+        };
+        rows.iter().map(draw).collect()
+    }
+
+    const TABLE: &str = "\
+|Name|Count | What |
+|:--|--:|---|
+| `a` | 7 | **bold** one |
+| 漢字 |1234|x|
+| no \\| line |
+after";
+
+    #[test]
+    fn tables_are_aligned() {
+        let expected = [
+            "│ Name      │ Count │ What     │",
+            "├───────────┼───────┼──────────┤",
+            "│ a         │     7 │ bold one │",
+            "│ 漢字      │  1234 │ x        │",
+            "│ no | line │",
+            "after",
+        ];
+        assert_eq!(rows(TABLE, 40, true), expected);
+        let ascii = rows(TABLE, 40, false);
+        assert_eq!(ascii[1], "|-----------|-------|----------|");
+    }
+
+    #[test]
+    fn the_last_column_wraps() {
+        let text = "| Flag | What it does |\n|---|---|\n| -v | say more about all that happens |\n";
+        let expected = [
+            "│ Flag │ What it does",
+            "├──────┼────────────────────────",
+            "│ -v   │ say more about all that",
+            "         happens",
+        ];
+        assert_eq!(rows(text, 32, true), expected);
+        // Not enough room: as it was written.
+        assert_eq!(rows(text, 20, true)[0], "| Flag | What it");
+    }
+
+    #[test]
+    fn what_is_no_table() {
+        for text in [
+            "| a | b |",
+            "| a | b |\n| c | d |",
+            "| a |\nx\n|---|",
+            "```\n| a | b |\n|---|---|\n```",
+            "| a\t| b |\n|---|---|",
+        ] {
+            assert_eq!(marks(text).glyphs, [], "{text:?}");
+        }
     }
 
     #[test]
     fn code_keeps_its_marks_without_color() {
         let mut marks = Marks::default();
-        Markdown::default().mark("`a` **b**", 0, Style::PLAIN, false, &mut marks);
+        let look = Look {
+            color: false,
+            ..PAPER.look
+        };
+        Markdown::default().mark("`a` **b**", 0, Paper { look, ..PAPER }, &mut marks);
         assert_eq!(marks.hidden, [(4, 6), (7, 9)]);
     }
 
     #[test]
     fn hostile_lines_are_fast() {
         let start = std::time::Instant::now();
+        // A long table that arrives line by line, and one with many cells.
+        let mut text = "| a | b |\n|---|---|\n".to_string();
+        let mut state = Markdown::default();
+        let mut grown = Marks::default();
+        for _ in 0..3000 {
+            let from = text.len();
+            text.push_str("| some *text* | and more of it |\n");
+            state.mark(&text, from, PAPER, &mut grown);
+        }
+        marks(&(format!("{}\n", "|-".repeat(4000)).repeat(20)));
         for piece in ["*a ", "**a ", "`a ``b ", "*a **b ***c _d ", "**a* ", "\\"] {
             let line = piece.repeat(LONGEST / piece.len()) + "\n";
             marks(&line.repeat(50));

@@ -9,10 +9,10 @@ use std::time::Instant;
 
 use super::diff::{self, Mark};
 use super::line::{Color, Line, Look, Style};
-use super::markdown::{Markdown, Marks};
+use super::markdown::{Markdown, Marks, Paper};
 use super::numbers::{duration, summary};
 use super::sanitize::SafeText;
-use super::text::{self, Layout, Margin, Row, Wrap};
+use super::text::{self, Cover, Layout, Margin, Row, Wrap};
 use crate::model::state::{Block, Kind, Level, State, Tool, ToolState};
 use crate::model::{Diff, PlanState, ToolContent};
 
@@ -109,7 +109,8 @@ impl Body {
             self.lines = newlines(&self.text);
             wrapped = 0;
         }
-        if self.width != width {
+        let is_other_width = self.width != width;
+        if is_other_width {
             self.width = width;
             wrapped = 0;
         }
@@ -122,11 +123,19 @@ impl Body {
         } else {
             SafeText::new(new)
         };
-        let grown = self.last_line();
+        // Tables depend on the width.
+        let mut grown = self.last_line();
+        if is_other_width && markdown_style(&block.kind).is_some() {
+            self.markdown = Markdown::default();
+            grown = 0;
+        }
         self.text.push_str(safe.as_str());
         if let Some(base) = markdown_style(&block.kind) {
-            self.markdown
-                .mark(&self.text, grown, base, look.color, &mut self.marks);
+            let paper = Paper { base, width, look };
+            let marked = self
+                .markdown
+                .mark(&self.text, grown, paper, &mut self.marks);
+            wrapped = wrapped.min(marked);
         }
         self.lines += newlines(safe.as_str());
         self.taken = block.text().len();
@@ -141,7 +150,7 @@ impl Body {
         let layout = Layout {
             width,
             wrap: how,
-            hidden: &self.marks.hidden,
+            cover: self.marks.cover(),
             margins: &self.marks.margins,
         };
         text::wrap(&self.text, wrapped, layout, &mut self.rows);
@@ -776,7 +785,7 @@ impl Transcript {
                     line.text(body.label(start), Style::DIM);
                     line.spaces(line.left().saturating_sub(end), Style::PLAIN);
                 }
-                for cluster in text::shown(row, start, &body.marks.hidden) {
+                for cluster in text::shown(row, start, body.marks.cover()) {
                     let at = start + cluster.at;
                     if cluster.width == 0 && body.is_hidden(at) {
                         continue;
@@ -851,7 +860,7 @@ impl Transcript {
         let same = |point| (point, point);
         let title;
         let mut indent = 0;
-        let mut hidden: &[(usize, usize)] = &[];
+        let mut cover = Cover::default();
         let (body, start, row) = match part {
             Part::Space => {
                 let body = state.blocks.get(block).is_some_and(|b| header(b).is_none());
@@ -865,17 +874,17 @@ impl Transcript {
                 let body = self.bodies.get(&block)?;
                 let row = body.rows.get(index)?;
                 indent = row.indent;
-                hidden = &body.marks.hidden;
+                cover = body.marks.cover();
                 (true, row.start, body.row(index))
             }
         };
         let point = |at| Point { block, body, at };
         let mut column = indent;
-        for cluster in text::shown(row, start, hidden) {
+        for cluster in text::shown(row, start, cover) {
             column += cluster.width;
             if x < column {
                 let at = start + cluster.at;
-                return Some((point(at), point(at + cluster.text.len())));
+                return Some((point(at), point(at + cluster.len)));
             }
         }
         Some(same(point(start + row.len())))

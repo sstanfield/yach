@@ -12,6 +12,8 @@ pub struct Cluster<'a> {
     pub text: &'a str,
     /// Where it starts, in bytes.
     pub at: usize,
+    /// Its bytes in the source, those of text can be others.
+    pub len: usize,
     pub width: usize,
 }
 
@@ -32,7 +34,12 @@ pub fn clusters(line: &str) -> impl Iterator<Item = Cluster<'_>> {
             // No terminal uses more for one.
             _ => text.width().min(2),
         };
-        let cluster = Cluster { text, at, width };
+        let cluster = Cluster {
+            text,
+            at,
+            len,
+            width,
+        };
         at += len;
         column += width;
         Some(cluster)
@@ -86,13 +93,29 @@ pub struct Margin {
     pub label: String,
 }
 
+/// Something else that is shown for one cluster, such as the padding of a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Glyph {
+    /// The byte where the cluster starts.
+    pub at: usize,
+    pub width: usize,
+    pub text: String,
+}
+
+/// What is not shown as it is written, in the order of the text.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Cover<'a> {
+    /// Bytes that are not shown, from the first to the one after the last.
+    pub hidden: &'a [(usize, usize)],
+    pub glyphs: &'a [Glyph],
+}
+
 /// How to wrap a text. Lists are in the order of the text.
 #[derive(Debug, Clone, Copy)]
 pub struct Layout<'a> {
     pub width: usize,
     pub wrap: Wrap,
-    /// Bytes that are not shown, from the first to the one after the last.
-    pub hidden: &'a [(usize, usize)],
+    pub cover: Cover<'a>,
     pub margins: &'a [Margin],
 }
 
@@ -101,20 +124,31 @@ pub struct Layout<'a> {
 pub fn shown<'a>(
     row: &'a str,
     offset: usize,
-    hidden: &'a [(usize, usize)],
+    cover: Cover<'a>,
 ) -> impl Iterator<Item = Cluster<'a>> {
-    let mut hidden = hidden
-        .get(hidden.partition_point(|(_, end)| *end <= offset)..)
+    let glyphs = cover.glyphs;
+    let first = glyphs.partition_point(|g| g.at < offset);
+    let mut glyphs = glyphs.get(first..).unwrap_or_default().iter().peekable();
+    let mut hidden = cover
+        .hidden
+        .get(cover.hidden.partition_point(|(_, end)| *end <= offset)..)
         .unwrap_or_default();
     clusters(row).map(move |cluster| {
         let at = offset + cluster.at;
+        if let Some(glyph) = glyphs.next_if(|g| g.at == at) {
+            return Cluster {
+                text: &glyph.text,
+                width: glyph.width,
+                ..cluster
+            };
+        }
         while let Some((_, rest)) = hidden.split_first().filter(|((_, end), _)| *end <= at) {
             hidden = rest;
         }
         // A mark with something on top is not only a mark.
         let is_hidden = hidden
             .first()
-            .is_some_and(|(start, end)| *start <= at && at + cluster.text.len() <= *end);
+            .is_some_and(|(start, end)| *start <= at && at + cluster.len <= *end);
         Cluster {
             width: if is_hidden { 0 } else { cluster.width },
             ..cluster
@@ -164,16 +198,16 @@ fn wrap_line(
     line: &str,
     offset: usize,
     Layout {
-        width,
-        wrap,
-        hidden,
-        ..
+        width, wrap, cover, ..
     }: Layout<'_>,
     (first, rest): (usize, usize),
     rows: &mut Vec<Row>,
 ) {
+    let glyphs = cover.glyphs;
+    let next = glyphs.get(glyphs.partition_point(|g| g.at < offset));
+    let is_plain = next.is_none_or(|g| g.at >= offset + line.len());
     // Most lines fit.
-    if first + line.len() <= width && line.is_ascii() && !line.contains('\t') {
+    if is_plain && first + line.len() <= width && line.is_ascii() && !line.contains('\t') {
         rows.push(Row {
             start: offset,
             end: offset + line.len(),
@@ -185,8 +219,8 @@ fn wrap_line(
     let (mut start, mut column, mut indent) = (0, 0, first);
     // The place after the last space of this row, and the columns up to there.
     let mut space: Option<(usize, usize)> = None;
-    for cluster in shown(line, offset, hidden) {
-        let end = cluster.at + cluster.text.len();
+    for cluster in shown(line, offset, cover) {
+        let end = cluster.at + cluster.len;
         if wrap == Wrap::Words && cluster.text == " " && indent + column >= width {
             // A space at the edge is not seen.
             column += 1;
@@ -209,7 +243,10 @@ fn wrap_line(
             indent = rest;
         }
         column += cluster.width;
-        if cluster.text == " " {
+        if cluster.width > 0 && line.get(cluster.at..end) != Some(cluster.text) {
+            // The columns of a table stay in one row.
+            space = None;
+        } else if cluster.text == " " {
             space = Some((end, column));
         }
     }
@@ -230,7 +267,7 @@ mod tests {
         Layout {
             width,
             wrap,
-            hidden: &[],
+            cover: Cover::default(),
             margins: &[],
         }
     }
@@ -244,7 +281,10 @@ mod tests {
             ..Margin::default()
         };
         let layout = Layout {
-            hidden: &[(4, 6), (8, 10)],
+            cover: Cover {
+                hidden: &[(4, 6), (8, 10)],
+                glyphs: &[],
+            },
             margins: &[margin],
             ..layout(7, Wrap::Words)
         };
@@ -256,7 +296,15 @@ mod tests {
             .collect();
         assert_eq!(found, [(0, "x"), (0, "- **ab** cd "), (2, "ef")]);
         // A star with a mark on it is shown.
-        let widths = shown("*\u{301}*a", 0, &[(0, 1), (3, 4)]).map(|c| c.width);
+        let widths = shown(
+            "*\u{301}*a",
+            0,
+            Cover {
+                hidden: &[(0, 1), (3, 4)],
+                glyphs: &[],
+            },
+        )
+        .map(|c| c.width);
         assert!(widths.eq([1, 0, 1]));
     }
 

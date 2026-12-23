@@ -552,6 +552,37 @@ fn the_status_line_can_be_used() {
     t.wait("the directory", |_| t.clipboard() == "/work/demo");
 }
 
+/// Columns are aligned, the last one wraps, and copying gives the source.
+#[test]
+fn a_table() {
+    skip_without_tmux!();
+    let t = Tmux::demo((60, 24));
+    t.prompt("table");
+    let screen = t.wait_for("That is all.");
+    let expected = "
+  │ Name           │ Count │ What it is
+  ├────────────────┼───────┼────────────────────────────────
+  │ a.rs           │     7 │ short
+  │ much_longer.rs │  1234 │ one that says a lot more, so
+                             that it does not fit into one
+                             row of the window
+";
+    assert!(screen.contains(expected), "{screen}");
+    let row = find(&screen, "a.rs");
+    t.drag((0, row), (59, row));
+    t.wait("the source", |_| {
+        t.clipboard().trim_end() == "| `a.rs` | 7 | **short** |"
+    });
+    // A part of it, up to a line with padding around it.
+    t.drag((4, row), (19, row));
+    t.wait("a part", |_| t.clipboard() == "a.rs` |");
+    // It is laid out again.
+    t.resize((100, 24));
+    t.wait_for("so that it does not fit into one row of the\n");
+    t.resize((30, 24));
+    t.wait_for("| Name | Count |");
+}
+
 /// A click on the plan shows it, wherever the view is.
 #[test]
 fn click_the_plan() {

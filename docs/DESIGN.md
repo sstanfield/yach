@@ -290,8 +290,13 @@ to show it. A list or quote that wraps lines up under its first row.
 
 When in doubt a character is text: a missing star in a glob or a command is worse than
 one too many. So emphasis needs a space or bracket outside and a word inside, ends in
-its line, and `_x_` keeps its underscores. Tables, links and everything else are plain
-text.
+its line, and `_x_` keeps its underscores. Links and everything else are plain text.
+
+**Tables** are aligned: spaces around cells are hidden and each `|` is drawn with the
+padding (`Glyph`), so the source stays what is selected and copied. A table that grows
+is laid out again from its first line, up to 64 KiB. If only the last column does not
+fit it wraps in its column. Wider tables are shown as they were written, since a row of
+the screen is always one piece of the source; see "Later".
 
 ### Changes
 
@@ -741,6 +746,9 @@ configured.
 ### Later
 
 Each gets its own design first.
+
+- **Wide tables:** wrap every cell in its column. For that a row of the screen has to be
+  made of several pieces of the source, which changes selecting, finding and scrolling.
 
 - **5. ACP v2**, once goose supports it or v2 leaves preview.
 - **6. MCP client** over stdio, on the same `rpc` and `process` code. Before
