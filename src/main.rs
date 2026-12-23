@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use yach::app;
 use yach::backend::acp::AcpBackend;
+use yach::backend::harness::{HarnessBackend, Settings, model};
 use yach::backend::{Backend, Tap, Way};
 use yach::cli::{self, Action, Agent};
 use yach::config::{self, Config};
@@ -48,9 +49,17 @@ fn main() -> ExitCode {
     }
 }
 
+/// Which agent to start.
+enum Kind {
+    /// The program and its arguments, it speaks ACP.
+    Program(Vec<String>),
+    /// The one that is built in.
+    Own,
+}
+
 /// What to run.
 struct Setup {
-    agent: Vec<String>,
+    agent: Kind,
     /// The arguments for yach to get this agent again.
     arguments: Vec<String>,
     cwd: PathBuf,
@@ -63,15 +72,16 @@ fn setup(agent: Agent) -> Result<Setup, String> {
         Some(path) => Config::load(&path)?,
         None => Config::default(),
     };
+    let kind = |name: &str| match name {
+        config::OWN_AGENT => Ok(Kind::Own),
+        name => Ok::<_, String>(Kind::Program(config.command(name)?.to_vec())),
+    };
     let (agent, arguments) = match agent {
-        Agent::Default => (config.command(&config.agent)?.to_vec(), Vec::new()),
-        Agent::Named(name) => (
-            config.command(&name)?.to_vec(),
-            vec!["--agent".into(), name],
-        ),
+        Agent::Default => (kind(&config.agent)?, Vec::new()),
+        Agent::Named(name) => (kind(&name)?, vec!["--agent".into(), name]),
         Agent::Command(command) => {
             let arguments = [vec!["--".into()], command.clone()].concat();
-            (command, arguments)
+            (Kind::Program(command), arguments)
         }
     };
     Ok(Setup {
@@ -79,6 +89,70 @@ fn setup(agent: Agent) -> Result<Setup, String> {
         arguments,
         cwd,
         config,
+    })
+}
+
+/// What the agent that is built in needs, from the configuration.
+fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
+    let mut models = Vec::new();
+    for (name, model) in &config.models {
+        let key = match &model.key_env {
+            // Only the one that is used has to be there.
+            Some(variable) => match std::env::var(variable) {
+                Ok(key) => Some(key.trim().to_string()),
+                Err(_) if Some(name) != config.model.as_ref() => continue,
+                Err(_) => {
+                    return Err(format!(
+                        "the model {name:?} needs a key, but the environment variable \
+                         {variable} is not set"
+                    ));
+                }
+            },
+            None => None,
+        };
+        let mut made = model::Model::new(name, &model.url, &model.model, key)?;
+        made.context = model.context;
+        made.request = model.request.clone();
+        made.thoughts = model.thoughts;
+        // The first one is used.
+        let at = if Some(name) == config.model.as_ref() {
+            0
+        } else {
+            models.len()
+        };
+        models.insert(at, made);
+    }
+    if models.is_empty() {
+        return Err(
+            "the agent \"yach\" needs a model in the configuration file, \
+                    yach --help has an example"
+                .into(),
+        );
+    }
+    let mut settings = Settings::new(models);
+    settings.outputs = config::state_dir().map(|dir| dir.join("outputs"));
+    settings.hidden = config
+        .models
+        .values()
+        .filter_map(|m| m.key_env.clone())
+        .collect();
+    settings.tap = tap;
+    Ok(settings)
+}
+
+/// How to start the agent, once or again.
+fn starter(agent: Kind, config: Config, cwd: PathBuf, tap: Option<Tap>) -> app::Start {
+    Box::new(move |sink| match &agent {
+        Kind::Program(command) => {
+            match AcpBackend::start_with_tap(command, &cwd, sink, tap.clone()) {
+                Ok(backend) => Ok(Box::new(backend) as Box<dyn Backend>),
+                Err(err) => Err(app::cannot_start(command, &err)),
+            }
+        }
+        Kind::Own => {
+            let settings = own_settings(&config, tap.clone())?;
+            Ok(Box::new(HarnessBackend::start(settings, sink)))
+        }
     })
 }
 
@@ -118,20 +192,19 @@ fn run_interface(agent: Agent, resume: Option<String>, log_protocol: bool) -> Re
         vi: config.vi,
         hide_thinking: !config.thinking,
     };
-    let start = move |sink| match AcpBackend::start_with_tap(&agent, &cwd, sink, tap.clone()) {
-        Ok(backend) => Ok(Box::new(backend) as Box<dyn Backend>),
-        Err(err) => Err(app::cannot_start(&agent, &err)),
-    };
-    let result = app::run(Box::new(start), options);
+    let result = app::run(starter(agent, config, cwd, tap), options);
     say_where(log);
     result
 }
 
 fn print_answer(prompt: &str, agent: Agent, log_protocol: bool) -> Result<(), String> {
-    let Setup { agent, cwd, .. } = setup(agent)?;
+    let Setup {
+        agent, cwd, config, ..
+    } = setup(agent)?;
     let log = protocol_log(log_protocol)?;
     let tap = log.as_ref().map(|(_, tap)| Arc::clone(tap));
-    let result = app::print::run(prompt, &agent, &cwd, tap);
+    let start = starter(agent, config, cwd.clone(), tap);
+    let result = app::print::run(prompt, start, &cwd);
     say_where(log);
     result
 }

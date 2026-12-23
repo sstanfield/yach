@@ -1,6 +1,6 @@
 # yach: plan for the built-in harness and its tools
 
-Status: a plan, nothing of it is built. It expands milestones 6 (MCP) and 7 (built-in
+Status: steps 0 and 1 of section 7 are built, the rest is a plan. It expands milestones 6 (MCP) and 7 (built-in
 harness) of [DESIGN.md](DESIGN.md), section 9. Requirement ids here start with H.
 
 Facts about other programs come from reading their source on 2026-12-22 and 23, at the
@@ -201,9 +201,13 @@ prompt -> context -> model stream -> text and thought events
   same feature that goose and opencode needed methods of their own for.
 - **Every call gets a result**, also when cancelled, refused or lost in a crash. Model
   servers refuse a history in which one is missing.
-- A turn stops after 100 steps, and sooner in a loop (same call and result 5 times in 10).
+- A turn stops after 100 steps, and sooner in a loop. When 4 of the last 10 calls were the
+  same with the same result, the model is told. At 7 the turn ends.
   Section 4.6 has what happens then.
-- What an answer that was cut off has in it as calls is not run.
+- What an answer that was cut off has in it as calls is not run. The model is told, twice in
+  a row at most.
+- Prompts that nobody has read when a turn ends with an error go back to the interface, which
+  sends them as the next prompt.
 
 ### 4.2 The model
 
@@ -234,6 +238,9 @@ tried with first. So that others are easy to add:
 }
 ```
 
+- `thoughts` says whether thoughts are sent back, in the field they came in. Yes by default:
+  some servers need them between calls, and the others ignore them.
+- Two prompts in a row become one message, since some models know only one after the other.
 - The instructions and the descriptions of tools are the same for all models.
 - A new server or model is first tried with `cargo run --example probe`. Its recordings become
   fixtures, and the parser has to read all of them.
@@ -277,6 +284,9 @@ The sandbox is what protects. The modes only say how often yach asks. They are o
 | `edit` | free | free in the project | ask |
 | `auto` | free | free in the project | free. **Never asks anything.** |
 
+- Step 1 has only `ask` and `auto`.
+- The variables with keys are taken out of the environment of commands. That is no protection
+  from a command that looks at yach's own process, a sandbox can be.
 - **`auto` never waits for the user.** What another mode would ask about in `read`, `write` or
   `edit` is refused, with a reason the model can use. It is allowed without the setting
   `sandbox` too: yach may be in a container or a virtual machine already. The status line
@@ -414,12 +424,12 @@ pub trait Tool: Send + Sync {
     /// What it would do, for the question and the title. No side effects.
     fn plan(&self, args: &Value, at: &Place) -> Result<Intent, ToolError>;
     /// Do it. Looks at `job.cancelled()` and sends output while it runs.
-    fn run(&self, args: &Value, job: &Job) -> Result<Output, ToolError>;
+    fn run(&self, args: &Value, intent: &Intent, job: &Job) -> Result<Output, ToolError>;
 }
 ```
 
-- `Intent` has the title, places, diffs, and what it needs: `Read(path)`, `Write(path)`,
-  `Run(command)`, `Other`. **Only the loop decides about permission**, never the tool.
+- `Intent` has the title, places, what it needs (nothing, to run something, to read outside),
+  and the file without links: what was allowed is what is opened. **Only the loop decides about permission**, never the tool.
 - `Output` has the text for the model, and content for the interface (diffs) apart from it.
 - `ToolError` is text for the model, and says what to do next.
 - Commands from the configuration and MCP tools implement it too: three real users of the
@@ -470,7 +480,7 @@ Each is usable at its end, and has its exit condition.
 **Step 0. Try the model.** Done on 2026-12-23, see section 9. `examples/probe.rs` sends requests
 with the four tools to any server and reports what comes back. Its recordings are fixtures.
 
-**Step 1. Loop, `read` and `shell`.** `http.rs`, `chat.rs`, loop, repair, limits, modes `ask` and
+**Step 1. Loop, `read` and `shell`.** Done on 2026-12-23, see section 9. `http.rs`, `chat.rs`, loop, repair, limits, modes `ask` and
 `auto`, `AGENTS.md`. Started with `yach --agent yach`. Exit: contract tests pass with a
 scripted model server. A question about this repository is answered with the local model.
 
@@ -511,7 +521,7 @@ its own, when missed in daily use.
 | H13 | A project that is not trusted starts nothing by itself. | test |
 | H14 | A session loads after a crash at any byte of its file. | test that cuts the file at every byte |
 | H15 | In `auto` nothing waits for the user. | test: everything that asks in `ask` |
-| H16 | yach builds and reaches a hosted server without the feature `tls`. | build and contract test in CI with and without |
+| H16 | yach builds and reaches a hosted server without the feature `tls`. | CI runs the tests of the harness without it too, one of them compares `curl` with a socket; by hand with an `https` address |
 
 ## 8. Decisions
 
@@ -539,7 +549,7 @@ which gives the answer as it came, with headers and chunks. The same code reads 
 
 Counts are for `rustls` 0.23.49 with `webpki-roots` on macOS, 2026-12-23, and include `libc`,
 which yach has. Root certificates are part of the program, so a server with a private
-certificate needs a field in the configuration.
+certificate will need a field in the configuration, which is not there yet.
 
 ## 9. What was tried
 
@@ -588,6 +598,19 @@ schemas of the four tools:
 - A history with a call and no result was accepted. Others are said to refuse it: H2 stays.
 - Errors have a status and `{"error": {"message": ...}}`.
 - Instructions and four tools are about 600 tokens, H12 allows 1,500.
+
+**The harness (step 1)**, with the same model at its lowest level of thinking:
+
+- It answered a question about this repository, on events and on the time before a key counts as
+  an answer. Files, names and values were right. `--print` refused its commands, and it went on
+  with `read`.
+- **Its line numbers were wrong by 2 to 8**, since `read` shows none and it counts by itself.
+  To decide in step 2: numbers in the output of `read` help to name places, but must not get
+  into the text of an `edit`.
+- In a terminal: a question with "allow once", `auto`, a prompt while it worked, a cancel (the
+  process was gone), a server that is not there, and a window of 24 by 6.
+- An `https` address worked with `rustls` and, built without `tls`, with `curl`: `example.com`
+  answered that it does not take such requests. A hosted model was not tried, that needs a key.
 
 **Not tried:** other models and servers, a long history, and many steps in a row.
 

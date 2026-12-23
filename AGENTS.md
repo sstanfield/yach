@@ -48,7 +48,8 @@ existing output and key handling must stay the same.
 
 - `model` does no I/O and imports nothing else from the crate.
 - `ui` knows only `model`. It must never learn which agent is running.
-- Nothing specific to goose outside `backend/acp` and configuration.
+- Nothing specific to goose outside `backend/acp` and configuration. Nothing specific to
+  one model or server in `backend/harness`: that is a field in the configuration.
 - `serde_json` types stay in `rpc`, `backend`, `config` and `log`; sl-liner and
   sl-console types stay in `ui`.
 - `unsafe` only in `sys.rs`, each use with a `SAFETY` comment.
@@ -80,6 +81,7 @@ existing output and key handling must stay the same.
 ```
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --no-default-features -- -D warnings
 cargo test
 cargo +1.97 check --all-targets
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps

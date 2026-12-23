@@ -72,6 +72,7 @@ src/
   model/           session state, transcript, commands and events (no I/O)
   backend/mod.rs   the Backend trait
   backend/acp/     ACP over a child process
+  backend/harness/   yach's own agent, see HARNESS.md
   backend/script.rs  replays a scripted session (tests, UI work)
   rpc.rs           JSON-RPC 2.0: framing, ids, pending requests (ACP, later MCP)
   process.rs       start, watch and stop a child process and all it started
@@ -95,7 +96,8 @@ Allowed imports, checked by `tests/architecture.rs`:
 | `app`, `main` | everything |
 | `cli`, `config`, `log`, `sys` | nothing else in the crate |
 
-`serde_json` types stay inside `rpc`, `backend`, `config` and `log`.
+One backend does not use another. `serde_json` types stay inside `rpc`, `backend`,
+`config` and `log`, those of `rustls` inside `backend`.
 sl-liner and sl-console types stay inside `ui`.
 
 **Signals.** `SIGWINCH`, `SIGTERM` and `SIGHUP` handlers write one byte to a
@@ -156,7 +158,8 @@ must follow:
   wait for itself.
 - `shutdown` works while nobody takes events.
 
-The same set of contract tests runs against every backend.
+The same set of contract tests runs against every backend. Only the crash of an agent
+is not tested with our own one: it cannot crash alone, its server can.
 
 **How the later backends fit.** A built-in harness runs its model loop on its
 own thread and sends these same events. Tools, permissions and MCP clients live
@@ -521,7 +524,14 @@ optional, and so is each key:
 ```
 
 `agent` is the one to run without `--agent NAME` or `-- COMMAND`. `editor` can be
-`vi`. `thinking` is whether thoughts are shown at the start. goose is known without a file. A key that is not known, there twice or of the
+`vi`. `thinking` is whether thoughts are shown at the start. goose is known without a file.
+
+The agent `yach` is built in, and needs `models`: an object of names, each with `url` (of an
+OpenAI chat API), `model`, and if needed `key_env` (the variable with the key, never the key
+itself), `context` (tokens), `request` (added to each request, `null` removes a field) and
+`thoughts` (whether they are sent back). `model` is the name of the first one to use.
+
+A key that is not known, there twice or of the
 wrong type is an error with the file, line and key, and yach does not start: a typo
 that is ignored is hard to find. `serde_json` does not say where a key is, so
 `config.rs` looks for the lines itself.
@@ -537,6 +547,8 @@ In `$XDG_STATE_HOME/yach`, by default `~/.local/state/yach`, a directory with mo
   One run writes no more than that, and its last line says so.
 - `protocol-*.jsonl`: every message, only with `--log-protocol`. The form is that of
   `tests/fixtures`.
+- `outputs/`: output of commands that is too long for the model of our own agent. Removed
+  after 7 days.
 - `transcript-*.md`: what was not saved when a signal or a panic ended yach.
 
 ### On exit
@@ -613,7 +625,8 @@ Crate counts from `cargo tree` on 2026-12-22, including the crate itself:
 | `tokio` (minimal features) | 12 | No |
 | `pulldown-cmark` | 4 | No. A line-based subset of Markdown is enough. |
 
-That makes 16 crates in the whole tree. Milestone 0 sets the limit at 20.
+That makes 16 crates in the whole tree. Milestone 0 sets the limit at 20. The feature `tls`
+(`rustls`, `rustls-graviola`, `webpki-roots`) may add 12 more.
 
 **Why not write the JSON parser too?** ACP, MCP, model APIs, the config file and
 the log all need it, and escapes, surrogate pairs, number edge cases and nesting
@@ -630,11 +643,9 @@ names sl-console by branch, and a different spelling gives two copies of
 sl-console with incompatible types and separate locks. `Cargo.lock` is committed
 and pins the exact commits.
 
-**Known future cost.** Hosted model APIs and remote MCP servers need HTTPS, and
-TLS is not something to write ourselves. That will be the largest dependency
-decision in the project. It can wait: a first built-in harness can talk to a
-local model server over plain HTTP using `std::net`. The decision is
-`rustls` as an optional feature, see [HARNESS.md](HARNESS.md), section 8.
+**TLS.** Hosted model APIs need HTTPS, and that is not something to write ourselves.
+`rustls` with `graviola` is the feature `tls`, on by default. Without it yach runs `curl`
+for `https` addresses. Why these, is in [HARNESS.md](HARNESS.md), section 8.
 
 Rules for adding a dependency are in `AGENTS.md`.
 
@@ -695,7 +706,7 @@ Rules for adding a dependency are in `AGENTS.md`.
 |---|---|---|
 | X1 | Module imports follow section 3. | `tests/architecture.rs` |
 | X2 | Every backend passes the shared contract tests. | `cargo test` |
-| X3 | At most 20 crates in the normal dependency tree, and one copy of sl-console. | CI script |
+| X3 | At most 20 crates in the normal dependency tree, 12 more with `tls`, and one copy of sl-console. | `tests/dependencies.rs` |
 | X4 | Builds on the declared `rust-version` and on stable. | CI |
 | X5 | `unsafe` appears only in `sys.rs`. | `unsafe_code = "deny"` lint, allowed there |
 

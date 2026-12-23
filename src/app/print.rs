@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use crate::backend::acp::AcpBackend;
-use crate::backend::{Backend, BackendError, Tap};
+use crate::backend::{Backend, BackendError};
 use crate::model::{
     AgentEvent, CloseReason, Command, MessageId, PermissionAnswer, PermissionAsk, PermissionKind,
     Role, StopReason, TurnState,
@@ -25,16 +24,14 @@ const QUEUE: usize = 1024;
 /// The agent, until somebody stops it.
 type Running = Arc<Mutex<Option<Box<dyn Backend>>>>;
 
-/// Send the prompt to the agent that command starts, and print the answer. Tap sees
-/// all messages. The error is a message for the user.
-pub fn run(prompt: &str, command: &[String], cwd: &Path, tap: Option<Tap>) -> Result<(), String> {
+/// Send the prompt to the agent that start gives, and print the answer. The error is a
+/// message for the user.
+pub fn run(prompt: &str, mut start: super::Start, cwd: &Path) -> Result<(), String> {
     let mut signals = sys::catch_signals(&[sys::SIGINT, sys::SIGTERM, sys::SIGHUP])
         .map_err(|err| format!("cannot handle signals: {err}"))?;
     let (sender, events) = mpsc::sync_channel(QUEUE);
     let sink = Box::new(move |event| drop(sender.send(event)));
-    let agent = AcpBackend::start_with_tap(command, cwd, sink, tap)
-        .map_err(|err| super::cannot_start(command, &err))?;
-    let running: Running = Arc::new(Mutex::new(Some(Box::new(agent))));
+    let running: Running = Arc::new(Mutex::new(Some(start(sink)?)));
 
     // This stops the agent also when the main thread waits for stdout.
     let to_stop = Arc::clone(&running);

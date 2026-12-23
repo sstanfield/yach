@@ -48,5 +48,10 @@ jobs:
         run: cargo clippy --locked --all-targets
       - name: Test
         run: cargo test --locked --no-fail-fast
+      # Without TLS, curl does its work. The interface is the same.
+      - name: Without default features
+        run: |
+          cargo clippy --locked --all-targets --no-default-features
+          cargo test --locked --no-fail-fast --no-default-features --lib --test harness --test contract
       - name: Docs
         run: cargo doc --locked --no-deps

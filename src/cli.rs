@@ -35,6 +35,19 @@ The configuration file is $XDG_CONFIG_HOME/yach/config.json, by default
 
 The editor can be \"vi\" too, and \"thinking\": false hides thoughts.
 
+The agent \"yach\" is built in, and new: so far it can read files and run commands.
+It needs a model on a server with an OpenAI chat API:
+
+    \"agent\": \"yach\",
+    \"models\": {
+      \"local\": { \"url\": \"http://localhost:8000/v1\", \"model\": \"NAME\",
+                 \"key_env\": \"LOCAL_KEY\", \"context\": 131072 }
+    }
+
+key_env is the environment variable with the key, if one is needed. context is what
+fits in the model, in tokens. \"request\": {...} is added to each request. With more
+than one, \"model\": \"local\" is the one to start with, and /model changes it.
+
 Files: the history of prompts and a log are in $XDG_STATE_HOME/yach, by default
 ~/.local/state/yach. Only you can read them.
 ";

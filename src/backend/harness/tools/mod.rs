@@ -1,0 +1,207 @@
+//! What the model can do. A tool says what it would do, and the loop decides whether it
+//! may: a tool never asks.
+
+mod read;
+mod shell;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::model::{Location, ToolKind};
+
+/// The most lines and bytes of a result.
+pub const MAX_LINES: usize = 2000;
+pub const MAX_BYTES: usize = 50 * 1024;
+
+/// How often something that waits looks whether it was cancelled.
+pub const TICK: Duration = Duration::from_millis(50);
+
+/// The user has stopped the turn.
+#[derive(Debug, Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Where a session works.
+#[derive(Debug)]
+pub struct Place {
+    /// The project, without links in its path.
+    pub cwd: PathBuf,
+    /// For output that is too long for the model. `None` keeps nothing.
+    pub outputs: Option<PathBuf>,
+    /// Variables with keys, commands do not get them.
+    pub hidden: Vec<String>,
+}
+
+pub struct Spec {
+    pub name: &'static str,
+    /// At most three sentences, it is in every request.
+    pub description: &'static str,
+    /// JSON Schema, the fields as in MCP.
+    pub input: Value,
+    pub kind: ToolKind,
+}
+
+/// Why something has to be allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Need {
+    #[default]
+    Nothing,
+    Run,
+    /// And what is wrong with the path.
+    ReadOutside(String),
+}
+
+/// What a call would do.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Intent {
+    pub title: String,
+    pub need: Need,
+    /// What "exactly this" means.
+    pub exact: String,
+    pub locations: Vec<Location>,
+    /// What the user is shown: names and values.
+    pub input: Vec<(String, String)>,
+    /// The file, without links: what was allowed is what is opened.
+    pub path: PathBuf,
+}
+
+/// A tool at work.
+pub struct Job<'a> {
+    pub cancel: &'a Cancel,
+    pub place: &'a Place,
+    /// Shows output to the user while it comes.
+    pub live: &'a dyn Fn(String),
+}
+
+/// What a call gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    /// For the model, within the limits.
+    pub text: String,
+    /// It was stopped, by a limit or by the user.
+    pub is_stopped: bool,
+}
+
+/// Text for the model: what is wrong, and what to do about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolError(pub String);
+
+pub trait Tool: Send + Sync {
+    fn spec(&self) -> &Spec;
+
+    /// What it would do. Changes nothing.
+    fn plan(&self, args: &Value, place: &Place) -> Result<Intent, ToolError>;
+
+    /// Do what was planned. Looks at `job.cancel` all the time.
+    fn run(&self, args: &Value, intent: &Intent, job: &Job) -> Result<Output, ToolError>;
+}
+
+/// All tools, always in this order: the server keeps the start of a request.
+pub fn all() -> &'static [Box<dyn Tool>] {
+    static TOOLS: LazyLock<Vec<Box<dyn Tool>>> =
+        LazyLock::new(|| vec![Box::new(read::Read::new()), Box::new(shell::Shell::new())]);
+    &TOOLS
+}
+
+pub fn names() -> Vec<&'static str> {
+    all().iter().map(|tool| tool.spec().name).collect()
+}
+
+/// The tools as a request has them.
+pub fn declared() -> Value {
+    let tools = all().iter().map(|tool| {
+        let spec = tool.spec();
+        json!({"type": "function", "function": {
+            "name": spec.name, "description": spec.description, "parameters": spec.input}})
+    });
+    tools.collect()
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    /// A project directory that goes away.
+    pub struct Project {
+        pub base: PathBuf,
+        pub place: Place,
+    }
+
+    impl Project {
+        pub fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let number = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("yach-harness-{}-{number}", std::process::id());
+            let base = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(base.join("project")).unwrap();
+            let base = base.canonicalize().unwrap();
+            Self {
+                place: Place {
+                    cwd: base.join("project"),
+                    outputs: Some(base.join("outputs")),
+                    hidden: vec!["YACH_TEST_KEY".into()],
+                },
+                base,
+            }
+        }
+    }
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    pub fn tool(name: &str) -> &'static dyn Tool {
+        let found = all().iter().find(|tool| tool.spec().name == name);
+        found.unwrap().as_ref()
+    }
+
+    /// Plan and run, as if it was allowed.
+    pub fn run(name: &str, args: Value, place: &Place) -> Result<Output, ToolError> {
+        let tool = tool(name);
+        let intent = tool.plan(&args, place)?;
+        let job = Job {
+            cancel: &Cancel::default(),
+            place,
+            live: &|_| {},
+        };
+        tool.run(&args, &intent, &job)
+    }
+
+    #[test]
+    fn specs_are_complete() {
+        for tool in all() {
+            let spec = tool.spec();
+            assert_eq!(spec.input["type"], "object", "{}", spec.name);
+            assert_eq!(spec.input["additionalProperties"], false, "{}", spec.name);
+            let known = spec.input["properties"].as_object().unwrap();
+            for name in spec.input["required"].as_array().unwrap() {
+                assert!(
+                    known.contains_key(name.as_str().unwrap()),
+                    "{}: {name}",
+                    spec.name
+                );
+            }
+            assert!(
+                spec.description.matches(". ").count() < 3,
+                "{}",
+                spec.description
+            );
+        }
+    }
+}

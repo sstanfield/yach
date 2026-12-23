@@ -7,10 +7,30 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// The agent that yach knows without a configuration.
 const GOOSE: (&str, &[&str]) = ("goose", &["goose", "acp"]);
+
+/// The name of the agent that is built in.
+pub const OWN_AGENT: &str = "yach";
+
+/// A model for the agent that is built in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Model {
+    /// Of an OpenAI chat API, the part before `/chat/completions`.
+    pub url: String,
+    /// The server's name for it.
+    pub model: String,
+    /// The environment variable with the key. The key itself is not in this file.
+    pub key_env: Option<String>,
+    /// Tokens that fit in its context.
+    pub context: Option<u64>,
+    /// Added to each request.
+    pub request: Map<String, Value>,
+    /// Send its thoughts back to it.
+    pub thoughts: bool,
+}
 
 /// The configuration file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +39,9 @@ pub struct Config {
     pub agent: String,
     /// Names, and the commands with their arguments. Never empty ones.
     pub agents: BTreeMap<String, Vec<String>>,
+    pub models: BTreeMap<String, Model>,
+    /// The one to use, there is one if there are models.
+    pub model: Option<String>,
     /// Edit prompts as vi does.
     pub vi: bool,
     /// Show what the model thinks.
@@ -32,6 +55,8 @@ impl Default for Config {
         Self {
             agent: name.into(),
             agents: BTreeMap::from([(name.into(), command)]),
+            models: BTreeMap::new(),
+            model: None,
             vi: false,
             thinking: true,
         }
@@ -109,6 +134,10 @@ impl Config {
                     let agents = value.as_object();
                     let agents = agents.ok_or_else(|| wrong("an object with names of agents"))?;
                     for (name, command) in agents {
+                        if name == OWN_AGENT {
+                            let text = format!("{name:?} is built in, take another name");
+                            return Err(error(&[key, name], text));
+                        }
                         let command = words(command).ok_or_else(|| {
                             let text = "must be a program and its arguments, for example";
                             let text = format!("{name:?} {text} [\"goose\", \"acp\"]");
@@ -116,6 +145,21 @@ impl Config {
                         })?;
                         config.agents.insert(name.clone(), command);
                     }
+                }
+                "models" => {
+                    let models = value.as_object();
+                    let models = models.ok_or_else(|| wrong("an object with names of models"))?;
+                    for (name, model) in models {
+                        let model = parse_model(model).map_err(|(field, text)| match field {
+                            Some(field) => error(&[key, name, &field], text),
+                            None => error(&[key, name], format!("{name:?} {text}")),
+                        })?;
+                        config.models.insert(name.clone(), model);
+                    }
+                }
+                "model" => {
+                    let name = value.as_str();
+                    config.model = Some(name.ok_or_else(|| wrong("the name of a model"))?.into());
                 }
                 "editor" => {
                     config.vi = match value.as_str() {
@@ -128,14 +172,24 @@ impl Config {
                     config.thinking = value.as_bool().ok_or_else(|| wrong("true or false"))?;
                 }
                 _ => {
-                    let text = "is not known, there are \"agent\", \"agents\", \"editor\" and \
-                                \"thinking\"";
+                    let text = "is not known, there are \"agent\", \"agents\", \"editor\", \
+                                \"model\", \"models\" and \"thinking\"";
                     return Err(error(&[key], format!("{key:?} {text}")));
                 }
             }
         }
-        if let Err(message) = config.command(&config.agent) {
+        if config.agent != OWN_AGENT
+            && let Err(message) = config.command(&config.agent)
+        {
             return Err(error(&["agent"], message));
+        }
+        match &config.model {
+            Some(name) if !config.models.contains_key(name) => {
+                let text = format!("there is no model {name:?} in \"models\"");
+                return Err(error(&["model"], text));
+            }
+            Some(_) => {}
+            None => config.model = config.models.keys().next().cloned(),
         }
         Ok(config)
     }
@@ -149,6 +203,58 @@ impl Config {
             format!("there is no agent {name:?}, \"agents\" has: {names}")
         })
     }
+}
+
+/// A model. The error has the field, if it is one, and what is wrong.
+fn parse_model(value: &Value) -> Result<Model, (Option<String>, String)> {
+    let example = "must have \"url\" and \"model\", for example {\"url\": \
+                   \"http://localhost:8000/v1\", \"model\": \"name\"}";
+    let fields = value.as_object().ok_or((None, example.to_string()))?;
+    let mut model = Model {
+        url: String::new(),
+        model: String::new(),
+        key_env: None,
+        context: None,
+        request: Map::new(),
+        thoughts: true,
+    };
+    for (key, value) in fields {
+        let wrong = |what: &str| (Some(key.clone()), format!("{key:?} must be {what}"));
+        let text = || {
+            value
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        };
+        match key.as_str() {
+            "url" => model.url = text().ok_or_else(|| wrong("an address"))?,
+            "model" => model.model = text().ok_or_else(|| wrong("the server's name for it"))?,
+            "key_env" => {
+                let name = text().ok_or_else(|| wrong("the name of an environment variable"))?;
+                model.key_env = Some(name);
+            }
+            "context" => {
+                let size = value.as_u64().filter(|size| *size > 0);
+                model.context = Some(size.ok_or_else(|| wrong("a number of tokens"))?);
+            }
+            "request" => {
+                let fields = value.as_object();
+                model.request = fields.ok_or_else(|| wrong("an object, {…}"))?.clone();
+            }
+            "thoughts" => {
+                model.thoughts = value.as_bool().ok_or_else(|| wrong("true or false"))?;
+            }
+            _ => {
+                let text = "is not known, there are \"context\", \"key_env\", \"model\", \
+                            \"request\", \"thoughts\" and \"url\"";
+                return Err((Some(key.clone()), format!("{key:?} {text}")));
+            }
+        }
+    }
+    if model.url.is_empty() || model.model.is_empty() {
+        return Err((None, example.into()));
+    }
+    Ok(model)
 }
 
 /// A list of strings that is not empty, and names a program.
@@ -284,6 +390,24 @@ mod tests {
         assert!(config.command("x").unwrap_err().contains("goose"));
     }
 
+    #[test]
+    fn models() {
+        let text = r#"{
+            "agent": "yach", "models": {
+                "b": { "url": "http://x/v1", "model": "q:low" },
+                "a": { "url": "https://y", "model": "z", "key_env": "K", "context": 1000,
+                       "request": { "stream_options": null }, "thoughts": false }
+            }
+        }"#;
+        let config = Config::parse(text).unwrap();
+        assert_eq!(config.model.as_deref(), Some("a"), "the first by name");
+        let b = &config.models["b"];
+        assert!(b.thoughts && b.key_env.is_none() && b.request.is_empty());
+        assert_eq!(config.models["a"].request["stream_options"], Value::Null);
+        // Without models it says so only when it is used.
+        assert_eq!(Config::parse(r#"{"agent": "yach"}"#).unwrap().model, None);
+    }
+
     /// The exit condition of milestone 4: line and key.
     #[test]
     fn errors_name_the_line_and_the_key() {
@@ -316,6 +440,34 @@ mod tests {
                 "\"editor\" must",
             ),
             ("{\"editor\": \"vi\",\n\"editor\": \"emacs\"}", 2, "twice"),
+            (
+                "{\"agents\": {\n\"yach\": [\"x\"]}}",
+                2,
+                "\"yach\" is built in",
+            ),
+            ("{\n\"models\": 1}", 2, "\"models\" must be"),
+            ("{\"models\": {\n\"a\": 1}}", 2, "\"a\" must have"),
+            (
+                "{\"models\": {\n\"a\": {\"url\": \"http://x\"}}}",
+                2,
+                "\"a\" must have",
+            ),
+            (
+                "{\"models\": {\"a\": {\n\"url\": 1}}}",
+                2,
+                "\"url\" must be",
+            ),
+            (
+                "{\"models\": {\"a\": {\n\"key\": \"x\"}}}",
+                2,
+                "\"key\" is not known",
+            ),
+            (
+                "{\"models\": {\"a\": {\n\"context\": 0}}}",
+                2,
+                "\"context\" must be",
+            ),
+            ("{\n\"model\": \"x\"}", 2, "no model \"x\""),
         ] {
             let error = Config::parse(text).unwrap_err();
             assert_eq!(error.line, line, "{text}: {error}");

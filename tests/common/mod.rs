@@ -16,6 +16,8 @@ macro_rules! skip_without_tmux {
     };
 }
 
+pub mod agent;
+pub mod model_server;
 pub mod tmux;
 
 /// The path of an example, built from the source as it is now. `cargo test --test x`

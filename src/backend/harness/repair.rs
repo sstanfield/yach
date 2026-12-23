@@ -1,0 +1,355 @@
+//! Calls that are not quite right. Small models make many of these mistakes.
+//!
+//! A repair happens before anybody is asked, so the user sees what will run. Only the
+//! form is repaired, where there is one way to read it. A text is never changed: half a
+//! command or half a path is an error.
+
+use serde_json::Value;
+
+/// Names that models know from other programs.
+const ALIASES: &[(&str, &[&str])] = &[
+    (
+        "read",
+        &[
+            "read_file",
+            "readfile",
+            "view",
+            "view_file",
+            "open_file",
+            "cat",
+            "ls",
+            "list_dir",
+        ],
+    ),
+    (
+        "shell",
+        &[
+            "bash",
+            "sh",
+            "zsh",
+            "terminal",
+            "exec",
+            "exec_command",
+            "execute_command",
+            "run_command",
+            "run_shell_command",
+            "run_terminal_cmd",
+        ],
+    ),
+];
+
+/// The tool that a name means.
+pub fn tool_name<'a>(name: &str, tools: &[&'a str]) -> Option<&'a str> {
+    // Some models write their own markup after it.
+    let name = name.split("<|").next().unwrap_or_default().trim();
+    let name = name
+        .strip_prefix("functions.")
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    let alias = ALIASES
+        .iter()
+        .find(|(_, others)| others.contains(&name.as_str()));
+    let name = alias.map_or(name.as_str(), |(name, _)| name);
+    tools.iter().copied().find(|tool| *tool == name)
+}
+
+/// The arguments as an object that fits the schema. The error is for the model.
+pub fn arguments(text: &str, schema: &Value) -> Result<Value, String> {
+    let text = text.trim();
+    let mut value = if text.is_empty() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        serde_json::from_str(text).or_else(|err| {
+            closed(text)
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .ok_or(format!("The arguments are not valid JSON: {err}."))
+        })?
+    };
+    fit(&mut value, schema, "")?;
+    Ok(value)
+}
+
+/// JSON with its brackets closed and without a comma before a closing one. `None` if it
+/// ends inside of a text: nobody knows how that goes on.
+fn closed(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len() + 4);
+    let mut open = Vec::new();
+    let (mut in_text, mut escaped) = (false, false);
+    let without_comma = |out: &mut String| {
+        let len = out.trim_end().trim_end_matches(',').len();
+        out.truncate(len);
+    };
+    for c in text.chars() {
+        if in_text {
+            in_text = c != '"' || escaped;
+            escaped = c == '\\' && !escaped;
+        } else {
+            match c {
+                '"' => in_text = true,
+                '{' => open.push('}'),
+                '[' => open.push(']'),
+                '}' | ']' => {
+                    if open.pop() != Some(c) {
+                        return None;
+                    }
+                    without_comma(&mut out);
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    if in_text {
+        return None;
+    }
+    if !open.is_empty() {
+        without_comma(&mut out);
+    }
+    out.extend(open.iter().rev());
+    Some(out)
+}
+
+/// Whether a value has a type of JSON Schema.
+fn is_a(value: &Value, kind: &str) -> bool {
+    match kind {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        _ => true,
+    }
+}
+
+/// Make a value fit a schema, or say why it does not. Knows the part of JSON Schema that
+/// our tools use: type, properties, required, items. Fields that are not in the schema are
+/// an error: to leave out a "directory" could do something in the wrong one.
+fn fit(value: &mut Value, schema: &Value, path: &str) -> Result<(), String> {
+    let kind = schema
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !is_a(value, kind) {
+        let other = match (&*value, kind) {
+            (Value::String(text), "integer" | "number" | "boolean" | "array" | "object") => {
+                serde_json::from_str(text.trim()).ok()
+            }
+            // 20.0
+            (Value::Number(n), "integer") => n
+                .as_f64()
+                .filter(|n| n.fract() == 0.0 && n.abs() < 1e15)
+                .map(|n| Value::from(n as i64)),
+            (_, "array") => Some(Value::Array(vec![value.clone()])),
+            _ => None,
+        };
+        match other.filter(|other| is_a(other, kind)) {
+            Some(other) => *value = other,
+            None => {
+                let name = if path.is_empty() {
+                    "The arguments"
+                } else {
+                    path
+                };
+                return Err(format!("{name} must be of type {kind}."));
+            }
+        }
+    }
+    match value {
+        Value::Object(fields) => {
+            let Some(known) = schema.get("properties").and_then(Value::as_object) else {
+                return Ok(());
+            };
+            let required = |name: &str| {
+                let list = schema.get("required").and_then(Value::as_array);
+                list.is_some_and(|list| list.iter().any(|field| field == name))
+            };
+            fields.retain(|name, value| !value.is_null() || required(name));
+            let within = |name: &str| match path {
+                "" => name.to_string(),
+                path => format!("{path}.{name}"),
+            };
+            let names = || {
+                known
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            for (name, value) in fields.iter_mut() {
+                let schema = known.get(name).ok_or_else(|| {
+                    format!("There is no argument {}, only: {}.", within(name), names())
+                })?;
+                fit(value, schema, &within(name))?;
+            }
+            let missing = known
+                .keys()
+                .find(|name| required(name) && !fields.contains_key(*name));
+            missing.map_or(Ok(()), |name| {
+                Err(format!("The argument {} is missing.", within(name)))
+            })
+        }
+        Value::Array(list) => {
+            let Some(schema) = schema.get("items") else {
+                return Ok(());
+            };
+            let mut numbered = list.iter_mut().enumerate();
+            numbered.try_for_each(|(at, item)| fit(item, schema, &format!("{path}[{at}]")))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether an answer is only a call that the model wrote as text. It thinks then that
+/// something ran.
+pub fn is_call_in_text(text: &str, tools: &[&str]) -> bool {
+    let text = text.trim();
+    if ["<tool_call>", "<function=", "<|tool_call"]
+        .iter()
+        .any(|tag| text.starts_with(tag))
+    {
+        return true;
+    }
+    let inner = text
+        .strip_prefix("```")
+        .and_then(|rest| rest.strip_suffix("```")?.split_once('\n'))
+        .map_or(text, |(_, inner)| inner);
+    let Ok(Value::Object(call)) = serde_json::from_str(inner) else {
+        return false;
+    };
+    let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
+    tool_name(name, tools).is_some()
+        && ["arguments", "parameters", "input"]
+            .iter()
+            .any(|field| call.contains_key(*field))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const TOOLS: [&str; 2] = ["read", "shell"];
+
+    #[test]
+    fn names() {
+        for (name, tool) in [
+            ("read", Some("read")),
+            ("Read", Some("read")),
+            ("Bash", Some("shell")),
+            ("functions.shell", Some("shell")),
+            ("read<|channel|>json", Some("read")),
+            ("rm", None),
+            ("", None),
+        ] {
+            assert_eq!(tool_name(name, &TOOLS), tool, "{name}");
+        }
+        // Every alias is one of a single tool, and is no other tool.
+        for (at, (tool, names)) in ALIASES.iter().enumerate() {
+            for name in *names {
+                let others = ALIASES.iter().enumerate().filter(|(n, _)| *n != at);
+                assert!(name != tool);
+                assert!(
+                    others
+                        .clone()
+                        .all(|(_, (t, n))| t != name && !n.contains(name))
+                );
+            }
+        }
+    }
+
+    fn schema() -> Value {
+        json!({"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"},
+            "limit": {"type": "integer"},
+            "all": {"type": "boolean"},
+            "edits": {"type": "array", "items": {"type": "object", "required": ["old"],
+                "properties": {"old": {"type": "string"}}}}}})
+    }
+
+    #[test]
+    fn one_way_to_read_it() {
+        for (text, expected) in [
+            (r#"{"path": "a"}"#, json!({"path": "a"})),
+            (
+                r#"{"path": "a", "limit": "20", "all": "false"}"#,
+                json!({"path": "a", "limit": 20, "all": false}),
+            ),
+            (
+                r#"{"path": "a", "limit": 20.0}"#,
+                json!({"path": "a", "limit": 20}),
+            ),
+            (r#"{"path": "a", "limit": null}"#, json!({"path": "a"})),
+            (
+                r#"{"path": "a", "edits": {"old": "x"}}"#,
+                json!({"path": "a", "edits": [{"old": "x"}]}),
+            ),
+            (
+                r#"{"path": "a", "edits": "[{\"old\": \"x\"}]"}"#,
+                json!({"path": "a", "edits": [{"old": "x"}]}),
+            ),
+            (
+                r#"{"path": "a,}", "edits": [{"old": "\"]"},"#,
+                json!({"path": "a,}", "edits": [{"old": "\"]"}]}),
+            ),
+            (r#"{"path": "a",}"#, json!({"path": "a"})),
+            // A text stays as it is, also one that looks like something else.
+            (r#"{"path": " 20 "}"#, json!({"path": " 20 "})),
+        ] {
+            assert_eq!(arguments(text, &schema()), Ok(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn what_stays_wrong() {
+        for (text, part) in [
+            // Half a command could do anything.
+            (r#"{"path": "/tmp/a"#, "not valid JSON"),
+            (r#"{"path": "a"]"#, "not valid JSON"),
+            ("path: a", "not valid JSON"),
+            ("[1]", "of type object"),
+            ("", "argument path is missing"),
+            (r#"{"path": null}"#, "path must be of type string"),
+            (r#"{"path": 7}"#, "path must be of type string"),
+            (
+                r#"{"path": "a", "limit": "many"}"#,
+                "limit must be of type integer",
+            ),
+            (r#"{"path": "a", "limit": 1.5}"#, "limit must be"),
+            (
+                r#"{"path": "a", "dir": "/"}"#,
+                "no argument dir, only: all, edits, limit, path",
+            ),
+            (
+                r#"{"path": "a", "edits": [{"old": "x"}, {}]}"#,
+                "edits[1].old is missing",
+            ),
+        ] {
+            let error = arguments(text, &schema()).unwrap_err();
+            assert!(error.contains(part), "{text}: {error}");
+        }
+        let deep = "[".repeat(100_000);
+        assert!(arguments(&deep, &schema()).is_err());
+    }
+
+    #[test]
+    fn calls_in_a_text() {
+        for (text, is_call) in [
+            ("<tool_call>\n{\"name\": \"read\"}", true),
+            (
+                "```json\n{\"name\": \"bash\", \"arguments\": {}}\n```",
+                true,
+            ),
+            (
+                "{\"name\": \"read\", \"parameters\": {\"path\": \"x\"}}",
+                true,
+            ),
+            ("{\"name\": \"yach\", \"arguments\": {}}", false),
+            ("{\"name\": \"read\"}", false),
+            ("Use <tool_call> for that.", false),
+            ("", false),
+        ] {
+            assert_eq!(is_call_in_text(text, &TOOLS), is_call, "{text}");
+        }
+    }
+}
