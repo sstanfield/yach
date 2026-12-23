@@ -72,8 +72,11 @@ enum Place {
 /// Reads an answer piece by piece.
 #[derive(Default)]
 pub struct Parser {
-    /// What is not a whole line yet, and how much of it has no end of a line.
+    /// The line that is not complete yet. Before it, as long as this may be one JSON
+    /// text, all lines so far.
     buffer: Vec<u8>,
+    /// Where that line starts, and how far it has no end.
+    start: usize,
     searched: usize,
     size: usize,
     reply: Reply,
@@ -112,13 +115,20 @@ impl Parser {
             .and_then(|rest| rest.iter().position(|b| *b == b'\n'))
         {
             let end = self.searched + at;
-            let line = self.buffer.get(from..end).unwrap_or_default().to_vec();
+            // Only this line: with those before it a long body would take hours.
+            let line = self.buffer.get(self.start..end).unwrap_or_default();
+            let line = line.to_vec();
             self.searched = end + 1;
-            if self.line(&line, &mut deltas)? {
+            self.line(&line, &mut deltas)?;
+            // Empty lines and comments can come before a JSON text too.
+            let is_nothing = line.trim_ascii().is_empty() || line.starts_with(b":");
+            if self.is_stream || (from == self.start && is_nothing) {
                 from = self.searched;
             }
+            self.start = self.searched;
         }
         self.buffer.drain(..from);
+        self.start -= from;
         self.searched = self.buffer.len();
         if self.size > MAX_ANSWER || self.buffer.len() > MAX_LINE {
             return Err("the answer of the server is too long".into());
@@ -126,11 +136,11 @@ impl Parser {
         Ok(deltas)
     }
 
-    /// Take a line. False if it has to stay because it may be part of a JSON text.
-    fn line(&mut self, line: &[u8], deltas: &mut Vec<Delta>) -> Result<bool, String> {
+    /// Take a line of a stream.
+    fn line(&mut self, line: &[u8], deltas: &mut Vec<Delta>) -> Result<(), String> {
         let Some(data) = line.strip_prefix(b"data:") else {
-            // An empty line, a comment, or a field like "event:".
-            return Ok(self.is_stream || line.starts_with(b":"));
+            // An empty line, a comment, a field like "event:", or this is no stream.
+            return Ok(());
         };
         self.is_stream = true;
         let data = data.trim_ascii();
@@ -144,7 +154,7 @@ impl Parser {
                 .map_err(|err| format!("the server sent something that is not JSON: {err}"))?;
             self.event(&event, deltas)?;
         }
-        Ok(true)
+        Ok(())
     }
 
     fn event(&mut self, event: &Value, deltas: &mut Vec<Delta>) -> Result<(), String> {
@@ -202,8 +212,11 @@ impl Parser {
                     if let Some(rest) = start.strip_prefix(OPEN) {
                         self.held = rest.into();
                         self.place = Place::Thoughts;
+                    } else if start.is_empty() {
+                        // Space at the start is not used, and there can be much of it.
+                        self.held.clear();
+                        return;
                     } else if OPEN.starts_with(start) {
-                        // It is empty, or could still become the tag.
                         return;
                     } else {
                         self.place = Place::Text;
@@ -281,7 +294,7 @@ impl Parser {
         let mut deltas = Vec::new();
         let rest = std::mem::take(&mut self.buffer);
         // The last line may have no end, and be the only one with data.
-        let last = rest.rsplit(|b| *b == b'\n').next().unwrap_or_default();
+        let last = rest.get(self.start..).unwrap_or_default();
         if self.is_stream || last.starts_with(b"data:") {
             self.line(last, &mut deltas)?;
         } else {
@@ -580,6 +593,21 @@ mod tests {
         // Comments, other fields, no space, no end of the last line, Windows line ends.
         let body = ": waiting\r\n\r\nevent: x\r\ndata:{\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}";
         assert_eq!(parse(body).unwrap().text, "a");
+        // Other lines come first, and the stream has more than one event.
+        for start in [
+            "event: message\n",
+            "\n",
+            "id: 1\r\nevent: message\r\n",
+            ": hi\n\n",
+        ] {
+            let body =
+                start.to_string() + &stream(&[json!({"content": "a"}), json!({"content": "b"})]);
+            assert_eq!(parse(&body).unwrap().text, "ab", "{start:?}");
+        }
+        assert_eq!(
+            parse(&format!(": hi\n\n: hi\n{whole}\n")).unwrap().text,
+            "hi"
+        );
         for (body, part) in [
             ("", "did not send"),
             ("<html>no</html>", "did not send"),
@@ -597,6 +625,17 @@ mod tests {
             let error = parse(body).unwrap_err();
             assert!(error.contains(part), "{body}: {error}");
         }
+    }
+
+    /// H8: a page instead of an answer took seconds for 1 MiB, and hours at the limit.
+    #[test]
+    fn time_grows_with_the_size() {
+        let start = std::time::Instant::now();
+        for body in ["\n", "x\n"] {
+            let body = body.repeat(4 * 1024 * 1024 / body.len());
+            assert!(parse_in(&body, 16 * 1024).is_err());
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

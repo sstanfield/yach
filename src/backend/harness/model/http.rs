@@ -339,13 +339,24 @@ fn by_curl(
     // It reads all of this before it does anything.
     let _ = stdin.write_all(config.as_bytes());
     drop(stdin);
+    let said = start_of(stderr);
     let result = read_answer(BufReader::new(stdout), sender);
-    let mut said = String::new();
-    let _ = stderr.take(4096).read_to_string(&mut said);
+    let said = said.join().unwrap_or_default();
     match said.trim() {
         "" => result,
         said => Err(format!("cannot reach {}: {said}", target.authority())),
     }
+}
+
+/// The first part of what comes. All of it is read, at the same time as something else, or
+/// the other side would wait for us.
+fn start_of(mut from: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut start = Vec::new();
+        let _ = from.by_ref().take(4096).read_to_end(&mut start);
+        let _ = io::copy(&mut from, &mut io::sink());
+        String::from_utf8_lossy(&start).into_owned()
+    })
 }
 
 /// A line without its end.
@@ -617,6 +628,18 @@ mod tests {
         let answer = post(&target, "/x", None, Vec::new());
         let error = answer.next(LIMIT).unwrap().unwrap_err();
         assert!(error.starts_with("cannot connect to 127.0.0.1"), "{error}");
+    }
+
+    #[test]
+    fn long_errors_of_curl() {
+        let (reader, mut writer) = io::pipe().unwrap();
+        let said = start_of(reader);
+        // More than a pipe holds, and cut inside of a character.
+        let text = format!("why{}", "\u{e4}".repeat(200_000));
+        writer.write_all(text.as_bytes()).unwrap();
+        drop(writer);
+        let said = said.join().unwrap();
+        assert!(said.starts_with("why\u{e4}") && said.len() < 5000);
     }
 
     /// The way that is taken for https without the feature `tls`, here without TLS.
