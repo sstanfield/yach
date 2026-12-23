@@ -612,9 +612,8 @@ mod tests {
 
     #[test]
     fn nobody_is_there() {
-        let server = TcpListener::bind("127.0.0.1:0").unwrap();
-        let target = Target::parse(&format!("http://{}", server.local_addr().unwrap())).unwrap();
-        drop(server);
+        // Not one that was free a moment ago: another test may have it now.
+        let target = Target::parse("http://127.0.0.1:1").unwrap();
         let answer = post(&target, "/x", None, Vec::new());
         let error = answer.next(LIMIT).unwrap().unwrap_err();
         assert!(error.starts_with("cannot connect to 127.0.0.1"), "{error}");
