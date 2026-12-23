@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::{
-    AgentCommand, AgentEvent, AgentInfo, CloseReason, Command, Cost, Diff, Features, Location,
-    MessageId, PermissionAsk, PermissionId, PlanEntry, Request, Role, SessionId, SessionOption,
-    StopReason, Tokens, ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState, Usage,
+    AgentCommand, AgentEvent, AgentInfo, CloseReason, Command, Cost, Diff, Fate, Features,
+    Location, MessageId, PermissionAsk, PermissionId, PlanEntry, Request, Role, SessionId,
+    SessionOption, SteerId, StopReason, Tokens, ToolContent, ToolId, ToolKind, ToolPatch,
+    ToolStatus, TurnState, Usage,
 };
 
 /// The most text a block keeps.
@@ -40,6 +41,43 @@ pub enum Kind {
     Notice(Level),
     /// The end of a turn.
     Ended(Ended),
+}
+
+/// A prompt that the agent has not taken in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queued {
+    pub text: String,
+    pub offer: Offer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// Only yach knows of it.
+    None,
+    /// The agent has it and will take it in at its next step. There is no way to get
+    /// it back.
+    Made(SteerId),
+    /// The agent has it and keeps it, also when the turn is cancelled: then it is read
+    /// with the next prompt.
+    Kept(SteerId),
+    /// The agent did not want it now. It waits for the end of the turn.
+    Refused,
+}
+
+impl Queued {
+    /// It cannot be taken back.
+    fn is_with_agent(&self) -> bool {
+        matches!(self.offer, Offer::Made(_) | Offer::Kept(_))
+    }
+}
+
+impl From<String> for Queued {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            offer: Offer::None,
+        }
+    }
 }
 
 /// What a turn took.
@@ -160,6 +198,10 @@ pub struct Turn {
     /// The user was told that it does not stop.
     told: bool,
     tools: usize,
+    /// It was cancelled to send what waits.
+    sends_next: bool,
+    /// Its first block.
+    first: usize,
     tokens: Option<Tokens>,
     /// The usage when it started.
     before: Usage,
@@ -215,7 +257,7 @@ pub struct State {
     pub blocks: Vec<Block>,
     pub turn: Option<Turn>,
     /// Prompts that wait for the turn to end.
-    pub queue: VecDeque<String>,
+    pub queue: VecDeque<Queued>,
     /// Permission requests that wait for the user, the oldest first.
     pub asks: VecDeque<Ask>,
     pub options: Vec<SessionOption>,
@@ -228,6 +270,7 @@ pub struct State {
     plan: Option<usize>,
     /// The end of the last turn, and the usage before that turn.
     ended: Option<(usize, Usage)>,
+    next_steer: u64,
 }
 
 impl State {
@@ -257,6 +300,7 @@ impl State {
             tools: HashMap::new(),
             plan: None,
             ended: None,
+            next_steer: 0,
         }
     }
 
@@ -279,11 +323,14 @@ impl State {
             Kind::Tool(tool) => matches!(tool.state, ToolState::Pending | ToolState::Running),
             _ => false,
         };
-        // Only this turn can have them.
-        let turn = self.blocks.iter().rev();
-        turn.take_while(|b| b.kind != Kind::Prompt)
-            .filter(active)
-            .count()
+        // Only this turn can have them. A prompt can also be in the middle of it.
+        let is_prompt = |b: &Block| b.kind == Kind::Prompt;
+        let first = match &self.turn {
+            Some(turn) => turn.first,
+            None => self.blocks.iter().rposition(is_prompt).unwrap_or(0),
+        };
+        let turn = self.blocks.get(first..).unwrap_or_default();
+        turn.iter().filter(active).count()
     }
 
     /// Finished and all steps of the plan.
@@ -384,6 +431,7 @@ impl State {
             let why = "the agent was restarted".into();
             self.turn_ended(&StopReason::Error(why), now);
         }
+        self.forget_offers();
         self.asks.clear();
         self.opening = None;
         self.phase = Phase::Starting;
@@ -409,7 +457,7 @@ impl State {
         if self.blocks.last().is_some_and(|b| b.kind == Kind::Prompt) {
             self.blocks.pop();
         }
-        self.queue.push_front(text);
+        self.queue.push_front(text.into());
     }
 
     /// The session is there: what was collected takes the place of what we had.
@@ -435,6 +483,8 @@ impl State {
             }
             return;
         }
+        // The agent keeps those for the session that we left.
+        self.queue.retain(|q| !matches!(q.offer, Offer::Kept(_)));
         self.title = new.title;
         self.usage = new.usage;
         // Without a transcript there are only messages about the start.
@@ -460,7 +510,10 @@ impl State {
             return None;
         }
         let session = self.session.clone()?;
-        let text = self.queue.pop_front()?;
+        // One that the agent has does not start a turn.
+        let at = self.queue.iter().position(|q| !q.is_with_agent())?;
+        let text = self.queue.remove(at)?.text;
+        self.kept_are_taken();
         self.push(Kind::Prompt, &text);
         self.plan = None;
         self.turns += 1;
@@ -469,10 +522,107 @@ impl State {
             cancelling: None,
             told: false,
             tools: 0,
+            sends_next: false,
+            first: self.blocks.len(),
             tokens: None,
             before: self.usage.clone(),
         });
         Some(Command::Prompt { session, text })
+    }
+
+    /// The next prompt for the agent to take in while it works. It counts as offered.
+    pub fn next_steer(&mut self) -> Option<Command> {
+        let is_working = self.turn.as_ref().is_some_and(|t| t.cancelling.is_none());
+        if !is_working || !self.features.steer {
+            return None;
+        }
+        let session = self.session.clone()?;
+        let mut rest = self.queue.iter_mut();
+        let next = rest.find(|q| !q.is_with_agent())?;
+        // A command of the agent is only one at the start of a turn. What was typed
+        // after something that has to wait must not overtake it.
+        if next.offer == Offer::Refused || next.text.starts_with('/') {
+            return None;
+        }
+        let id = SteerId(self.next_steer);
+        self.next_steer += 1;
+        next.offer = Offer::Made(id);
+        let text = next.text.clone();
+        Some(Command::Steer { session, id, text })
+    }
+
+    /// What became of a prompt that the agent got while it works.
+    fn steered(&mut self, id: SteerId, fate: Fate) {
+        let is_it = |q: &Queued| q.offer == Offer::Made(id) || q.offer == Offer::Kept(id);
+        let Some(at) = self.queue.iter().position(is_it) else {
+            return;
+        };
+        let offer = match fate {
+            Fate::Refused => Offer::Refused,
+            Fate::Kept => Offer::Kept(id),
+            Fate::Taken => {
+                if let Some(queued) = self.queue.remove(at) {
+                    self.taken(&queued.text);
+                }
+                return;
+            }
+        };
+        if let Some(queued) = self.queue.get_mut(at) {
+            queued.offer = offer;
+        }
+    }
+
+    /// The agent did not get this one.
+    pub fn not_steered(&mut self, id: SteerId) {
+        self.steered(id, Fate::Refused);
+    }
+
+    /// A prompt that did not start a turn is part of the transcript now.
+    fn taken(&mut self, text: &str) {
+        self.push(Kind::Prompt, text);
+        self.turns += 1;
+    }
+
+    /// The agent has read all that it kept.
+    fn kept_are_taken(&mut self) {
+        let is_kept = |q: &Queued| matches!(q.offer, Offer::Kept(_));
+        let (kept, rest) = self.queue.drain(..).partition(is_kept);
+        self.queue = rest;
+        let kept: VecDeque<Queued> = kept;
+        kept.iter().for_each(|queued| self.taken(&queued.text));
+    }
+
+    /// Everything that waits, for the editor. What the agent keeps would be read twice.
+    pub fn give_back(&mut self) -> Vec<String> {
+        let is_kept = |q: &Queued| matches!(q.offer, Offer::Kept(_));
+        let (kept, rest) = self.queue.drain(..).partition(is_kept);
+        self.queue = kept;
+        let rest: VecDeque<Queued> = rest;
+        rest.into_iter().map(|queued| queued.text).collect()
+    }
+
+    /// The agent that had them is gone.
+    fn forget_offers(&mut self) {
+        let offers = self.queue.iter_mut().map(|q| &mut q.offer);
+        offers.for_each(|offer| *offer = Offer::None);
+    }
+
+    /// Cancel the turn to send what waits.
+    pub fn send_now(&mut self, now: Instant) -> Option<Command> {
+        let command = self.cancel(now)?;
+        if let Some(turn) = &mut self.turn {
+            turn.sends_next = true;
+        }
+        Some(command)
+    }
+
+    /// Take the last prompt with this text out of the queue, if the agent does not
+    /// have it. Returns its place.
+    pub fn recall(&mut self, text: &str) -> Option<usize> {
+        let is_it = |q: &Queued| q.text == text && !q.is_with_agent();
+        let at = self.queue.iter().rposition(is_it)?;
+        self.queue.remove(at);
+        Some(at)
     }
 
     /// The command to cancel the turn, if there is one.
@@ -564,6 +714,7 @@ impl State {
                     turn.tokens = Some(tokens);
                 }
             }
+            AgentEvent::Steered { id, fate, .. } => self.steered(id, fate),
             AgentEvent::Title { title, .. } => self.title = title,
             AgentEvent::Failed { request, message } => {
                 let what = match request {
@@ -593,6 +744,7 @@ impl State {
                 }
                 self.asks.clear();
                 self.opening = None;
+                self.forget_offers();
                 self.phase = Phase::Closed(reason);
             }
         }
@@ -600,6 +752,24 @@ impl State {
 
     fn turn_ended(&mut self, reason: &StopReason, now: Instant) {
         let turn = self.turn.take();
+        if !matches!(reason, StopReason::Cancelled | StopReason::Error(_)) {
+            self.kept_are_taken();
+        }
+        // What the agent did not get to, or did not want then.
+        for queued in &mut self.queue {
+            if !matches!(queued.offer, Offer::Kept(_)) {
+                queued.offer = Offer::None;
+            }
+        }
+        // It reads what it kept only with another prompt. If there is none it is better
+        // that it reads the last one twice than that nothing happens.
+        let sends_next = turn.as_ref().is_some_and(|turn| turn.sends_next);
+        if sends_next
+            && self.queue.iter().all(Queued::is_with_agent)
+            && let Some(last) = self.queue.back_mut()
+        {
+            last.offer = Offer::None;
+        }
         self.asks.clear();
         self.interrupt_tools(now);
         match reason {
@@ -830,6 +1000,7 @@ mod tests {
         let features = Features {
             load_session: true,
             list_sessions: true,
+            steer: true,
         };
         state.apply(AgentEvent::Ready { agent, features }, Instant::now());
         assert!(state.next_session().is_some());
@@ -900,7 +1071,7 @@ mod tests {
             assert!(matches!(command, Some(Command::LoadSession { .. })));
             assert_eq!(state.activity(), Activity::Starting);
             say_in(state, "old", "history");
-            state.queue.push_back("later".into());
+            state.queue.push_back("later".to_string().into());
             assert_eq!(state.next_prompt(Instant::now()), None, "not yet");
         };
         load(&mut state);
@@ -931,7 +1102,7 @@ mod tests {
     fn a_restart_keeps_the_transcript() {
         let now = Instant::now();
         let mut state = state();
-        state.queue.push_back("a".into());
+        state.queue.push_back("a".to_string().into());
         assert!(state.next_prompt(now).is_some());
         say_in(&mut state, "s", "ours");
         state.restarted(now);
@@ -941,7 +1112,7 @@ mod tests {
             let agent = AgentInfo::default();
             let features = Features {
                 load_session,
-                list_sessions: false,
+                ..Features::default()
             };
             state.apply(AgentEvent::Ready { agent, features }, now);
             state.next_session()
@@ -972,7 +1143,7 @@ mod tests {
     fn an_agent_that_does_not_stop() {
         let now = Instant::now();
         let mut state = state();
-        state.queue.push_back("a".into());
+        state.queue.push_back("a".to_string().into());
         assert!(state.next_prompt(now).is_some());
         assert!(!state.ignores_cancel(now + CANCEL_LIMIT * 2));
         assert!(state.cancel(now).is_some());
@@ -985,10 +1156,10 @@ mod tests {
     fn a_prompt_that_was_not_sent_comes_back() {
         let now = Instant::now();
         let mut state = state();
-        state.queue.extend(["a".into(), "b".into()]);
+        state.queue.extend(["a", "b"].map(|t| t.to_string().into()));
         assert!(state.next_prompt(now).is_some());
         state.not_sent("a".into());
-        assert_eq!(state.queue, ["a", "b"]);
+        assert!(state.queue.iter().map(|q| &q.text).eq(["a", "b"]));
         assert_eq!((state.blocks.len(), state.turns), (0, 0));
         assert_eq!(state.activity(), Activity::Idle);
     }
@@ -1082,7 +1253,9 @@ mod tests {
     fn prompts_wait_for_their_turn() {
         let mut state = state();
         let now = Instant::now();
-        state.queue.extend(["one".to_string(), "two".to_string()]);
+        state
+            .queue
+            .extend(["one", "two"].map(|t| t.to_string().into()));
         assert!(state.next_prompt(now).is_some());
         assert_eq!(state.activity(), Activity::Working);
         assert_eq!(state.next_prompt(now), None);
@@ -1162,7 +1335,7 @@ mod tests {
     fn turn(state: &mut State, tools: usize, used: u64, total: u64) -> Ended {
         let now = Instant::now();
         let session = state.session.clone().unwrap();
-        state.queue.push_back("x".into());
+        state.queue.push_back("x".to_string().into());
         state.next_prompt(now).unwrap();
         for n in 0..tools {
             let id = ToolId(format!("{}-{n}", state.turns));
@@ -1227,5 +1400,107 @@ mod tests {
         assert_eq!(turn(&mut state, 1, 200, 200).tokens, None);
         // The numbers of the turn before.
         assert_eq!(turn(&mut state, 0, 200, 200).tokens, None);
+    }
+    fn queued(state: &State) -> Vec<(&str, Offer)> {
+        let queue = state.queue.iter();
+        queue.map(|q| (q.text.as_str(), q.offer)).collect()
+    }
+
+    #[test]
+    fn prompts_for_an_agent_that_works() {
+        let now = Instant::now();
+        let mut state = state();
+        let add = |state: &mut State, texts: &[&str]| {
+            let texts = texts.iter().map(|t| t.to_string().into());
+            state.queue.extend(texts);
+        };
+        add(&mut state, &["a", "b", "c", "/compact", "d"]);
+        assert_eq!(state.next_steer(), None, "nothing runs");
+        state.next_prompt(now).unwrap();
+        tool(&mut state, "t", ToolPatch::default());
+        let ids: Vec<SteerId> = std::iter::from_fn(|| match state.next_steer()? {
+            Command::Steer { id, .. } => Some(id),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+        // Nothing overtakes the command.
+        assert_eq!(ids.len(), 2);
+        state.steered(ids[0], Fate::Taken);
+        assert_eq!(texts(&state), ["a", "", "b"]);
+        assert_eq!(state.active_tools(), 1, "the one before the prompt");
+        state.steered(ids[1], Fate::Refused);
+        assert_eq!(state.next_steer(), None);
+        let all = [
+            ("c", Offer::Refused),
+            ("/compact", Offer::None),
+            ("d", Offer::None),
+        ];
+        assert_eq!(queued(&state), all);
+        // The user takes one back.
+        assert_eq!(state.recall("d"), Some(2));
+        assert_eq!(state.recall("d"), None);
+        idle(&mut state, StopReason::Done);
+        assert_eq!(queued(&state)[0], ("c", Offer::None));
+    }
+
+    /// What the agent has cannot be taken back, but is sent again if it did not get to
+    /// it.
+    #[test]
+    fn an_offered_prompt_that_nobody_took() {
+        let mut state = state();
+        state.queue.extend(["a", "b"].map(|t| t.to_string().into()));
+        state.next_prompt(Instant::now()).unwrap();
+        assert!(state.next_steer().is_some());
+        assert_eq!(state.recall("b"), None);
+        idle(&mut state, StopReason::Done);
+        let next = state.next_prompt(Instant::now());
+        assert!(matches!(next, Some(Command::Prompt { text, .. }) if text == "b"));
+    }
+    /// As opencode does it: a cancel does not make it forget them.
+    #[test]
+    fn prompts_that_the_agent_keeps() {
+        let now = Instant::now();
+        let keep = |state: &mut State, texts: &[&str]| {
+            let texts = texts.iter().map(|t| t.to_string().into());
+            state.queue.extend(texts);
+            state.next_prompt(now).unwrap();
+            while let Some(Command::Steer { id, .. }) = state.next_steer() {
+                state.steered(id, Fate::Kept);
+            }
+        };
+        // Read before the end, even if it did not say so.
+        let mut state1 = state();
+        keep(&mut state1, &["a", "b"]);
+        idle(&mut state1, StopReason::Done);
+        assert_eq!(queued(&state1), []);
+        assert!(texts(&state1).contains(&"b"));
+        // Cancelled: not for the editor, and read with the next one.
+        let mut state2 = state();
+        keep(&mut state2, &["a", "b"]);
+        state2.cancel(now).unwrap();
+        assert!(state2.give_back().is_empty());
+        idle(&mut state2, StopReason::Cancelled);
+        assert_eq!(state2.next_prompt(now), None, "it does not start a turn");
+        state2.queue.push_back("c".to_string().into());
+        assert!(state2.next_prompt(now).is_some());
+        assert!(texts(&state2).ends_with(&["b", "c"]));
+        // To send it now it has to be sent again.
+        let mut state3 = state();
+        keep(&mut state3, &["a", "b", "c"]);
+        state3.send_now(now).unwrap();
+        idle(&mut state3, StopReason::Cancelled);
+        let next = state3.next_prompt(now);
+        assert!(matches!(next, Some(Command::Prompt { text, .. }) if text == "c"));
+        assert!(texts(&state3).ends_with(&["b", "c"]));
+        // A new agent has nothing.
+        let mut state4 = state();
+        keep(&mut state4, &["a", "b"]);
+        idle(&mut state4, StopReason::Error("gone".into()));
+        let reason = CloseReason::Failed {
+            message: String::new(),
+            stderr: Vec::new(),
+        };
+        state4.apply(AgentEvent::Closed(reason), now);
+        assert_eq!(state4.give_back(), ["b"]);
     }
 }

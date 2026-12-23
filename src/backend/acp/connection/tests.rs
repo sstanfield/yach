@@ -532,3 +532,124 @@ fn unknown_things_are_logged_without_their_content() {
     };
     assert_eq!(output.events, [tool]);
 }
+
+/// A running turn in the session s of an agent with this answer to `initialize`.
+fn working(extra: &Value) -> Connection {
+    let mut connection = Connection::default();
+    connection.start();
+    let mut result = json!({"protocolVersion": 1});
+    let fields = extra.as_object().unwrap().clone();
+    result.as_object_mut().unwrap().extend(fields);
+    receive(&mut connection, &json!({"id": 0, "result": result}));
+    let prompt = Command::Prompt {
+        session: sid(),
+        text: "a".into(),
+    };
+    connection.submit(prompt).unwrap();
+    connection
+}
+
+fn steer(id: u64) -> Command {
+    Command::Steer {
+        session: sid(),
+        id: SteerId(id),
+        text: "b".into(),
+    }
+}
+
+fn steered(id: u64, fate: Fate) -> AgentEvent {
+    AgentEvent::Steered {
+        session: sid(),
+        id: SteerId(id),
+        fate,
+    }
+}
+
+/// As goose 1.64.0 does it.
+#[test]
+fn goose_takes_a_prompt_while_it_works() {
+    let mut connection = working(&json!({"agentCapabilities": {"_meta": {"goose": {}}}}));
+    let update = |update: Value| json!({"method": "session/update", "params": {"sessionId": "s", "update": update}});
+    let run = |id: Value| {
+        update(json!({"sessionUpdate": "session_info_update",
+            "_meta": {"goose": {"activeRunId": id}}}))
+    };
+    // Its run is not known yet.
+    let output = connection.submit(steer(1)).unwrap();
+    assert_eq!(output, Output::default());
+    let output = receive(&mut connection, &run(json!("r")));
+    let line = &sent(&output)[0];
+    assert_eq!(line["method"], "_goose/unstable/session/steer");
+    assert_eq!(line["params"]["expectedRunId"], "r");
+    assert_eq!(line["params"]["prompt"][0]["text"], "b");
+    // It has it, but the model does not.
+    let answer = json!({"id": line["id"], "result": {"runId": "r", "messageId": "m"}});
+    assert_eq!(receive(&mut connection, &answer), Output::default());
+    let chunk = |message: &str| {
+        update(
+            json!({"sessionUpdate": "user_message_chunk", "messageId": message,
+            "content": {"type": "text", "text": "b"}}),
+        )
+    };
+    let output = receive(&mut connection, &chunk("m"));
+    assert_eq!(output.events, [steered(1, Fate::Taken)]);
+    // Others are text.
+    let output = receive(&mut connection, &chunk("other"));
+    assert!(matches!(output.events[..], [AgentEvent::Text { .. }]));
+
+    let output = connection.submit(steer(2)).unwrap();
+    let error = json!({"code": -32602, "message": "no"});
+    let output = receive(
+        &mut connection,
+        &json!({"id": sent(&output)[0]["id"], "error": error}),
+    );
+    assert_eq!(output.events[0], steered(2, Fate::Refused));
+    receive(&mut connection, &run(Value::Null));
+    receive(
+        &mut connection,
+        &json!({"id": 1, "result": {"stopReason": "end_turn"}}),
+    );
+    // Too late.
+    let output = connection.submit(steer(3)).unwrap();
+    assert_eq!(output.events, [steered(3, Fate::Refused)]);
+}
+
+/// As opencode 2.5.1 does it.
+#[test]
+fn an_agent_that_announces_steering() {
+    let mut connection = working(&json!({"_meta": {"steering": {"supported": true}}}));
+    for (id, outcome, fate) in [(1, "injected", Fate::Kept), (2, "something", Fate::Refused)] {
+        let output = connection.submit(steer(id)).unwrap();
+        let line = &sent(&output)[0];
+        assert_eq!(line["method"], "_session/steering");
+        let answer = json!({"id": line["id"], "result": {"outcome": outcome}});
+        let output = receive(&mut connection, &answer);
+        assert_eq!(output.events, [steered(id, fate)]);
+    }
+    // It is read when another message starts.
+    let mut write = |kind: &str, message: &str| {
+        let update = json!({"sessionUpdate": kind, "messageId": message,
+            "content": {"type": "text", "text": "x"}});
+        let params = json!({"sessionId": "s", "update": update});
+        let message = json!({"method": "session/update", "params": params});
+        receive(&mut connection, &message).events
+    };
+    // The first one could be from before, nobody knows.
+    let events = write("agent_thought_chunk", "m1:reasoning:0");
+    assert_eq!(events[0], steered(1, Fate::Taken));
+    assert_eq!(write("agent_message_chunk", "m1").len(), 1);
+    let output = connection.submit(steer(3)).unwrap();
+    let answer = json!({"id": sent(&output)[0]["id"], "result": {"outcome": "injected"}});
+    receive(&mut connection, &answer);
+    let mut write = |message: &str| {
+        let update = json!({"sessionUpdate": "agent_message_chunk", "messageId": message,
+            "content": {"type": "text", "text": "x"}});
+        let params = json!({"sessionId": "s", "update": update});
+        let message = json!({"method": "session/update", "params": params});
+        receive(&mut connection, &message).events
+    };
+    assert_eq!(write("m1").len(), 1, "still the same step");
+    assert_eq!(write("m2")[0], steered(3, Fate::Taken));
+    let mut connection = working(&json!({}));
+    assert_eq!(connection.submit(steer(1)), Err(BackendError::Unsupported));
+}

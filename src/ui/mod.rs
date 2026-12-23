@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use sl_console::event::{Event, Key, KeyCode, KeyMod, MouseButton, MouseEvent};
 
 use crate::model::PermissionAnswer;
-use crate::model::state::{Activity, Kind, State, ToolState};
+use crate::model::state::{Activity, Kind, Offer, State, ToolState};
 
 pub mod clipboard;
 pub mod diff;
@@ -39,6 +39,9 @@ const MIN_SIZE: (usize, usize) = (20, 5);
 /// Rows of the transcript that stay when the prompt is long.
 const MIN_TRANSCRIPT: usize = 3;
 
+/// The most rows for prompts that wait.
+const MOST_WAITING: usize = 3;
+
 /// How long a message is shown.
 const MESSAGE_TIME: Duration = Duration::from_secs(3);
 
@@ -65,6 +68,13 @@ pub enum Action {
     ClearPrompt,
     /// Stop the turn.
     Cancel,
+    /// Stop the turn and send what waits.
+    SendNow,
+    /// The keys went from one old prompt to another one.
+    Recalled {
+        from: String,
+        to: String,
+    },
     Answer(PermissionAnswer),
     /// The item with this index of the list.
     Picked(usize),
@@ -78,6 +88,14 @@ pub enum Action {
     /// Draw everything again.
     Redraw,
     Quit,
+}
+
+/// What happens only when the key is pressed twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Twice {
+    Quit,
+    Stop,
+    SendNow,
 }
 
 /// A mouse button that is down.
@@ -123,8 +141,8 @@ pub struct Ui {
     message: Option<(String, Instant)>,
     /// The last key that was not for reading a permission request.
     last_key: Option<Instant>,
-    /// Ctrl-C was pressed at this time, once more quits.
-    quitting: Option<Instant>,
+    /// What the last key does if it is pressed again soon.
+    twice: Option<(Twice, Instant)>,
     /// The bytes of a paste that has not ended.
     paste: Option<Vec<u8>>,
     /// The terminal marks pasted text.
@@ -160,7 +178,7 @@ impl Ui {
             clicks: None,
             message: None,
             last_key: None,
-            quitting: None,
+            twice: None,
             paste: None,
             marks_paste: false,
             view_rows: 0,
@@ -345,6 +363,8 @@ impl Ui {
         // A line between what was said and what is typed, if that leaves enough.
         let has_rule = self.input_row > MIN_TRANSCRIPT;
         self.view_rows = self.input_row - usize::from(has_rule);
+        let waiting = self.waiting(state, width);
+        self.view_rows -= waiting.len();
         self.view.resize(width, self.view_rows);
 
         if self.press.is_none() {
@@ -364,10 +384,11 @@ impl Ui {
         let rows = self.view.draw(state, now, chosen);
         self.view.tidy();
         self.put_rows(&mut out, 0, rows);
+        self.put_rows(&mut out, self.view_rows, waiting);
         if has_rule {
             let mut rule = Line::new(width, self.look);
             rule.text(&self.look.symbol("─", "-").repeat(width), Style::DIM);
-            self.put_rows(&mut out, self.view_rows, vec![rule.finish()]);
+            self.put_rows(&mut out, self.input_row - 1, vec![rule.finish()]);
         }
 
         let cursor = match &drawing {
@@ -424,6 +445,41 @@ impl Ui {
         }
         self.shown_cursor = cursor;
         Ok(frame(out, cursor))
+    }
+
+    /// The prompts that the agent has not taken in, as far as there is room.
+    fn waiting(&self, state: &State, width: usize) -> Vec<String> {
+        let count = state.queue.len();
+        let room = self.view_rows.saturating_sub(MIN_TRANSCRIPT);
+        let room = room.min(MOST_WAITING).min(count);
+        // The last row says how many are left out.
+        let shown = if room < count {
+            room.saturating_sub(1)
+        } else {
+            room
+        };
+        let row = |text: &str| {
+            let mut line = Line::new(width, self.look);
+            line.text(text, Style::DIM);
+            line.finish()
+        };
+        let mark = self.look.symbol("❯", ">");
+        let one = |queued: &crate::model::state::Queued| {
+            let what = match queued.offer {
+                Offer::Kept(_) if state.turn.is_none() => "read with the next prompt",
+                Offer::Made(_) | Offer::Kept(_) => "for the next step",
+                Offer::None | Offer::Refused => "queued",
+            };
+            row(&format!(
+                "{mark} ({what}) {}",
+                sanitize::SafeText::one_line(&queued.text)
+            ))
+        };
+        let mut rows: Vec<String> = state.queue.iter().take(shown).map(one).collect();
+        if shown < room {
+            rows.push(row(&format!("  and {} more", count - shown)));
+        }
+        rows
     }
 
     /// Write the rows that changed, from this one on.
@@ -526,8 +582,9 @@ impl Ui {
         now: Instant,
     ) -> io::Result<Option<Action>> {
         const CTRL: Option<KeyMod> = Some(KeyMod::Ctrl);
+        let twice = self.twice.take();
         match (key.code, key.mods) {
-            (KeyCode::Char('c'), CTRL) => return Ok(self.interrupt(state, editor, now)),
+            (KeyCode::Char('c'), CTRL) => return Ok(self.interrupt(twice, state, editor, now)),
             (KeyCode::Char('l'), CTRL) => return Ok(Some(Action::Redraw)),
             (KeyCode::Char('o'), CTRL) => {
                 self.browse = match self.browse {
@@ -551,6 +608,19 @@ impl Ui {
             (KeyCode::Home, CTRL) => self.view.show_start(state),
             (KeyCode::End, CTRL) => self.view.show_end(),
             _ if self.browse.is_some() => return Ok(self.browse_key(key, state, now)),
+            // The one for a list closes it, the one for vi is for the editor.
+            (KeyCode::Esc, None)
+                if matches!(
+                    state.activity(),
+                    Activity::Working | Activity::NeedsApproval
+                ) && (!state.asks.is_empty()
+                    || (self.picker.is_none() && !editor.needs_escape())) =>
+            {
+                self.last_key = Some(now);
+                let again =
+                    self.again(twice, Twice::Stop, "press Esc again to stop the agent", now);
+                return Ok(again.then_some(Action::Cancel));
+            }
             _ if !state.asks.is_empty() => return Ok(self.panel_key(key, state, now)),
             _ if self.picker.is_some() => return Ok(self.picker_key(key)),
             (KeyCode::Char('d'), CTRL) if editor.is_empty() => return Ok(Some(Action::Quit)),
@@ -560,6 +630,11 @@ impl Ui {
                 if state.activity() == Activity::Disconnected {
                     return Ok(Some(Action::Restart));
                 }
+                if state.activity() == Activity::Working && !state.queue.is_empty() {
+                    let text = "press Enter again to stop the agent and send what waits";
+                    let again = self.again(twice, Twice::SendNow, text, now);
+                    return Ok(again.then_some(Action::SendNow));
+                }
             }
             _ => {
                 self.last_key = Some(now);
@@ -568,9 +643,20 @@ impl Ui {
                     agent: &state.commands,
                     cwd: &state.cwd,
                 };
+                let from = editor.text();
                 if editor.key(key, completions)? {
                     self.view.show_end();
                     return Ok(Some(Action::Submit(editor.text())));
+                }
+                let to = editor.text();
+                let is_history = match (key.code, key.mods) {
+                    (KeyCode::Up | KeyCode::Down, _) | (KeyCode::Char('p' | 'n'), CTRL) => true,
+                    // Of vi. When typed they add a letter.
+                    (KeyCode::Char('j' | 'k'), None) => to.len() != from.len() + 1,
+                    _ => false,
+                };
+                if is_history && from != to {
+                    return Ok(Some(Action::Recalled { from, to }));
                 }
             }
         }
@@ -578,7 +664,13 @@ impl Ui {
     }
 
     /// Ctrl-C: the first of these that makes sense.
-    fn interrupt(&mut self, state: &State, editor: &EditorBox<'_>, now: Instant) -> Option<Action> {
+    fn interrupt(
+        &mut self,
+        twice: Option<(Twice, Instant)>,
+        state: &State,
+        editor: &EditorBox<'_>,
+        now: Instant,
+    ) -> Option<Action> {
         if matches!(
             state.activity(),
             Activity::Working | Activity::NeedsApproval
@@ -591,15 +683,28 @@ impl Ui {
         if !editor.is_empty() {
             return Some(Action::ClearPrompt);
         }
-        let again = self
-            .quitting
-            .is_some_and(|since| now.saturating_duration_since(since) < MESSAGE_TIME);
-        if again {
-            return Some(Action::Quit);
+        let again = self.again(twice, Twice::Quit, "press Ctrl-C again to quit", now);
+        again.then_some(Action::Quit)
+    }
+
+    /// Whether this was the last key too, a moment ago. If not, tell the user.
+    fn again(
+        &mut self,
+        last: Option<(Twice, Instant)>,
+        what: Twice,
+        text: &str,
+        now: Instant,
+    ) -> bool {
+        let is_again = last.is_some_and(|(last, since)| {
+            last == what && now.saturating_duration_since(since) < MESSAGE_TIME
+        });
+        if is_again {
+            self.message = None;
+        } else {
+            self.twice = Some((what, now));
+            self.say(text, now);
         }
-        self.quitting = Some(now);
-        self.say("press Ctrl-C again to quit", now);
-        None
+        is_again
     }
 
     fn picker_key(&mut self, key: Key) -> Option<Action> {

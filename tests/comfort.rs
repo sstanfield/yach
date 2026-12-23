@@ -225,6 +225,19 @@ fn keys_of_vi() {
     t.wait_for("i>");
     t.keys(&["Up"]);
     t.wait_for("> hello");
+    // Esc is for the editor first, and stops the agent only in normal mode.
+    t.keys(&["C-c"]);
+    t.prompt("slow");
+    t.wait_for("tick");
+    t.typed("a");
+    t.wait_for("i> a");
+    t.keys(&["Escape"]);
+    let screen = t.wait_for("n> a");
+    assert!(!screen.contains("press Esc"), "{screen}");
+    t.keys(&["Escape"]);
+    t.wait_for("press Esc again");
+    t.keys(&["Escape"]);
+    t.wait_for("cancelled");
 }
 
 /// Exit condition: a second agent, and the summary says how to get it back.

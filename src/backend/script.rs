@@ -91,6 +91,7 @@ impl Backend for ScriptBackend {
             Command::NewSession { .. } => {}
             Command::LoadSession { .. }
             | Command::ListSessions { .. }
+            | Command::Steer { .. }
             | Command::SetOption { .. } => return Err(BackendError::Unsupported),
         }
         self.commands

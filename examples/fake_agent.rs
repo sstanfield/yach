@@ -91,10 +91,26 @@ fn prompt(text: &str, input: &Receiver<Value>) -> Value {
         // Until it is cancelled.
         "slow" => loop {
             say("tick ");
-            if let Ok(message) = input.recv_timeout(Duration::from_millis(5))
-                && is(&message, "session/cancel")
-            {
-                return cancelled;
+            match input.recv_timeout(Duration::from_millis(5)) {
+                Ok(message) if is(&message, "session/cancel") => return cancelled,
+                Ok(message) if is(&message, "_session/steering") => {
+                    let result = json!({"outcome": "injected"});
+                    send(json!({"jsonrpc": "2.0", "id": message["id"], "result": result}));
+                    let text = message["params"]["prompt"][0]["text"].as_str().unwrap();
+                    if text == "later" {
+                        // Nothing more is said: it is not read in this turn.
+                        loop {
+                            if is(&input.recv().unwrap(), "session/cancel") {
+                                return cancelled;
+                            }
+                        }
+                    }
+                    if text == "enough" {
+                        return done;
+                    }
+                    say(&format!("\nI heard {text}\n"));
+                }
+                _ => {}
             }
         },
         "flood" => {
@@ -194,6 +210,7 @@ fn main() {
                 "protocolVersion": if mode == "v2" { 2 } else { 1 },
                 "agentCapabilities": {"loadSession": true, "sessionCapabilities": {"list": {}}},
                 "agentInfo": {"name": "fake", "version": "1"},
+                "_meta": {"steering": {"supported": mode == "steer"}},
                 "authMethods": [{"id": "x", "name": "X", "description": "Run `fake login`"}],
             }),
             "session/new" if mode == "signed-out" => {

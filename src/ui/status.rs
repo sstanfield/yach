@@ -217,7 +217,7 @@ mod tests {
             state.apply(event, now);
             state.next_session();
         }
-        state.queue.extend(["a".into(), "b".into()]);
+        state.queue.extend(["a", "b"].map(|t| t.to_string().into()));
         assert!(state.next_prompt(now).is_some());
         let full = "◐ working 0s │ agents 1 │ queued 1 │ ctx 25% │ 1.50 USD\u{fffd}[2J │ /work/x";
         assert_eq!(show(&state, 100), full);

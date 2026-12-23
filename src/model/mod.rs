@@ -32,6 +32,13 @@ pub enum Command {
     ListSessions { cwd: Option<PathBuf> },
     /// Leads to one `Turn` with `Idle`, whatever happens.
     Prompt { session: SessionId, text: String },
+    /// Give the agent another prompt while it works, to take it in at its next step.
+    /// Leads to `Steered`, or to the end of the turn if the agent did not get to it.
+    Steer {
+        session: SessionId,
+        id: SteerId,
+        text: String,
+    },
     /// Stop the turn. Open permission requests are cancelled.
     Cancel { session: SessionId },
     AnswerPermission {
@@ -101,6 +108,12 @@ pub enum AgentEvent {
         session: SessionId,
         usage: Usage,
     },
+    /// What became of a prompt from `Steer`.
+    Steered {
+        session: SessionId,
+        id: SteerId,
+        fate: Fate,
+    },
     /// What the running turn used, shortly before it ends.
     Tokens {
         session: SessionId,
@@ -139,6 +152,7 @@ impl AgentEvent {
             | Self::Commands { session, .. }
             | Self::Usage { session, .. }
             | Self::Tokens { session, .. }
+            | Self::Steered { session, .. }
             | Self::Title { session, .. } => Some(session),
             Self::Ready { .. }
             | Self::Sessions(_)
@@ -170,7 +184,25 @@ pub struct AgentInfo {
 pub struct Features {
     pub load_session: bool,
     pub list_sessions: bool,
+    /// It takes `Steer`.
+    pub steer: bool,
 }
+
+/// What an agent does with a prompt that came while it works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// It does not want it now.
+    Refused,
+    /// It reads it at its next step, or with the next prompt if the turn is cancelled
+    /// before that.
+    Kept,
+    /// The model reads it now.
+    Taken,
+}
+
+/// Names a prompt that was given to the agent while it works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SteerId(pub u64);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {

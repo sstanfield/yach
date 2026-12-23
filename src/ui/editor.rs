@@ -47,6 +47,7 @@ pub struct Parts {
     buffer: String,
     rules: DefaultEditorRules<sl_liner::DefaultWordDivideRule, sl_liner::DefaultNewlineRule>,
     keymap: Box<dyn KeyMap>,
+    vi: bool,
 }
 
 /// Where the text before the cursor can go on.
@@ -111,6 +112,7 @@ impl Parts {
             buffer: String::new(),
             rules: DefaultEditorRules::default(),
             keymap,
+            vi,
         }
     }
 
@@ -143,6 +145,8 @@ pub struct EditorBox<'a> {
     editor: Editor<'a>,
     keymap: &'a mut dyn KeyMap,
     memory: Memory,
+    /// With the keys of vi, Esc does something while text is typed.
+    needs_escape: bool,
 }
 
 impl<'a> EditorBox<'a> {
@@ -161,11 +165,18 @@ impl<'a> EditorBox<'a> {
             editor,
             keymap: parts.keymap.as_mut(),
             memory: parts.memory.clone(),
+            needs_escape: parts.vi,
         })
     }
 
     pub fn is_empty(&self) -> bool {
         self.editor.current_buffer().is_empty()
+    }
+
+    /// Esc means something to the editor now: it leaves the insert mode of vi. As of
+    /// the last drawing.
+    pub fn needs_escape(&self) -> bool {
+        self.needs_escape
     }
 
     pub fn text(&self) -> String {
@@ -198,9 +209,13 @@ impl<'a> EditorBox<'a> {
         self.memory.take();
         self.editor.display_term()?;
         let bytes = self.memory.take();
+        let text = without_mode_changes(&String::from_utf8_lossy(&bytes));
+        // The prompt comes first and begins with the mode.
+        let mode = text.split("> ").next().unwrap_or_default();
+        self.needs_escape = mode.ends_with('i');
         let layout = self.editor.screen_layout();
         Ok(Drawing {
-            text: without_mode_changes(&String::from_utf8_lossy(&bytes)),
+            text,
             rows: layout.rows.max(1),
             cursor_row: layout.cursor_row,
             cursor_column: layout.cursor_col,

@@ -82,6 +82,138 @@ fn the_agent_dies() {
     t.wait_for("idle");
 }
 
+/// An agent that takes prompts while it works.
+#[test]
+fn a_prompt_for_the_next_step() {
+    skip_without_tmux!();
+    let t = start("", "steer");
+    t.prompt("slow");
+    t.wait_for("tick");
+    t.prompt("look here");
+    let screen = t.wait_for("I heard look here");
+    assert!(screen.contains("❯ look here"), "{screen}");
+    assert!(screen.contains("working"), "the same turn:\n{screen}");
+    t.prompt("enough");
+    let screen = t.wait_for("idle");
+    assert!(!screen.contains("cancelled") && !screen.contains("queued"));
+}
+
+/// It keeps what it has not read when it is stopped, so nobody gives it twice.
+#[test]
+fn a_prompt_that_the_agent_keeps() {
+    skip_without_tmux!();
+    let t = start("", "steer");
+    t.prompt("slow");
+    t.wait_for("tick");
+    t.prompt("later");
+    t.wait_for("❯ (for the next step) later");
+    t.keys(&["Escape"]);
+    t.wait_for("press Esc again");
+    t.keys(&["Escape"]);
+    let screen = t.wait_for("❯ (read with the next prompt) later");
+    assert!(!screen.contains("> later"), "not in the editor:\n{screen}");
+    t.prompt("where");
+    let screen = t.wait_for("in s1");
+    assert!(screen.contains("❯ later\n\n❯ where"), "{screen}");
+    // Sent at once: it needs a prompt, so it is that.
+    t.prompt("slow");
+    t.wait_for("working");
+    t.prompt("later");
+    t.wait_for("(for the next step) later");
+    t.keys(&["Enter"]);
+    t.wait_for("press Enter again");
+    t.keys(&["Enter"]);
+    t.wait_for("you said: later");
+}
+
+/// One that does not: they wait, can be taken back, and can be sent at once.
+#[test]
+fn prompts_that_wait() {
+    skip_without_tmux!();
+    let t = start("", "");
+    t.prompt("slow");
+    t.wait_for("tick");
+    for text in ["one", "two", "three", "four"] {
+        t.prompt(text);
+    }
+    let screen = t.wait_for("and 2 more");
+    assert!(
+        screen.contains("❯ (queued) one\n❯ (queued) two\n"),
+        "{screen}"
+    );
+    let dim = t.run(&["capture-pane", "-p", "-e"]);
+    assert!(dim.contains("\x1b[2m❯ (queued) one"), "{dim}");
+    // Back to it, further back and forth: only the one in the editor does not wait.
+    t.keys(&["Up"]);
+    t.wait_for("> four");
+    t.wait("the others", |s| {
+        s.contains("queued 3") && s.contains("(queued) three")
+    });
+    t.keys(&["Up"]);
+    t.wait_for("> three");
+    t.wait_for("queued 3");
+    t.keys(&["Down"]);
+    t.wait_for("> four");
+    // Changed, it is another one.
+    t.typed("teen");
+    t.keys(&["BSpace", "BSpace", "Enter"]);
+    t.wait("it to wait", |s| {
+        s.contains("queued 4") && s.contains("\n>\n")
+    });
+    t.keys(&["Up"]);
+    t.wait_for("> fourte");
+    t.keys(&["C-c"]);
+    // The turn runs: Ctrl-C stopped it, and all of them are in the editor.
+    t.wait_for("cancelled");
+    let screen = t.wait_for("three");
+    assert!(!screen.contains("(queued)"), "{screen}");
+    t.keys(&["C-c"]);
+    t.wait("an empty prompt", |s| !s.contains("three"));
+
+    // Enter twice with nothing typed.
+    t.prompt("slow");
+    t.wait_for("working");
+    t.prompt("where");
+    t.wait_for("(queued) where");
+    t.keys(&["Enter"]);
+    let screen = t.wait_for("press Enter again");
+    assert!(screen.contains("working"), "{screen}");
+    // Another key in between, then it does not count.
+    t.typed("x");
+    t.keys(&["BSpace", "Enter"]);
+    t.wait_for("press Enter again");
+    assert!(t.screen().contains("(queued) where"));
+    t.keys(&["Enter"]);
+    let screen = t.wait_for("in s1");
+    assert_eq!(count(&screen, "❯ where"), 1, "{screen}");
+}
+
+#[test]
+fn escape_twice_stops_the_agent() {
+    skip_without_tmux!();
+    let t = start("", "");
+    t.prompt("slow");
+    t.wait_for("tick");
+    t.typed("kept");
+    t.keys(&["Escape"]);
+    let screen = t.wait_for("press Esc again to stop");
+    assert!(screen.contains("working"), "{screen}");
+    t.keys(&["Escape"]);
+    t.wait_for("cancelled");
+    t.wait_for("> kept");
+    t.keys(&["C-c"]);
+    // Also while it asks, and not at all when it does nothing.
+    t.prompt("ask");
+    t.wait_for("Allow this?");
+    t.keys(&["Escape"]);
+    t.wait_for("press Esc again to stop");
+    t.keys(&["Escape"]);
+    t.wait("the end", |s| count(s, "cancelled") == 2);
+    t.wait("the message to end", |s| !s.contains("press Esc"));
+    t.keys(&["Escape"]);
+    assert!(!t.settled().contains("press Esc"));
+}
+
 /// It dies before it was ready: what was typed until then comes back.
 #[test]
 fn the_agent_dies_while_starting() {
@@ -368,7 +500,9 @@ fn copy_and_save() {
         fs::read_to_string(&file).unwrap() == text
     });
     t.prompt("/save no/such/dir.md");
-    t.wait_for("cannot save to");
+    t.wait_for("cannot save: No such");
+    let screen = t.settled();
+    assert_eq!(count(&screen, "cannot save"), 1, "not in the transcript");
 }
 
 #[test]
@@ -376,7 +510,26 @@ fn help_and_unknown_commands() {
     skip_without_tmux!();
     let t = start("", "");
     t.prompt("/help");
-    t.wait_for("stop the agent, start it again");
+    t.wait_for("start an empty session");
+    // A list like the others: it can be searched, and choosing types the command.
+    t.typed("last answer");
+    t.wait("only that one", |s| {
+        s.contains("> /copy") && !s.contains("an empty session")
+    });
+    t.keys(&["Enter"]);
+    let screen = t.wait_for("> /copy");
+    assert!(
+        !screen.contains("last answer"),
+        "nothing is left:\n{screen}"
+    );
+    t.typed("x");
+    t.wait_for("> /copy x");
+    t.keys(&["C-c"]);
+    t.prompt("/help");
+    t.typed("fold copy");
+    t.wait_for("> Ctrl-O");
+    t.keys(&["Escape"]);
+    t.wait("the editor", |s| !s.contains("Help"));
     t.prompt("/quit now");
     t.wait_for("takes nothing after it");
     t.prompt("/unknown thing");

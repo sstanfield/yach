@@ -2,6 +2,7 @@
 //! the agent.
 
 use crate::model::state::State;
+use crate::ui::picker::Item;
 
 /// A command of yach.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,13 +60,35 @@ const HELP: &[(&str, &str)] = &[
     ("/quit", "leave yach"),
 ];
 
-const KEYS: &str = "\
-Enter sends, Ctrl-J is a new line, Up and Down go through old prompts
-Tab completes commands and file names
-Ctrl-C stops the agent, clears the prompt, or quits when pressed twice
-Ctrl-O folds, copies and selects with the keyboard
-PageUp, PageDown, Ctrl-Home, Ctrl-End or the wheel scroll, Ctrl-L draws again
-A click on the status line shows more or changes a setting, as /status does";
+const KEYS: &[(&str, &str)] = &[
+    (
+        "Enter",
+        "send; while the agent works it gets the prompt at its next step",
+    ),
+    (
+        "Enter, Enter",
+        "with nothing typed: stop the agent and send what waits",
+    ),
+    ("Esc, Esc", "stop the agent"),
+    (
+        "Ctrl-C",
+        "stop the agent, clear the prompt, or quit when pressed twice",
+    ),
+    ("Ctrl-D", "quit"),
+    ("Ctrl-J", "a new line"),
+    (
+        "Up, Down",
+        "old prompts; one that still waits is taken back",
+    ),
+    ("Tab", "complete commands and file names"),
+    ("Ctrl-O", "fold, copy and select with the keyboard"),
+    (
+        "PageUp, PageDown",
+        "scroll, as Ctrl-Home, Ctrl-End and the wheel do",
+    ),
+    ("Ctrl-L", "draw again"),
+    ("Click", "on the status line: show more or change a setting"),
+];
 
 /// Our command in this prompt. `None` if it is for the agent: also with a space in
 /// front, for a command of the agent with the same name. The error is for the user.
@@ -119,28 +142,29 @@ pub fn names() -> Vec<&'static str> {
     names.chain(["/help"]).collect()
 }
 
-/// The text of `/help`.
-pub fn help(state: &State) -> String {
-    let mut out = String::from("Commands of yach:\n");
-    let mut list = |name: &str, what: &str| {
-        let name = format!("{name:<18}");
-        out.push_str(&format!("  {name} {what}\n"));
+/// The list for `/help`, and what choosing an item types.
+pub fn help(state: &State) -> Vec<(Item, Option<String>)> {
+    let item = |name: &str, what: &str| Item {
+        name: format!("{name:<18}"),
+        // One line for each, some are long.
+        detail: what.lines().next().unwrap_or_default().into(),
     };
-    HELP.iter().for_each(|(name, what)| list(name, what));
-    if !state.commands.is_empty() {
-        list("", "");
-        out.push_str("Commands of the agent:\n");
-        for command in &state.commands {
-            let hint = command.hint.as_deref().unwrap_or_default();
-            let name = format!("/{} {hint}", command.name);
-            // One line for each, some are long.
-            let what = command.description.lines().next().unwrap_or_default();
-            out.push_str(&format!("  {name:<18} {what}\n"));
-        }
-    }
-    out.push('\n');
-    out.push_str(KEYS);
-    out
+    let ours = HELP.iter().map(|(name, what)| {
+        // With a space if there can be more.
+        let text = match name.split_once(' ') {
+            Some((command, _)) => format!("{command} "),
+            None => name.to_string(),
+        };
+        (item(name, what), Some(text))
+    });
+    let theirs = state.commands.iter().map(|command| {
+        let hint = command.hint.as_deref().unwrap_or_default();
+        let name = format!("/{} {hint}", command.name);
+        let what = format!("(agent) {}", command.description);
+        (item(&name, &what), Some(format!("/{} ", command.name)))
+    });
+    let keys = KEYS.iter().map(|(name, what)| (item(name, what), None));
+    ours.chain(theirs).chain(keys).collect()
 }
 
 #[cfg(test)]

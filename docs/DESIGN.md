@@ -118,6 +118,7 @@ pub enum Command {
     LoadSession { id: SessionId, cwd: PathBuf },
     ListSessions { cwd: Option<PathBuf> },
     Prompt { session: SessionId, text: String },
+    Steer { session: SessionId, id: SteerId, text: String }, // while a turn runs
     Cancel { session: SessionId },
     AnswerPermission { request: PermissionId, answer: PermissionAnswer },
     SetOption { session: SessionId, option: String, value: String },
@@ -133,6 +134,7 @@ pub enum AgentEvent {
     Plan { session: SessionId, entries: Vec<PlanEntry> },
     Permission { session: SessionId, request: PermissionId, ask: PermissionAsk },
     Options { .. }, Commands { .. }, Usage { .. }, Title { .. },
+    Steered { session: SessionId, id: SteerId, fate: Fate }, // Refused | Kept | Taken
     Failed { request: Request, message: String },    // all but prompts
     Warning(String),
     Log(String),                                     // no message contents
@@ -191,6 +193,24 @@ The recording is in `tests/fixtures`.
   about the work in it. So "agents running" can only count these for now.
 - It ends by itself when stdin is closed.
 
+### A prompt while the agent works
+
+ACP v1 has nothing for it, and both agents refuse a second `session/prompt`. But both
+have a method of their own. yach uses what `initialize` shows (`decode::Steering`):
+
+| | goose 1.64.0 | opencode 2.5.1 |
+|---|---|---|
+| Known by | `agentCapabilities._meta.goose` | `_meta.steering.supported` |
+| Method | `_goose/unstable/session/steer` with the id of the run, which comes in an update | `_session/steering`, answered with `injected` |
+| When the model reads it | after the running tool, or after the answer that it writes | the same |
+| How yach knows | goose repeats the prompt with the id of its answer | nobody says it: when the next message starts |
+| Cancelled before that | forgotten, so yach sends it again or gives it back | kept, and read with the next prompt, so yach does neither |
+
+The model decides nothing about this and the turn stays the same one. A prompt that
+starts with `/` waits for the end of the turn, and so does everything after it. An
+agent that knows neither way, or that refuses, gets the prompts one by one after the
+turn. To cancel and then send works with both agents: they know what was interrupted.
+
 ### Protocol handling
 
 - **Framing:** one JSON object per line, UTF-8. A line over 64 MiB closes the
@@ -246,6 +266,9 @@ shown: folded or not, and its wrapped lines for the current width.
 - `/thinking off`, or `"thinking": false` in the configuration, hides thoughts: on the
   screen, for `/find`, for the keys and in what is copied. `/save` still writes them.
   This is only about what yach shows; how much the model thinks is `/effort`.
+- Prompts that the agent has not read are dim rows below the transcript, at most three,
+  and say what they wait for: `(queued)` in yach, `(for the next step)` with the agent.
+  They become part of the transcript, where the model read them.
 - A line separates the transcript from the prompt, a list or a question. It is left out
   when fewer than 4 rows are above the prompt.
 - Folding is remembered when a block changes or the window is resized.
@@ -407,7 +430,10 @@ each screen.
 
 | Key | Action |
 |---|---|
-| Enter | Send. While the agent works, queue the prompt instead. |
+| Enter | Send. While the agent works it gets the prompt for its next step, see section 5. |
+| Enter, Enter | Nothing typed, and prompts wait: stop the agent and send them now |
+| Esc, Esc | Stop the agent, as Ctrl-C does. With the keys of vi only in normal mode. |
+| Up, Down | Old prompts. One that yach still holds is taken out of the queue while it is in the editor. It goes back if the user moves on without a change. |
 | Ctrl-J, Alt+Enter, Shift+Enter | New line. Ctrl-J works in every terminal. |
 | Ctrl-C | Working: cancel the turn, and put queued prompts back into the editor. Text typed: clear it. Otherwise: press twice to quit. |
 | Ctrl-D | Quit, on an empty prompt |
@@ -434,14 +460,14 @@ patter and Terminal.app send accented characters unless told otherwise. Ctrl-O i
 free in pitter (its leader is Ctrl-A) and in sl-liner's keymaps.
 
 Everything else belongs to sl-liner's keymap (emacs by default, vi optional).
-Esc is left alone because vi mode needs it. With the keys of vi the prompt begins
+A single Esc is left to the editor because vi mode needs it. With the keys of vi the prompt begins
 with `i` or `n`, for insert and normal mode.
 
 **Our own commands**, the only ones that do not go to the agent:
 
 | Command | Action |
 |---|---|
-| `/help` | Our commands, those of the agent, and the keys |
+| `/help` | Our commands, those of the agent, and the keys, as a list. Choosing a command types it. |
 | `/new` | An empty session |
 | `/sessions [all]` | Go back to a session of this directory, or of any |
 | `/mode [name]`, `/model [name]` | Change it, from a list without a name |
@@ -454,6 +480,9 @@ with `i` or `n`, for insert and normal mode.
 | `/restart` | Stop the agent, start another one and load the session |
 | `/quit` | Leave |
 | `/find text` | Go through the places with this text, from the last one up. Unfolds what it is in. Capitals count only if there are some. |
+
+Commands do not write to the transcript: that is for the work. They use the place of the
+editor or the message in the status line.
 
 With a space in front a command goes to the agent, for one of the same name. Lists
 take the editor's place: arrows and Enter or a click choose, typing searches, Esc
@@ -522,7 +551,7 @@ the state directory and its path is printed. Nothing is printed if nothing was s
 | state | `starting`, `no session`, `idle`, `working`, `needs approval`, `cancelling` or `disconnected`, with time spent | |
 | agents | 1 if the main turn is running, plus child sessions reported as running | |
 | tasks | tool calls that are pending or in progress, in all sessions | goes to the last one |
-| queued | prompts waiting to be sent | |
+| queued | prompts that the agent has not read | |
 | plan | finished/total steps, when the agent sends a plan | goes to it |
 | ctx | how full the context is, from the agent's usage updates | shows or hides the numbers |
 | cost | of the session, from the same updates | |

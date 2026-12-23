@@ -119,6 +119,8 @@ pub fn run(start: Start, options: Options) -> Result<(), String> {
         log,
         list: None,
         give_back: false,
+        type_in: None,
+        recalled: None,
         quit: false,
         saved: None,
     };
@@ -279,6 +281,8 @@ enum List {
     Options(Vec<SessionOption>),
     Choices(SessionOption),
     Status(Vec<Field>),
+    /// The text for the editor, for those that have one.
+    Help(Vec<Option<String>>),
     /// Whether to overwrite this file.
     Overwrite(PathBuf),
 }
@@ -300,6 +304,10 @@ struct App {
     list: Option<List>,
     /// The prompts that wait go back to the editor.
     give_back: bool,
+    /// Text for the editor if it is empty.
+    type_in: Option<String>,
+    /// A prompt that was taken out of the queue to edit it, and its place.
+    recalled: Option<(usize, String)>,
     quit: bool,
     /// How much was in the transcript when it was saved.
     saved: Option<Progress>,
@@ -386,12 +394,15 @@ impl App {
                 }
                 if std::mem::take(&mut self.give_back) {
                     // They were meant to follow something that did not happen.
-                    for text in self.state.queue.drain(..) {
+                    for text in self.state.give_back() {
                         if !editor.is_empty() {
                             editor.paste("\n")?;
                         }
                         editor.paste(&text)?;
                     }
+                }
+                if let Some(text) = self.type_in.take().filter(|_| editor.is_empty()) {
+                    editor.paste(&text)?;
                 }
                 next = if begin.elapsed() < WORK {
                     self.events.try_recv().ok()
@@ -437,6 +448,10 @@ impl App {
     }
 
     fn act(&mut self, action: Action, now: Instant) -> io::Result<()> {
+        if matches!(action, Action::Submit(_) | Action::ClearPrompt) {
+            // It is sent again, or dropped.
+            self.recalled = None;
+        }
         match action {
             Action::Submit(text) => match commands::parse(&text) {
                 Some(Ok(own)) => self.own(own, now)?,
@@ -449,6 +464,12 @@ impl App {
                 }
                 self.give_back = true;
             }
+            Action::SendNow => {
+                if let Some(command) = self.state.send_now(now) {
+                    self.submit(command, now);
+                }
+            }
+            Action::Recalled { from, to } => self.recall(&from, &to, now),
             Action::Answer(answer) => {
                 if let Some(command) = self.state.answer(answer) {
                     self.submit(command, now);
@@ -467,8 +488,24 @@ impl App {
         Ok(())
     }
 
+    /// The user went through the old prompts. One that still waits is not sent while
+    /// it is in the editor, and goes back if the user goes on without a change.
+    fn recall(&mut self, from: &str, to: &str, now: Instant) {
+        if let Some((at, text)) = self.recalled.take()
+            && text == from
+            && self.state.turn.is_some()
+        {
+            let at = at.min(self.state.queue.len());
+            self.state.queue.insert(at, text.into());
+        }
+        if let Some(at) = self.state.recall(to) {
+            self.recalled = Some((at, to.into()));
+            self.ui.say("not queued any more, Enter sends it", now);
+        }
+    }
+
     fn prompt(&mut self, text: String, now: Instant) {
-        self.state.queue.push_back(text);
+        self.state.queue.push_back(text.into());
         if matches!(self.state.phase, Phase::Closed(_)) {
             self.restart(now);
         } else if self.state.is_without_session() {
@@ -481,8 +518,8 @@ impl App {
     fn own(&mut self, own: Own, now: Instant) -> io::Result<()> {
         match own {
             Own::Help => {
-                let help = commands::help(&self.state);
-                self.state.notice(Level::Info, &help);
+                let (items, texts) = commands::help(&self.state).into_iter().unzip();
+                self.show("Help", items, 0, List::Help(texts));
             }
             Own::Quit => self.quit = true,
             Own::New => self.open(Open::New, now),
@@ -694,6 +731,7 @@ impl App {
                     self.act(action, now)?;
                 }
             }
+            Some(List::Help(texts)) => self.type_in = texts.into_iter().nth(index).flatten(),
             Some(List::NoSessions) | None => {}
         }
         Ok(())
@@ -741,8 +779,8 @@ impl App {
                 self.show(&title, items, 0, List::Overwrite(path));
             }
             Err(err) => {
-                let text = format!("cannot save to {}: {err}", path.display());
-                self.state.notice(Level::Error, &text);
+                let text = format!("cannot save: {err}: {}", path.display());
+                self.ui.say(SafeText::one_line(&text).as_str(), now);
             }
         }
     }
@@ -758,12 +796,19 @@ impl App {
         if let Some(command) = self.state.next_prompt(now) {
             self.submit(command, now);
         }
+        while let Some(command) = self.state.next_steer() {
+            self.submit(command, now);
+        }
     }
 
     /// Whether the agent took it.
     fn submit(&mut self, command: Command, now: Instant) -> bool {
         let prompt = match &command {
             Command::Prompt { text, .. } => Some(text.clone()),
+            _ => None,
+        };
+        let steer = match &command {
+            Command::Steer { id, .. } => Some(*id),
             _ => None,
         };
         let opens = matches!(
@@ -773,6 +818,11 @@ impl App {
         let Err(err) = self.agents.submit(command) else {
             return true;
         };
+        if let Some(id) = steer {
+            // It waits for the end of the turn.
+            self.state.not_steered(id);
+            return false;
+        }
         if let Some(text) = prompt {
             self.state.not_sent(text);
             self.give_back = true;
@@ -946,7 +996,7 @@ mod tests {
                 agent: Default::default(),
                 features: Features {
                     load_session: true,
-                    list_sessions: false,
+                    ..Features::default()
                 },
             },
             now,
@@ -957,7 +1007,7 @@ mod tests {
         };
         state.apply(started, now);
         assert_eq!(show(&state), "", "nothing was said");
-        state.queue.push_back("hi".into());
+        state.queue.push_back("hi".to_string().into());
         assert!(state.next_prompt(now).is_some());
         for event in [
             AgentEvent::Title {

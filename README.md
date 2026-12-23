@@ -11,7 +11,8 @@ configuration file. `cargo run --example demo` shows the
 interface with a scripted agent. The plan is in [docs/DESIGN.md](docs/DESIGN.md).
 
 The keys that are not obvious: Ctrl-J for a new line, Ctrl-O to fold, copy and
-select with the keyboard, Ctrl-C to stop the agent, Ctrl-D to quit. The fields of the
+select with the keyboard, Ctrl-C to stop the agent, Ctrl-D to quit. A prompt that you send while the agent works is read at
+its next step. The fields of the
 status line can be clicked. Drag selects and copies; with Shift (Option in iTerm2, Fn
 in Terminal.app) the terminal selects by itself.
 

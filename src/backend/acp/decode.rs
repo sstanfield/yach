@@ -67,7 +67,40 @@ pub fn features(result: &Value) -> Features {
     Features {
         load_session: capabilities.get("loadSession") == Some(&Value::Bool(true)),
         list_sessions: list.is_some_and(Value::is_object),
+        steer: steering(result).is_some(),
     }
+}
+
+/// How an agent takes a prompt while it works. ACP v1 has nothing for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Steering {
+    /// `_session/steering`, as opencode 2.5 has it. The answer says whether the prompt
+    /// was taken in.
+    Announced,
+    /// The way of goose 1.64: it needs the id of the run, and later says that the
+    /// prompt was taken in.
+    Goose,
+}
+
+/// From the answer to `initialize`.
+pub fn steering(result: &Value) -> Option<Steering> {
+    if result.pointer("/_meta/steering/supported") == Some(&Value::Bool(true)) {
+        return Some(Steering::Announced);
+    }
+    let goose = result.pointer("/agentCapabilities/_meta/goose");
+    goose.map(|_| Steering::Goose)
+}
+
+/// The run of goose that an update is about, `Some(None)` when it ended.
+pub fn run(update: &Value) -> Option<Option<String>> {
+    let run = update.pointer("/_meta/goose/activeRunId")?;
+    Some(run.as_str().map(str::to_string))
+}
+
+/// The id of the message that this piece of a prompt belongs to.
+pub fn prompt_message(update: &Value) -> Option<String> {
+    let is_prompt = update.get("sessionUpdate")?.as_str()? == "user_message_chunk";
+    is_prompt.then(|| string(update, "messageId")).flatten()
 }
 
 /// How to sign in, in the agent's own words.

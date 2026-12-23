@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Value, json};
 
-use super::decode::{self, Update, quoted};
+use super::decode::{self, Steering, Update, quoted};
 use crate::backend::BackendError;
 use crate::model::{
-    AgentEvent, Command, Features, PermissionAnswer, PermissionId, Request, SessionId,
-    SessionOption, StopReason, TurnState,
+    AgentEvent, Command, Fate, Features, MessageId, PermissionAnswer, PermissionId, Request, Role,
+    SessionId, SessionOption, SteerId, StopReason, TurnState,
 };
 use crate::rpc::{self, Message, RpcError};
 
@@ -64,6 +64,7 @@ enum Pending {
     /// The older way to change the mode, its response is empty.
     SetMode(SessionId, String),
     Prompt(SessionId),
+    Steer(SessionId, SteerId),
 }
 
 /// A permission request that the user has not answered.
@@ -82,6 +83,16 @@ struct Session {
     options: Vec<SessionOption>,
     /// The agent has only the older modes, the option for it is made up.
     only_modes: bool,
+    /// The run of goose.
+    run: Option<String>,
+    /// Prompts for that run, until its id is known.
+    held: Vec<(SteerId, String)>,
+    /// Prompts that goose has, and the ids of their messages.
+    steers: HashMap<String, SteerId>,
+    /// Prompts that the agent keeps for its next step.
+    kept: Vec<SteerId>,
+    /// The message that the model writes.
+    message: Option<String>,
 }
 
 /// The state of a connection.
@@ -95,6 +106,7 @@ pub struct Connection {
     sessions: HashMap<SessionId, Session>,
     /// `None` until the agent is ready.
     features: Option<Features>,
+    steering: Option<Steering>,
     sign_in_help: String,
     bad_lines: u32,
     closed: bool,
@@ -181,6 +193,20 @@ impl Connection {
                     state: TurnState::Running,
                 });
             }
+            Command::Steer { session, id, text } => {
+                let steering = self.steering.ok_or(BackendError::Unsupported)?;
+                let state = self.sessions.entry(session.clone()).or_default();
+                if !state.running || state.cancelled {
+                    // The turn has ended just now.
+                    let fate = Fate::Refused;
+                    let event = AgentEvent::Steered { session, id, fate };
+                    output.events.push(event);
+                } else if steering == Steering::Goose && state.run.is_none() {
+                    state.held.push((id, text));
+                } else {
+                    output.lines.push(self.steer(session, id, &text));
+                }
+            }
             Command::Cancel { session } => {
                 // It may have ended just now, that is no error.
                 if let Some(state) = self.sessions.get_mut(&session)
@@ -229,6 +255,41 @@ impl Connection {
             }
         }
         Ok(output)
+    }
+
+    /// The request to take in a prompt now.
+    fn steer(&mut self, session: SessionId, id: SteerId, text: &str) -> Vec<u8> {
+        let prompt = json!([{"type": "text", "text": text}]);
+        let mut params = json!({"sessionId": session.0, "prompt": prompt});
+        let run = self.sessions.get(&session).and_then(|s| s.run.clone());
+        let method = match self.steering {
+            Some(Steering::Goose) => {
+                if let Some(params) = params.as_object_mut() {
+                    params.insert("expectedRunId".into(), json!(run));
+                }
+                "_goose/unstable/session/steer"
+            }
+            _ => "_session/steering",
+        };
+        self.request(method, params, Pending::Steer(session, id))
+    }
+
+    /// Goose has started a run or ended one. Returns what waited for it.
+    fn run_changed(&mut self, session: &SessionId, run: Option<String>) -> Vec<Vec<u8>> {
+        let state = self.sessions.entry(session.clone()).or_default();
+        state.run = run;
+        if state.run.is_none() {
+            return Vec::new();
+        }
+        let held = std::mem::take(&mut state.held).into_iter();
+        held.map(|(id, text)| self.steer(session.clone(), id, &text))
+            .collect()
+    }
+
+    /// The prompt from `Steer` that this update repeats: goose has taken it in.
+    fn steered(&self, session: &SessionId, update: &Value) -> Option<SteerId> {
+        let message = decode::prompt_message(update)?;
+        self.sessions.get(session)?.steers.get(&message).copied()
     }
 
     /// Answer the open permission requests of a session with "cancelled".
@@ -324,8 +385,33 @@ impl Connection {
         else {
             return Output::log("an update without session or content".into());
         };
+        if let Some(id) = self.steered(&session, update) {
+            // It is said for each piece of it, the first one counts.
+            let fate = Fate::Taken;
+            return Output::event(AgentEvent::Steered { session, id, fate });
+        }
+        let run = decode::run(update);
+        let lines = run.map(|run| self.run_changed(&session, run));
+        let output = self.update(session, update);
+        Output {
+            lines: lines.unwrap_or_default(),
+            ..output
+        }
+    }
+
+    fn update(&mut self, session: SessionId, update: &Value) -> Output {
         match decode::update(session.clone(), update) {
             Update::Event(event) => {
+                if let AgentEvent::Text { role, message, .. } = &event
+                    && *role != Role::User
+                {
+                    let mut events = self.new_step(&session, message.as_ref());
+                    events.push(event);
+                    return Output {
+                        events,
+                        ..Output::default()
+                    };
+                }
                 if let AgentEvent::Options { options, .. } = &event
                     && let Some(state) = self.sessions.get_mut(&session)
                 {
@@ -338,6 +424,29 @@ impl Connection {
             Update::Nothing => Output::default(),
             Update::Unknown(what) => Output::log(format!("ignored {what}")),
         }
+    }
+
+    /// The model writes a piece of this message. If it is a new one, the model has read
+    /// what the agent kept for it: nobody says so.
+    fn new_step(&mut self, session: &SessionId, message: Option<&MessageId>) -> Vec<AgentEvent> {
+        let Some(state) = self.sessions.get_mut(session) else {
+            return Vec::new();
+        };
+        // The id of thoughts can be that of the message with something added.
+        let is_same = match (&state.message, message) {
+            (Some(old), Some(MessageId(new))) => old.starts_with(new) || new.starts_with(old),
+            _ => false,
+        };
+        state.message = message.map(|id| id.0.clone());
+        if is_same {
+            return Vec::new();
+        }
+        let taken = state.kept.drain(..).map(|id| AgentEvent::Steered {
+            session: session.clone(),
+            id,
+            fate: Fate::Taken,
+        });
+        taken.collect()
     }
 
     fn mode_changed(&mut self, session: SessionId, mode: String) -> Output {
@@ -402,9 +511,38 @@ impl Connection {
                 Ok(_) => self.mode_changed(session, mode),
                 Err((why, _)) => failed(Request::SetOption)(why),
             },
+            Pending::Steer(session, id) => {
+                let answer = result.as_ref().ok();
+                let message = answer.and_then(|r| r.get("messageId")?.as_str());
+                if let Some(message) = message
+                    && self.steering == Some(Steering::Goose)
+                {
+                    let state = self.sessions.entry(session).or_default();
+                    state.steers.insert(message.into(), id);
+                    return Output::default();
+                }
+                let outcome = answer.and_then(|r| r.get("outcome")?.as_str());
+                let fate = if outcome == Some("injected") {
+                    let state = self.sessions.entry(session.clone()).or_default();
+                    state.kept.push(id);
+                    Fate::Kept
+                } else {
+                    Fate::Refused
+                };
+                let mut output = Output::event(AgentEvent::Steered { session, id, fate });
+                if let Err((why, _)) = &result {
+                    let text = format!("the agent took no prompt while it works: {why}");
+                    output.events.push(AgentEvent::Log(text));
+                }
+                output
+            }
             Pending::Prompt(session) => {
                 let state = self.sessions.entry(session.clone()).or_default();
                 state.running = false;
+                state.held.clear();
+                state.steers.clear();
+                state.kept.clear();
+                state.message = None;
                 let mut events = Vec::new();
                 let reason = match result {
                     Ok(result) => {
@@ -443,6 +581,7 @@ impl Connection {
         }
         let features = decode::features(result);
         self.features = Some(features);
+        self.steering = decode::steering(result);
         self.sign_in_help = decode::sign_in_help(result);
         Output::event(AgentEvent::Ready {
             agent: decode::agent_info(result),
