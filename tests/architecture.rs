@@ -12,11 +12,12 @@ use std::path::{Path, PathBuf};
 /// line here.
 const MODULES: &[(&str, &[&str])] = &[
     ("app", &["*"]),
-    ("backend", &["model", "process", "rpc"]),
+    ("backend", &["clock", "model", "process", "rpc"]),
     ("cli", &[]),
+    ("clock", &[]),
     ("config", &[]),
     ("lib", &[]),
-    ("log", &[]),
+    ("log", &["clock"]),
     ("main", &["*"]),
     ("model", &[]),
     ("process", &["sys"]),
