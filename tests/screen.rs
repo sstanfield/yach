@@ -162,16 +162,23 @@ fn restores(end: impl Fn(&Tmux), expected: &str) {
     let command = format!("{stty}; {demo}; echo code $?; {stty}; sleep 60");
     let t = Tmux::new(SIZE, &command);
     t.wait_for("idle");
-    for flag in ["alternate_on", "mouse_any_flag", "bracket_paste_flag"] {
+    for flag in ["alternate_on", "mouse_any_flag"] {
         assert_eq!(t.variable(flag), "1", "{flag}");
     }
+    // tmux before 3.7 does not know this one, and Ubuntu 24.04 has 3.4.
+    let paste = t.variable("bracket_paste_flag");
+    assert!(["1", ""].contains(&paste.as_str()), "{paste}");
+    let sent = Sent::new(&t);
     end(&t);
     let screen = t.wait_for("code ");
     assert!(screen.contains(expected), "{screen}");
     let screen = t.settled();
-    for flag in ["alternate_on", "mouse_any_flag", "bracket_paste_flag"] {
+    for flag in ["alternate_on", "mouse_any_flag"] {
         assert_eq!(t.variable(flag), "0", "{flag}");
     }
+    let sent = sent.text();
+    let last = sent.rfind("\x1b[?2004").and_then(|at| sent.get(at + 7..));
+    assert!(last.is_some_and(|rest| rest.starts_with('l')), "{sent:?}");
     assert_eq!(t.variable("cursor_flag"), "1");
     let settings: Vec<&str> = screen.lines().filter(|r| r.contains("stty ")).collect();
     assert_eq!(settings.len(), 2, "{screen}");
