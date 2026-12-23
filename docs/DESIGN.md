@@ -1,6 +1,6 @@
 # yach design
 
-Status: milestone 0 in progress, 2026-12-22.
+Status: milestones 0 (except CI) and 1 are done, 2026-12-22.
 
 yach is a terminal interface for coding agents, written in Rust (MIT license). The first
 version drives an external agent (goose) over the
@@ -66,13 +66,13 @@ src/
   main.rs          wiring, exit codes
   cli.rs           command line arguments
   lib.rs
-  app.rs           event loop; applies events to state
+  app/             event loop; applies events to state; print.rs for --print
   model/           session state, transcript, commands and events (no I/O)
   backend/mod.rs   the Backend trait
   backend/acp/     ACP over a child process
   backend/script.rs  replays a scripted session (tests, UI work)
   rpc.rs           JSON-RPC 2.0: framing, ids, pending requests (ACP, later MCP)
-  process.rs       start, watch and stop a child process group
+  process.rs       start, watch and stop a child process and all it started
   ui/              screen, transcript view, selection, editor, status,
                    permission, markdown, diff, sanitize, wrap, clipboard,
                    terminal features
@@ -112,7 +112,7 @@ pub trait Backend: Send {
 pub enum Command {
     NewSession { cwd: PathBuf },
     LoadSession { id: SessionId, cwd: PathBuf },
-    ListSessions,
+    ListSessions { cwd: Option<PathBuf> },
     Prompt { session: SessionId, text: String },
     Cancel { session: SessionId },
     AnswerPermission { request: PermissionId, answer: PermissionAnswer },
@@ -128,9 +128,10 @@ pub enum AgentEvent {
     Tool { session: SessionId, id: ToolId, patch: ToolPatch },
     Plan { session: SessionId, entries: Vec<PlanEntry> },
     Permission { session: SessionId, request: PermissionId, ask: PermissionAsk },
-    Child { parent: SessionId, session: SessionId, state: Option<ChildState> },
     Options { .. }, Commands { .. }, Usage { .. }, Title { .. },
+    Failed { request: Request, message: String },    // all but prompts
     Warning(String),
+    Log(String),                                     // no message contents
     Closed(CloseReason),
 }
 ```
@@ -143,7 +144,11 @@ must follow:
 - Every accepted `Prompt` leads to one `Turn::Idle`, including on error, cancel
   or crash. The UI never has to guess whether work is still going on.
 - `Tool` events create or patch by id. A field that is missing is unchanged.
-- Unknown input from the agent becomes a `Warning` or a log line, never a panic.
+- Unknown input from the agent becomes a `Warning` or a `Log`, never a panic.
+- `submit` never sends events itself. The event channel has a limit, so that a
+  flood slows the agent down instead of filling memory, and the main thread would
+  wait for itself.
+- `shutdown` works while nobody takes events.
 
 The same set of contract tests runs against every backend.
 
@@ -154,18 +159,28 @@ interface is right.
 
 ## 5. ACP backend
 
-### What goose does (checked against goose 1.64.0, `goose acp`)
+### What goose does (recorded with goose 1.64.0, `goose acp`)
+
+The recording is in `tests/fixtures`.
 
 - It answers `initialize` with protocol version 1, including when asked for 2.
 - It offers `loadSession`, and list, delete and close for sessions.
-- It sends both the older `modes` and the newer `configOptions`. The modes are
-  `auto`, `approve` and `smart_approve`. The test session came up in `auto`, in
-  which goose never asks for permission.
-- It sends session updates before any prompt (usage, commands).
-- Not seen yet: streamed text, tool calls and permission requests. Two test
-  prompts to the local model got no reply within 30 and 55 seconds. Milestone 1
-  must record these from a real session before the code for them counts as done.
-- Not known: whether goose reports subagents over ACP.
+- It sends both the older `modes` and the newer `configOptions` (provider, mode,
+  model, thinking effort). The modes are `auto`, `approve` and `smart_approve`.
+  The mode comes from goose's own configuration. In `auto` it never asks for
+  permission.
+- Ids of its requests are strings. Tool calls have no `kind`, and `other` in the
+  permission request. An edit comes as arguments (`before`, `after`), not as a
+  diff.
+- Output of a running tool comes in `_meta.toolNotification`.
+- A loaded session is replayed before the response, with whole messages.
+- It sends updates after the response to a prompt too (usage, title).
+- **Its tools run in process groups of their own.** They stop when goose's stdin
+  is closed. When goose is killed they stay.
+- It does not report subagents, also when the client supports them. There is a
+  tool call `delegate` with the id of the other session in `_meta`, and nothing
+  about the work in it. So "agents running" can only count these for now.
+- It ends by itself when stdin is closed.
 
 ### Protocol handling
 
@@ -183,8 +198,13 @@ interface is right.
 - **Not signed in** (`-32000`): show the agent's own instructions. For goose that
   is "Run `goose configure`".
 - **stderr** goes to the log. The last 20 lines are shown if the agent dies.
-- **Shutdown:** close stdin, wait 2 s, `SIGTERM` the process group, wait 1 s,
-  `SIGKILL`.
+- **Shutdown:** close stdin, wait 2 s, `SIGTERM`, wait 1 s, `SIGKILL`. The signals
+  go to every process in the agent's *session*, which `setsid` gives it: goose's
+  tools leave the process group, but keep the session id even when orphaned. A
+  process that starts a session of its own gets away. Without a terminal of its
+  own, a tool that wants a password fails at once and cannot take keys from us.
+- **Limits:** 60 s for the first answer, 1024 messages waiting for an agent that
+  does not read. Then the agent is stopped and the user is told why.
 
 ACP v2 becomes a second decoder beside v1, picked after `initialize`.
 
@@ -466,7 +486,7 @@ Rules for adding a dependency are in `AGENTS.md`.
 | A1 | A full turn works with real goose: text, tool call, result, end. | recorded session, saved as a fixture |
 | A2 | Cancel works during text, during a tool, and with a permission request open. | scripted agent, then goose by hand |
 | A3 | If the agent crashes or hangs, the UI stays usable, says why, keeps typed text, and offers a restart. | scripted agent: exit, `SIGKILL`, silence |
-| A4 | No agent processes remain after yach exits, including ones the agent started. | test lists the process group |
+| A4 | No agent processes remain after yach exits, including ones the agent started. | tests with a tool in another process group that ignores `SIGTERM` |
 | A5 | No input from the agent can cause a panic. | mutated fixtures, 100,000 cases with a fixed seed |
 | A6 | Unknown updates, fields and enum values are ignored and logged. | unit tests |
 | A7 | A full pipe in either direction cannot deadlock yach. | scripted agent that stops reading, then floods |
@@ -513,11 +533,12 @@ Repository, package, lints and CI on macOS and Linux.
 
 `rpc`, `process`, `backend/acp`, a scripted fake agent, and
 `yach --print "prompt"`, which streams the answer to stdout. It rejects
-permission requests, since nobody is there to answer.
+permission requests, since nobody is there to answer. The agent's command can be
+given after `--`.
 
-- [ ] A1 with `--print`. Fixtures from real goose cover text, a tool call and a
+- [x] A1 with `--print`. Fixtures from real goose cover text, a tool call and a
       permission request.
-- [ ] A4, A5, A6, A7 and X2.
+- [x] A4, A5, A6, A7 and X2.
 
 ### 2. UI without an agent
 
