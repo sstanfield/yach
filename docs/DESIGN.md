@@ -1,0 +1,595 @@
+# yach design
+
+Status: ready to start, 2026-12-22. No code exists yet.
+
+yach is a terminal interface for coding agents, written in Rust (MIT license). The first
+version drives an external agent (goose) over the
+[Agent Client Protocol](https://agentclientprotocol.com). The agent sits behind
+an interface, so a small built-in harness can replace it later.
+
+Contents: [Goals](#1-goals) · [Decisions](#2-decisions) ·
+[Architecture](#3-architecture) · [Backend interface](#4-backend-interface) ·
+[ACP](#5-acp-backend) · [Terminal UI](#6-terminal-ui) ·
+[Dependencies](#7-dependencies) · [Requirements](#8-requirements) ·
+[Milestones](#9-milestones) · [Testing](#10-testing) · [Risks](#11-risks)
+
+## 1. Goals
+
+1. Be a pleasant daily interface to goose, with no JavaScript anywhere.
+2. Keep the agent replaceable. The UI must not know whether it is talking to
+   goose, another ACP agent, or yach's own harness.
+3. Stay small: few dependencies, fast start, one binary.
+4. Let the user work with history: scroll it, expand and collapse it, select
+   and copy from it, with the mouse or the keyboard.
+5. Be robust. A crashed, hung or misbehaving agent never costs the user their
+   terminal, their typed text or the transcript so far.
+
+### Not goals for the first version
+
+- Our own model calls, tools or MCP client (planned for, see milestones 6 and 7).
+- Themes, images, split panes.
+- Windows. Do not break it for no reason, but nothing is tested there.
+- Being an ACP *agent* (letting an editor drive yach).
+
+## 2. Decisions
+
+| # | Decision | Why |
+|---|---|---|
+| D1 | Full-screen UI on the alternate screen, with our own scrolling. | History can be expanded, collapsed and re-wrapped at any time. The cost: scrolling, selection, copying and search are ours to provide, and nothing is left in the terminal on exit unless we print it (section 6). |
+| D2 | Threads and `std::sync::mpsc`. No async runtime. | There are about five blocking byte streams. Threads handle that without tokio. |
+| D3 | Write our own JSON-RPC and ACP code. | The official SDK resolves to 75 crates (section 7). We need a small part of it, and MCP over stdio uses the same framing, so the code is used twice. |
+| D4 | `serde_json` for JSON, without `serde` derive. Decode `Value` into our own types by hand. | See section 7. |
+| D5 | Speak ACP v1 first, but shape the internal events like v2. | goose 1.64 only speaks v1. v2 is in preview and reports turn state as events, which also suits a built-in harness. |
+| D6 | Do not offer ACP's client file system or terminal methods. | They are optional in v1 and removed in v2. goose runs its own tools. |
+| D7 | One package with a library and a binary. Module boundaries are checked by a test. | Workspaces add ceremony this size does not need. |
+| D8 | Edition 2024, `rust-version = "1.97"`. | Matches sl-liner and sl-console, and is just inside the six month window. |
+| D9 | Capture the mouse from the start. | Wheel, click to expand and drag to select are expected in a full-screen program. A key gives the mouse back to the terminal. |
+| D10 | Use modern terminal features when present, and need none of them. | It should be excellent in patter and pitter, and still work in a plain terminal or over ssh. |
+
+## 3. Architecture
+
+```
+ tty ──▶ input thread ─────┐                       ┌──▶ ui (compositor) ──▶ tty
+                           ▼                       │
+                     one event channel ──▶ app (main thread, owns all state)
+                           ▲                       │
+ agent stdout ─▶ reader ───┤                       └──▶ Backend::submit
+ agent stderr ─▶ drain ────┘                                 │
+ agent stdin  ◀─ writer thread ◀─────────────────────────────┘
+```
+
+The main thread owns all state and is the only thread that writes to the
+terminal. Every other thread moves bytes or events and holds no shared state.
+
+```
+src/
+  main.rs          arguments, wiring, exit codes
+  lib.rs
+  app.rs           event loop; applies events to state
+  model/           session state, transcript, commands and events (no I/O)
+  backend/mod.rs   the Backend trait
+  backend/acp/     ACP over a child process
+  backend/script.rs  replays a scripted session (tests, UI work)
+  rpc.rs           JSON-RPC 2.0: framing, ids, pending requests (ACP, later MCP)
+  process.rs       start, watch and stop a child process group
+  ui/              screen, transcript view, selection, editor, status,
+                   permission, markdown, diff, sanitize, wrap, clipboard,
+                   terminal features
+  config.rs  log.rs
+  sys.rs           the only module with unsafe code
+```
+
+Allowed imports, checked by `tests/architecture.rs`:
+
+| Module | May use |
+|---|---|
+| `model` | nothing else in the crate |
+| `rpc`, `process` | `sys` |
+| `backend/*` | `model`, `rpc`, `process` |
+| `ui` | `model` |
+| `app`, `main` | everything |
+
+`serde_json` types stay inside `rpc`, `backend`, `config` and `log`.
+sl-liner and sl-console types stay inside `ui`.
+
+**Signals.** `SIGWINCH`, `SIGTERM` and `SIGHUP` handlers write one byte to a
+pipe, and a small thread turns it into an event. Do not block signals and use
+`sigwait` instead: a test showed that child processes inherit the block, so the
+agent would ignore `SIGTERM`. macOS also drops `SIGWINCH` without a handler.
+
+## 4. Backend interface
+
+```rust
+pub trait Backend: Send {
+    /// Queue a command. Never blocks and never waits for the agent.
+    fn submit(&mut self, cmd: Command) -> Result<(), BackendError>;
+    /// Stop, within `grace`. Leaves no processes behind.
+    fn shutdown(self: Box<Self>, grace: Duration);
+}
+
+pub enum Command {
+    NewSession { cwd: PathBuf },
+    LoadSession { id: SessionId, cwd: PathBuf },
+    ListSessions,
+    Prompt { session: SessionId, text: String },
+    Cancel { session: SessionId },
+    AnswerPermission { request: PermissionId, answer: PermissionAnswer },
+    SetOption { session: SessionId, option: String, value: String },
+}
+
+pub enum AgentEvent {
+    Ready { agent: AgentInfo, features: Features },
+    SessionStarted { session: SessionId },
+    Sessions(Vec<SessionSummary>),
+    Turn { session: SessionId, state: TurnState },   // Running | Idle(reason)
+    Text { session: SessionId, role: Role, message: Option<MessageId>, text: String },
+    Tool { session: SessionId, id: ToolId, patch: ToolPatch },
+    Plan { session: SessionId, entries: Vec<PlanEntry> },
+    Permission { session: SessionId, request: PermissionId, ask: PermissionAsk },
+    Child { parent: SessionId, session: SessionId, state: Option<ChildState> },
+    Options { .. }, Commands { .. }, Usage { .. }, Title { .. },
+    Warning(String),
+    Closed(CloseReason),
+}
+```
+
+A backend is given an event sender when it is built. The rules every backend
+must follow:
+
+- `Ready` comes first and `Closed` last. `Closed` is sent exactly once, however
+  the backend ends.
+- Every accepted `Prompt` leads to one `Turn::Idle`, including on error, cancel
+  or crash. The UI never has to guess whether work is still going on.
+- `Tool` events create or patch by id. A field that is missing is unchanged.
+- Unknown input from the agent becomes a `Warning` or a log line, never a panic.
+
+The same set of contract tests runs against every backend.
+
+**How the later backends fit.** A built-in harness runs its model loop on its
+own thread and sends these same events. Tools, permissions and MCP clients live
+behind it. The UI needs no changes, and that is the test of whether this
+interface is right.
+
+## 5. ACP backend
+
+### What goose does (checked against goose 1.64.0, `goose acp`)
+
+- It answers `initialize` with protocol version 1, including when asked for 2.
+- It offers `loadSession`, and list, delete and close for sessions.
+- It sends both the older `modes` and the newer `configOptions`. The modes are
+  `auto`, `approve` and `smart_approve`. The test session came up in `auto`, in
+  which goose never asks for permission.
+- It sends session updates before any prompt (usage, commands).
+- Not seen yet: streamed text, tool calls and permission requests. Two test
+  prompts to the local model got no reply within 30 and 55 seconds. Milestone 1
+  must record these from a real session before the code for them counts as done.
+- Not known: whether goose reports subagents over ACP.
+
+### Protocol handling
+
+- **Framing:** one JSON object per line, UTF-8. A line over 64 MiB closes the
+  connection with an error. A line that is not JSON is logged and skipped, up to
+  100 in a row.
+- **Start:** `initialize`, then `session/new` or `session/load`. We send
+  `clientInfo` and only the capabilities we implement.
+- **Requests from the agent** we do not support get error `-32601`.
+- **Unknown** update kinds, enum values and fields are accepted and logged.
+- **Cancel:** send `session/cancel`, answer every open permission request with
+  `cancelled`, and mark unfinished tools cancelled. Keep accepting updates until
+  the prompt response arrives. After 10 seconds without one, offer to kill the
+  agent.
+- **Not signed in** (`-32000`): show the agent's own instructions. For goose that
+  is "Run `goose configure`".
+- **stderr** goes to the log. The last 20 lines are shown if the agent dies.
+- **Shutdown:** close stdin, wait 2 s, `SIGTERM` the process group, wait 1 s,
+  `SIGKILL`.
+
+ACP v2 becomes a second decoder beside v1, picked after `initialize`.
+
+## 6. Terminal UI
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ ▸ shell  cargo test                               ✗ 4.1s  +38│ collapsed
+│ The failing test is in parser.rs. I'll fix the off-by-one    │
+│ error so that empty input is accepted.                       │
+│ ▾ edit  src/parser.rs                             ✓ 0.2s     │ expanded
+│   41 -    if i < len - 1 {                                   │
+│   41 +    if i + 1 < len {                                   │
+│ ◐ shell  cargo test                                 12s      │ running
+│                                             ↓ 14 new lines   │ when scrolled up
+│ > next prompt, editable while the agent works▏               │ sl-liner editor
+│ ◐ working 12s │ agents 1 │ tasks 1 │ ctx 41% │ auto │ ~/yach │ status
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Transcript
+
+The transcript is a list of blocks: prompt, answer, thought, tool call, plan,
+notice. `model` holds the full content of each. The UI keeps only how a block is
+shown: folded or not, and its wrapped lines for the current width.
+
+- Tool calls and thoughts start folded to one line with a count of hidden lines.
+  Failed tools and everything else start open.
+- Folding is remembered when a block changes or the window is resized.
+- The view follows new output while it is at the bottom. Once the user scrolls
+  up it stays on the same text, whatever arrives or folds, and shows how much is
+  new.
+- Only visible blocks are wrapped and drawn, so a long session stays fast. Block
+  heights are cached per width.
+- A block's stored output is capped at 1 MiB. The middle is dropped, and the
+  block says so.
+
+### Drawing
+
+A frame is built in memory and sent in one write inside synchronized output
+(`CSI ? 2026 h/l`), at most 60 times a second. Each row is placed absolutely and
+sent only if it changed. A resize or Ctrl-L redraws everything.
+
+### Embedding sl-liner
+
+`Context::read_line` blocks, reads the keyboard itself and holds the output lock,
+so yach runs its own loop around the public `Editor` and `KeyMap`, and gives
+`Editor` an in-memory writer. For each frame:
+
+1. `erase_display()`, and drop what is in the writer.
+2. `display_term()`, and take the bytes: the editor drawn from its first row.
+3. Read `screen_layout()` for its height and cursor.
+4. Place the bytes just above the status line, draw the status line, and set the
+   cursor.
+
+I tested this with a throwaway program in tmux: 300 lines streaming in while
+typing on two rows, wheel scrolling, drag-select copied with OSC 52, a resize
+from 60x14 to 44x9, and `SIGTERM`. All of it worked, the terminal settings were
+restored, and the slowest frame took 3 ms. Rules that came out of the tests:
+
+- **Filter `CSI ? 1000 l` and `CSI ? 1 l` from the editor's bytes.** sl-liner
+  sends them on every redraw. They are right for a shell, but patter, xterm and
+  kitty take the first as "mouse off", and so did tmux in the test.
+- **Draw the status line after the editor**, which clears everything below itself.
+- **Drop what Enter prints.** The transcript shows the prompt once it is sent.
+- **Take Ctrl-C, Ctrl-L and scrolling keys before the keymap.**
+- **Collect bracketed paste ourselves** and call `KeyMap::handle_paste`. That part
+  of sl-liner is private to `Context`.
+- **Read input with a 100 ms timeout and join the input thread before leaving raw
+  mode.** sl-console needs the input lock to change modes, and `RawTerminal`
+  ignores the failure on drop, which would leave the terminal raw.
+- **Call `set_escape_timeout(50 ms)`.** Without it, mouse sequences split in
+  transit are read as typed text: 406 stray keys from 3,000 events in a test.
+  With it, none.
+
+### Mouse
+
+| Action | Effect |
+|---|---|
+| Wheel | Scroll the transcript |
+| Click a block's first line | Fold or unfold |
+| Drag | Select text, scrolling at the edges. Copied on release. |
+| Double, triple click | Select a word, a line |
+| Click in the editor | Move the cursor |
+| Click "new lines" | Jump to the bottom |
+
+A click counts as a click only if the pointer has not moved to another cell, so
+folding and selecting do not fight.
+
+**Selection** is of the text, not the screen. Wrapped lines are joined, and fold
+marks, line numbers and padding are left out. It stays put while output streams.
+
+**Native selection.** A key (F2) turns mouse capture off so that the terminal or
+multiplexer selects as usual, and the status line says so. This matters because
+Shift+drag, the usual way around a program's mouse capture, belongs to pitter.
+yach never relies on Shift with the mouse.
+
+### Clipboard
+
+Copying sends OSC 52, which patter and pitter accept by default and which works
+over ssh. Terminals do not say whether they accepted it, so in a local session
+yach also runs `pbcopy`, `wl-copy` or `xclip` if there is one. The status line
+reports how much was copied. Text over 100 KB skips OSC 52, since many terminals
+refuse it, and the message says which way was used.
+
+yach never reads the clipboard. Pasting is the terminal's job.
+
+### Terminal features and fallback
+
+Nothing is chosen by terminal name. At start yach asks what the terminal
+supports, followed by a request every terminal answers (`CSI c`), and waits at
+most 200 ms. No answer means no feature.
+
+| Feature | With it | Without it |
+|---|---|---|
+| Kitty keyboard, first flag | Shift+Enter is a new line, Esc is unambiguous, Ctrl-I is not Tab | Alt+Enter is a new line. Every action has a key that works without the protocol. |
+| Mouse | As above | All of it from the keyboard |
+| Synchronized output | No tearing | Ignored by the terminal, harmless |
+| OSC 52 | Copy from anywhere | Local clipboard command, or save to a file |
+| Bracketed paste | A paste is one edit | Input that arrives in one burst is treated as a paste, so its newlines do not send |
+| Truecolor or 256 colors | Finer diff colors | 16 colors, or none with `NO_COLOR` |
+| UTF-8 locale | Symbols and box drawing | ASCII |
+
+`TERM=dumb`, or no terminal at all, is refused with a message that suggests
+`--print`.
+
+With the kitty flag on, Ctrl-[ is no longer Esc. yach turns it back into Esc for
+vi users, and Shift+Tab into `BackTab`. The flag is set after entering the
+alternate screen and removed before leaving it, because terminals keep it for
+each screen.
+
+### Keys
+
+| Key | Action |
+|---|---|
+| Enter | Send. While the agent works, queue the prompt instead. |
+| Alt+Enter, Shift+Enter | New line |
+| Ctrl-C | Working: cancel the turn. Text typed: clear it. Otherwise: press twice to quit. |
+| Ctrl-D | Quit, on an empty prompt |
+| PageUp, PageDown | Scroll |
+| Ctrl-Home, Ctrl-End | Top, bottom |
+| Alt-Up, Alt-Down | Move between blocks |
+| Alt-O | Fold or unfold the chosen block, or the latest one |
+| Alt-Y | Copy the chosen block |
+| F2 | Mouse capture on or off |
+| Ctrl-L | Redraw |
+| Tab | Complete slash commands and file names |
+
+Everything else belongs to sl-liner's keymap (emacs by default, vi optional).
+Esc is left alone because vi mode needs it. Milestone 2 checks this table against
+pitter's and sl-liner's own keys before it is final.
+
+Our own commands (`/quit`, `/sessions`, `/mode`, `/model`, `/copy`, `/save`,
+`/find`, `/help`) are shown separately from the agent's. An unknown `/name` goes
+to the agent as text.
+
+- `/copy` copies the last answer, `/copy code` its last code block.
+- `/save [file]` writes the whole transcript as Markdown, unfolded, with mode
+  0600. It does not overwrite a file without asking.
+- `/find text` jumps between matches and unfolds blocks that contain one.
+
+### On exit
+
+yach leaves the alternate screen and prints a short summary: session title and
+id, turns, time, tokens and cost if known, files the agent reported changing, and
+the command that resumes the session. If it ended because of an error, that comes
+last. After a crash or signal, the unsaved transcript is written to the state
+directory and its path is printed.
+
+### Status line
+
+| Field | Meaning |
+|---|---|
+| state | `starting`, `idle`, `working`, `needs approval`, `cancelling` or `disconnected`, with time spent |
+| agents | 1 if the main turn is running, plus child sessions reported as running |
+| tasks | tool calls that are pending or in progress, in all sessions |
+| queued | prompts waiting to be sent |
+| plan | finished/total steps, when the agent sends a plan |
+| ctx, cost | from the agent's usage updates |
+| mode, model | current values |
+| directory | session directory |
+| message | "copied 214 characters", "mouse off" and the like, for a few seconds |
+
+Empty fields are hidden. On narrow terminals fields are dropped from the right;
+state is never dropped. `agents` counts only what the agent reports.
+
+### Permission requests
+
+The request takes the editor's place, any typed text is kept, and the transcript
+can still be scrolled. It shows the kind of
+operation, the full command or paths, and the agent's options numbered. The
+agent's title is marked as the agent's words. Options can be clicked or chosen by
+number. There is no default answer: Enter does nothing. Keys and clicks before the request has been visible for 300 ms
+are ignored, so typing ahead cannot approve anything. Several requests queue.
+
+### Untrusted text
+
+All agent text goes through one `sanitize` function before it is drawn. It
+removes terminal control sequences, C0/C1 controls (except newline and tab), and
+makes bidirectional, zero-width and tag characters visible in commands, paths,
+diffs and permission requests. Joiners inside emoji and scripts that need them
+are kept in ordinary text. This function returns a distinct type, `SafeText`,
+and the drawing code accepts nothing else.
+
+## 7. Dependencies
+
+Crate counts from `cargo tree` on 2026-12-22, including the crate itself:
+
+| Option | Crates | Verdict |
+|---|---|---|
+| `sl-liner` + `sl-console` | 11 | **Use** (given) |
+| `serde_json` | 5 | **Use** |
+| `unicode-width`, `libc` | 0 more | **Use**, already pulled in by the two above |
+| `serde` derive + `serde_json` | 11 | Not now |
+| `agent-client-protocol-schema` (types only) | 39 | No |
+| `agent-client-protocol` (official SDK) | 75 | No |
+| `rmcp` (official MCP SDK) | 77 | No |
+| `tokio` (minimal features) | 12 | No |
+| `pulldown-cmark` | 4 | No. A line-based subset of Markdown is enough. |
+
+That makes 16 crates in the whole tree. Milestone 0 sets the limit at 20.
+
+**Why not write the JSON parser too?** ACP, MCP, model APIs, the config file and
+the log all need it, and escapes, surrogate pairs, number edge cases and nesting
+limits are easy to get wrong on untrusted input. `serde_json` earns its place.
+
+**Why not derive?** ACP patches distinguish "missing", `null` and a value, which
+derive handles awkwardly, and everything is converted to our own types anyway.
+If hand decoding passes about 800 lines or causes repeated bugs, add derive. It
+costs six more crates, all but one needed only at build time.
+
+**sl-liner and sl-console** are git dependencies on the branch `modernize-2024`
+until their pull requests land. Both must use `branch`, not `rev`: sl-liner
+names sl-console by branch, and a different spelling gives two copies of
+sl-console with incompatible types and separate locks. `Cargo.lock` is committed
+and pins the exact commits.
+
+**Known future cost.** Hosted model APIs and remote MCP servers need HTTPS, and
+TLS is not something to write ourselves. That will be the largest dependency
+decision in the project. It can wait: a first built-in harness can talk to a
+local model server over plain HTTP using `std::net`.
+
+Rules for adding a dependency are in `AGENTS.md`.
+
+## 8. Requirements
+
+"Must" items block the milestone named in section 9. Each lists its check.
+
+### Terminal
+
+| ID | Requirement | Check |
+|---|---|---|
+| T1 | Text typed while output streams is never lost or reordered, and the transcript holds every line once and in order. | tmux test at 80x24 and 40x12, 2,000 lines |
+| T2 | After any resize the screen matches a fresh drawing at that size. | tmux test, 20 random sizes, compared with a full redraw |
+| T3 | Raw mode, alternate screen, mouse, kitty flag, bracketed paste and cursor are all restored after normal exit, Ctrl-C, panic, `SIGTERM`, `SIGHUP` and agent crash. | tmux test compares `stty -a` and tmux's own mode flags; the kitty flag is checked in the bytes sent |
+| T4 | A key press shows within 50 ms (95th percentile) while the agent sends 10,000 updates per second, with 100,000 lines of history. | benchmark with the scripted backend |
+| T5 | Input taller than the screen keeps the cursor and status line visible, and at least 3 transcript rows where there is room. | tmux test |
+| T6 | Below 20 columns or 5 rows, show a short message and recover when enlarged. | tmux test |
+| T7 | Idle CPU use is under 1% of one core. | measured over 30 s |
+| T8 | When scrolled up, the text on screen does not move because of new output or folding elsewhere. | test on the transcript view |
+| T9 | Folding keeps the clicked line in place and never changes stored content. | test on the transcript view |
+
+### Mouse, copying and fallback
+
+| ID | Requirement | Check |
+|---|---|---|
+| M1 | Copied text is exactly the source text: wrapped lines joined, no marks or padding, wide characters and combining marks whole. | unit tests; tmux test through OSC 52 |
+| M2 | Every mouse action has a keyboard equivalent. | review against the tables, one test each |
+| M3 | Mouse input that is split, flooded or malformed never types into the prompt. | pty test: 3,000 events in 100 byte chunks |
+| M4 | With mouse capture off, the terminal's own selection works, and capture stays off through redraws. | tmux flag test; by hand in patter and pitter |
+| M5 | With no optional feature at all, every action still works. | tmux test with a terminal that answers no queries |
+| M6 | With the kitty flag on, shortcuts work with Caps Lock and Num Lock on. | input test |
+| M7 | `/save` and the exit summary contain nothing that was sanitized away on screen. | unit test |
+
+### Agent connection
+
+| ID | Requirement | Check |
+|---|---|---|
+| A1 | A full turn works with real goose: text, tool call, result, end. | recorded session, saved as a fixture |
+| A2 | Cancel works during text, during a tool, and with a permission request open. | scripted agent, then goose by hand |
+| A3 | If the agent crashes or hangs, the UI stays usable, says why, keeps typed text, and offers a restart. | scripted agent: exit, `SIGKILL`, silence |
+| A4 | No agent processes remain after yach exits, including ones the agent started. | test lists the process group |
+| A5 | No input from the agent can cause a panic. | mutated fixtures, 100,000 cases with a fixed seed |
+| A6 | Unknown updates, fields and enum values are ignored and logged. | unit tests |
+| A7 | A full pipe in either direction cannot deadlock yach. | scripted agent that stops reading, then floods |
+
+### Safety
+
+| ID | Requirement | Check |
+|---|---|---|
+| S1 | No control sequence from the agent reaches the terminal. | unit tests; tmux test with OSC 52, title, clear and cursor sequences |
+| S2 | Nothing is approved without a deliberate key press. | test: type ahead, then a request arrives |
+| S3 | Permission requests show the whole command and all paths, scrolling if needed. | test with a 200 line command |
+| S4 | Logs are created with mode 0600. Message contents are logged only with `--log-protocol`. | unit test |
+
+### Structure
+
+| ID | Requirement | Check |
+|---|---|---|
+| X1 | Module imports follow section 3. | `tests/architecture.rs` |
+| X2 | Every backend passes the shared contract tests. | `cargo test` |
+| X3 | At most 20 crates in the normal dependency tree, and one copy of sl-console. | CI script |
+| X4 | Builds on the declared `rust-version` and on stable. | CI |
+| X5 | `unsafe` appears only in `sys.rs`. | `unsafe_code = "deny"` lint, allowed there |
+
+## 9. Milestones
+
+A milestone is finished when all its exit conditions hold **and** the general
+definition of done in `AGENTS.md` is met. Nothing is "done except for".
+
+### 0. Scaffold
+
+Repository, package, lints and CI on macOS and Linux.
+
+- [x] sl-liner has what yach needs (pull request 25, `9c6002f`).
+- [x] sl-console has what yach needs (pull request 7, `9812b36`).
+- [ ] fmt, clippy with warnings denied, tests and docs run in CI on 1.97 and
+      stable.
+- [ ] X1, X3, X4 and X5 are enforced.
+
+### 1. ACP without a UI
+
+`rpc`, `process`, `backend/acp`, a scripted fake agent, and
+`yach --print "prompt"`, which streams the answer to stdout. It rejects
+permission requests, since nobody is there to answer.
+
+- [ ] A1 with `--print`. Fixtures from real goose cover text, a tool call and a
+      permission request.
+- [ ] A4, A5, A6, A7 and X2.
+
+### 2. UI without an agent
+
+Screen, transcript view with folding, editor, mouse, selection, clipboard, status
+line and fallbacks, on the scripted backend. Can be built alongside milestone 1,
+since they share only `model`. Build it in this order, each step usable:
+
+1. Screen, editor, status line, input and signals.
+2. Transcript view: wrapping, scrolling, following.
+3. Folding, wheel and click.
+4. Selection, clipboard and mouse capture on/off.
+
+Exit conditions:
+
+- [ ] T1 to T9, M1 to M6 and S1.
+- [ ] Every status field and state is reachable from a script.
+- [ ] Tried by hand in patter, in pitter, and in one terminal without the kitty
+      protocol (Terminal.app).
+
+### 3. Usable with goose
+
+Joins the two: permissions, cancel, queued prompts, restart, mode and model
+selection, session list and load, input history, `/copy`, `/save` and the exit
+summary.
+
+- [ ] A1, A2 and A3 through the UI; S2, S3 and S4; M7.
+- [ ] Loading an old goose session shows its history.
+- [ ] You have used it for a day of real work, and what you found is fixed or
+      written down.
+
+### 4. Comfortable
+
+Markdown, diffs, completion, vi mode, `/find`, config file, more than one agent
+configured.
+
+- [ ] Markdown: headings, emphasis, lists, quotes, inline code and fenced code
+      are styled while streaming. Anything else shows as plain text, unharmed.
+- [ ] `/find` reaches text inside folded blocks.
+- [ ] Diffs show line numbers and stay readable without color. `NO_COLOR` works.
+- [ ] A second ACP agent completes A1 without any agent-specific code in `ui` or
+      `app`.
+- [ ] A config error names the file, line and key.
+
+### Later
+
+Each gets its own design first.
+
+- **5. ACP v2**, once goose supports it or v2 leaves preview.
+- **6. MCP client** over stdio, on the same `rpc` and `process` code. Before
+  that, configured MCP servers can simply be passed to the wrapped agent in
+  `session/new`.
+- **7. Built-in harness:** a model loop, read/edit/shell tools, permission
+  policy, saved sessions. Starts with a local model server over plain HTTP.
+  Exit condition: no changes in `ui`.
+
+## 10. Testing
+
+- **Unit tests** next to the code for `model`, decoding, sanitizing, wrapping.
+- **Fake agent:** `examples/fake_agent.rs`, a real child process that follows a
+  script: send this, wait, flood, stop reading, exit, ignore `SIGTERM`.
+- **Fixtures:** real goose traffic with personal data removed. When goose
+  changes, record again and review the difference.
+- **tmux tests** for anything about what is on screen. tmux is required; a
+  missing tmux fails the run, unless `YACH_NO_TMUX=1` is set, which prints what
+  was skipped.
+- **Real goose** is a manual check, since it needs a model. Results go in the
+  pull request.
+
+Tests run in parallel and need no network. The full suite should take under a
+minute; longer runs of A5 are separate.
+
+## 11. Risks
+
+| Risk | Plan |
+|---|---|
+| Our own scrolling, folding and selection is the largest piece of the UI. | Milestone 2 builds it in four steps, each tested by itself. The view is plain data in, rows out, so most of it needs no terminal. |
+| Long sessions get slow or large. | Only visible blocks are wrapped, heights are cached, output is capped. T4 measures it. |
+| Terminals differ from tmux, and tmux tests do not cover the kitty protocol. | By hand in patter, pitter, Terminal.app and one Linux terminal before milestone 3 ends. |
+| goose's real traffic differs from the specification. | Record it first in milestone 1. |
+| ACP moves quickly; several additions landed this month. | Ignore the unknown, advertise only what we implement, keep version details in one module. |
+| The two pull requests change before landing. | `Cargo.lock` pins commits. Update on purpose. |
