@@ -30,7 +30,19 @@ fn joined(given: &str, place: &Place) -> Result<PathBuf, ToolError> {
         let text = "~ is not known here, use an absolute path.";
         return Err(ToolError(text.into()));
     }
-    Ok(place.cwd.join(given))
+    let temp = ["$TMPDIR", "${TMPDIR}"].iter().find_map(|name| {
+        let rest = given.strip_prefix(name)?;
+        (rest.is_empty() || rest.starts_with('/')).then(|| rest.trim_start_matches('/'))
+    });
+    match (temp, &place.temp) {
+        // The model does not know where it is: that is another place after each start, and
+        // what it was told at first must stay the same.
+        (Some(rest), Some(dir)) => Ok(dir.join(rest)),
+        (Some(_), None) => Err(ToolError(
+            "There is no directory for temporary files now.".into(),
+        )),
+        (None, _) => Ok(place.cwd.join(given)),
+    }
 }
 
 /// Where something is, without links and `..`.
@@ -66,11 +78,15 @@ pub fn target(given: &str, place: &Place) -> Result<PathBuf, ToolError> {
     }
 }
 
-/// Files that usually have passwords. Examples of them do not.
-fn is_secret(path: &Path) -> bool {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let example = [".example", ".sample", ".template"];
-    (name == ".env" || name.starts_with(".env.")) && !example.iter().any(|e| name.ends_with(e))
+/// Why nobody should touch it unasked: files that usually have passwords. Examples of them
+/// do not.
+pub fn why_secret(given: &str, path: &Path) -> Option<String> {
+    let is_secret = |path: &Path| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let example = [".example", ".sample", ".template"];
+        (name == ".env" || name.starts_with(".env.")) && !example.iter().any(|e| name.ends_with(e))
+    };
+    (is_secret(path) || is_secret(Path::new(given))).then(|| format!("{given} may have passwords"))
 }
 
 /// Why a file that is really at this path is not free to read.
@@ -79,8 +95,8 @@ pub fn why_not_read(given: &str, path: &Path, place: &Place) -> Option<String> {
         .outputs
         .as_ref()
         .and_then(|dir| dir.canonicalize().ok());
-    if is_secret(path) || is_secret(Path::new(given)) {
-        Some(format!("{given} may have passwords"))
+    if let Some(why) = why_secret(given, path) {
+        Some(why)
     } else if outputs.is_some_and(|dir| path.starts_with(dir)) {
         None
     } else {
@@ -88,8 +104,13 @@ pub fn why_not_read(given: &str, path: &Path, place: &Place) -> Option<String> {
     }
 }
 
+/// In the directory for temporary files of the model.
+pub fn is_temp(path: &Path, place: &Place) -> bool {
+    place.temp.as_ref().is_some_and(|dir| path.starts_with(dir))
+}
+
 pub fn why_not_inside(path: &Path, place: &Place) -> Option<String> {
-    let is_inside = path.starts_with(&place.cwd);
+    let is_inside = path.starts_with(&place.cwd) || is_temp(path, place);
     (!is_inside).then(|| format!("{} is outside of the project", path.display()))
 }
 

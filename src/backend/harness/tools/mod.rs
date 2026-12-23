@@ -21,6 +21,9 @@ use crate::model::{Diff, Location, ToolKind};
 pub const MAX_LINES: usize = 2000;
 pub const MAX_BYTES: usize = 50 * 1024;
 
+/// The most of a result with its notes, whatever the tool does.
+const MAX_RESULT: usize = MAX_BYTES + 1024;
+
 /// How often something that waits looks whether it was cancelled.
 pub const TICK: Duration = Duration::from_millis(50);
 
@@ -45,6 +48,9 @@ pub struct Place {
     pub cwd: PathBuf,
     /// For output that is too long for the model. `None` keeps nothing.
     pub outputs: Option<PathBuf>,
+    /// For temporary files of the model, without links in its path. Its own, so nothing in
+    /// there needs a question. Commands have it as `TMPDIR`.
+    pub temp: Option<PathBuf>,
     /// Variables with keys, commands do not get them.
     pub hidden: Vec<String>,
     pub seen: Seen,
@@ -144,6 +150,14 @@ pub fn all() -> &'static [Box<dyn Tool>] {
     &TOOLS
 }
 
+/// Cut a result that is too long. Tools do it better, with a way to get the rest.
+pub fn limit(text: &mut String) {
+    if text.len() > MAX_RESULT {
+        text.truncate(text.floor_char_boundary(MAX_BYTES));
+        text.push_str("\n[The rest was cut off, it is too long.]");
+    }
+}
+
 /// An argument that is a text. The schema was checked before.
 fn text_of<'a>(args: &'a Value, name: &str) -> &'a str {
     args.get(name).and_then(Value::as_str).unwrap_or_default()
@@ -181,11 +195,13 @@ pub mod tests {
             let name = format!("yach-harness-{}-{number}", std::process::id());
             let base = std::env::temp_dir().join(name);
             std::fs::create_dir_all(base.join("project")).unwrap();
+            std::fs::create_dir(base.join("temp")).unwrap();
             let base = base.canonicalize().unwrap();
             Self {
                 place: Place {
                     cwd: base.join("project"),
                     outputs: Some(base.join("outputs")),
+                    temp: Some(base.join("temp")),
                     hidden: vec!["YACH_TEST_KEY".into()],
                     seen: Seen::default(),
                 },

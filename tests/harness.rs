@@ -177,6 +177,122 @@ fn reads_and_runs() {
     }
 }
 
+/// The model has a directory for temporary files, and nothing else there.
+#[test]
+fn temporary_files() {
+    let project = Project::new();
+    let base = project.0.join("tmp");
+    fs::create_dir(&base).unwrap();
+    fs::write(base.join("other"), "password").unwrap();
+    let start = || {
+        let next = AtomicUsize::new(0);
+        let server = ModelServer::start(move |request| {
+            let (_, said) = last(request);
+            let file = |name: &str| format!("{}/{name}", said.trim());
+            match next.fetch_add(1, Ordering::Relaxed) {
+                0 => vec![shell(
+                    "mkdir \"$TMPDIR/d\"; echo hi > \"$TMPDIR/d/f\"; echo \"$TMPDIR\"",
+                )],
+                1 => vec![
+                    Say::call("read", &json!({"path": file("d/f")}).to_string()),
+                    write("$TMPDIR/new/a", "x\n"),
+                    edit(&file("new/a"), "x", "y"),
+                    Say::call("read", &json!({"path": file("../other")}).to_string()),
+                ],
+                _ => vec![Say::Text("end")],
+            }
+        });
+        let mut settings = server.settings();
+        settings.temp = base.clone();
+        (project.agent(settings), server)
+    };
+    let own = || {
+        let names = fs::read_dir(&base).unwrap();
+        let dirs = names.map(|entry| entry.unwrap().path());
+        dirs.filter(|path| path.is_dir()).collect::<Vec<_>>()
+    };
+    let (mut agent, _server) = start();
+    // For the command, and for the file of somebody else.
+    let (events, _) = work(&mut agent, "yes");
+    assert_eq!(count(&events, is_question), 2, "{events:?}");
+    let [dir] = own().try_into().unwrap();
+    assert_eq!(fs::read(dir.join("new/a")).unwrap(), b"y\n");
+    let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&dir).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o700);
+    // The user may want what is in there.
+    drop(agent);
+    assert_eq!(own(), std::slice::from_ref(&dir));
+    fs::remove_dir_all(&dir).unwrap();
+
+    let (mut agent, server) = start();
+    set_mode(&mut agent, "auto");
+    let (events, _) = work(&mut agent, "");
+    assert_eq!(count(&events, is_question), 0);
+    let results = results(&server);
+    assert_eq!(results[1], "1\thi\n");
+    assert!(results[4].starts_with("Not allowed: "), "{results:?}");
+    drop(agent);
+    fs::remove_dir_all(own().remove(0)).unwrap();
+
+    // Not used, so nothing stays. And it works without one.
+    let server = steps(Vec::new());
+    let mut settings = server.settings();
+    settings.temp = base.clone();
+    drop(project.agent(settings));
+    assert!(own().is_empty());
+    let mut settings = server.settings();
+    settings.temp = base.join("other");
+    let mut agent = project.agent(settings);
+    let (events, reason) = work(&mut agent, "");
+    assert_eq!(reason, StopReason::Done, "{events:?}");
+}
+
+/// H4: a tool says nothing about the text of a file before the answer.
+#[test]
+fn no_guesses_about_a_secret() {
+    let project = Project::new();
+    fs::write(project.0.join("secret"), "password=b\n").unwrap();
+    fs::write(project.cwd().join(".env"), "password=b\n").unwrap();
+    let guess = |path, text| edit(path, text, "x");
+    let calls = || {
+        vec![vec![
+            guess("../secret", "password=a"),
+            guess("../secret", "password=b"),
+            guess(".env", "password=a"),
+            guess(".env", "password=b"),
+        ]]
+    };
+    for (mode, questions) in [("ask", 4), ("auto", 0)] {
+        let server = steps(calls());
+        let mut agent = project.agent(server.settings());
+        set_mode(&mut agent, mode);
+        let (events, _) = work(&mut agent, "no");
+        assert_eq!(count(&events, is_question), questions, "{mode}");
+        let results = results(&server);
+        assert!(
+            results[0] == results[1] && results[2] == results[3],
+            "{results:?}"
+        );
+    }
+    // Who may use the file learns what is wrong.
+    let server = steps(calls());
+    let mut agent = project.agent(server.settings());
+    work(&mut agent, "yes");
+    let results = results(&server);
+    assert!(results[0].contains("is not there") && results[1].starts_with("Changed"));
+}
+
+/// H9, for any tool: an error can be as long as what the model wrote.
+#[test]
+fn long_errors() {
+    let project = Project::new();
+    let path = json!({"path": "\u{e4}/".repeat(100_000)}).to_string();
+    let server = steps(vec![vec![Say::call("read", &path)]]);
+    work(&mut project.agent(server.settings()), "yes");
+    let results = results(&server);
+    assert!(results[0].len() < 52 * 1024 && results[0].contains("cut off"));
+}
+
 /// H4: nothing happens before the answer, or after a no.
 #[test]
 fn nothing_without_an_answer() {
@@ -541,6 +657,21 @@ fn a_server_with_problems() {
         assert_eq!(server.bodies().len(), 1);
         assert_eq!(work(&mut agent, "").1, StopReason::Done);
     }
+
+    // "Try again in 0 seconds", for ever.
+    let next = AtomicUsize::new(0);
+    let server = ModelServer::start(move |_| match next.fetch_add(1, Ordering::Relaxed) {
+        0 => vec![Say::Text("ok")],
+        _ => vec![Say::Later(0)],
+    });
+    let mut settings = server.settings();
+    settings.pause = Duration::from_millis(50);
+    settings.patience = Duration::from_millis(500);
+    let mut agent = project.agent(settings);
+    work(&mut agent, "");
+    assert!(matches!(work(&mut agent, "").1, StopReason::Error(_)));
+    let tries = server.bodies().len();
+    assert!((3..=12).contains(&tries), "{tries}");
 
     // It was never there: no reason to wait for an hour.
     let mut settings = server.settings();

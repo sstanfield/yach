@@ -106,7 +106,7 @@ impl Tool for Read {
         let offset = count(args, "offset")?.unwrap_or(1);
         let limit = count(args, "limit")?.unwrap_or(MAX_LINES).min(MAX_LINES);
         let text = if data.is_dir() {
-            list(path, offset, limit).map_err(failed)?
+            list(path, offset, limit, job).map_err(failed)?
         } else if data.is_file() {
             let mut file = File::open(path).map_err(failed)?;
             // As it is before we read it: a later change is one that the model did not see.
@@ -137,9 +137,12 @@ impl Tool for Read {
     }
 }
 
-fn list(path: &Path, offset: usize, limit: usize) -> io::Result<String> {
+fn list(path: &Path, offset: usize, limit: usize, job: &Job) -> io::Result<String> {
     let mut names = Vec::new();
     for entry in fs::read_dir(path)? {
+        if job.cancel.is_cancelled() {
+            return Ok("[Not complete: the user stopped it.]".into());
+        }
         let entry = entry?;
         let mut name = entry.file_name().to_string_lossy().into_owned();
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {

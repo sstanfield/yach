@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::files::{self, MAX_SHOWN, PROBE, Stamp};
 use super::write::need;
-use super::{Intent, Job, Output, Place, Spec, Tool, ToolError, text_of};
+use super::{Intent, Job, Need, Output, Place, Spec, Tool, ToolError, text_of};
 use crate::model::{Diff, Location, ToolKind};
 
 const MAX_SIZE: u64 = 16 * 1024 * 1024;
@@ -122,21 +122,25 @@ impl Tool for Edit {
     }
 
     fn plan(&self, args: &Value, place: &Place) -> Result<Intent, ToolError> {
-        let path = files::existing(text_of(args, "path"), place)?;
-        let need = need(&path, place)?;
+        let given = text_of(args, "path");
+        let path = files::existing(given, place)?;
+        let need = need(given, &path, place)?;
         let shown = files::shown(&path, place);
-        let change = change(&path, &shown, args, place)?;
-        let edits = if change.old.len().max(change.new.len()) <= MAX_SHOWN {
-            // With the whole file the user sees the numbers of the lines.
-            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-            vec![Diff {
-                path: shown.clone(),
-                old: Some(text(&change.old)),
-                new: text(&change.new),
-                is_part: false,
-            }]
-        } else {
-            parts(&shown, args)
+        let edits = match change(&path, &shown, args, place) {
+            Ok(change) if change.old.len().max(change.new.len()) <= MAX_SHOWN => {
+                // With the whole file the user sees the numbers of the lines.
+                let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+                vec![Diff {
+                    path: shown.clone(),
+                    old: Some(text(&change.old)),
+                    new: text(&change.new),
+                    is_part: false,
+                }]
+            }
+            // What is wrong tells something about the text of the file. So the model gets
+            // it only when it may use this file.
+            Err(why) if !matches!(need, Need::WriteOutside(_)) => return Err(why),
+            _ => parts(&shown, args),
         };
         Ok(Intent {
             title: shown.clone(),

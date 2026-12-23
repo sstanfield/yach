@@ -16,9 +16,11 @@ mod tools;
 mod turn;
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, DirBuilder};
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -50,6 +52,8 @@ pub struct Settings {
     pub outputs: Option<PathBuf>,
     /// For the files of sessions. `None` keeps nothing.
     pub sessions: Option<PathBuf>,
+    /// Where to make the directory for temporary files of the model.
+    pub temp: PathBuf,
     /// Environment variables with keys.
     pub hidden: Vec<String>,
     /// Requests to the model in a turn, while the user is there to go on.
@@ -67,6 +71,7 @@ impl Settings {
             models,
             outputs: None,
             sessions: None,
+            temp: std::env::temp_dir(),
             hidden: Vec::new(),
             max_steps: 100,
             patience: Duration::from_secs(60 * 60),
@@ -81,6 +86,7 @@ struct Common {
     models: Vec<Model>,
     outputs: Option<PathBuf>,
     journals: Option<PathBuf>,
+    temp: Option<PathBuf>,
     hidden: Vec<String>,
     max_steps: u32,
     patience: Duration,
@@ -223,6 +229,7 @@ impl HarnessBackend {
             models,
             outputs,
             sessions: journals,
+            temp,
             hidden,
             max_steps,
             patience,
@@ -230,6 +237,18 @@ impl HarnessBackend {
             tap,
         } = settings;
         let keeps_sessions = journals.is_some();
+        let temp = match own_directory(&temp) {
+            Ok(dir) => Some(dir),
+            Err(err) => {
+                let text = format!(
+                    "the agent has no directory for temporary files, cannot make one in {}: {err}",
+                    temp.display()
+                );
+                // This is not a screen: the thread below delivers it, after `Ready`.
+                let _ = events.send(AgentEvent::Warning(text));
+                None
+            }
+        };
         if let Some(dir) = outputs.clone() {
             thread::spawn(move || remove_old(&dir));
         }
@@ -256,6 +275,7 @@ impl HarnessBackend {
                 models,
                 outputs,
                 journals,
+                temp,
                 hidden,
                 max_steps,
                 patience,
@@ -331,6 +351,7 @@ impl HarnessBackend {
                 place: Place {
                     cwd,
                     outputs: common.outputs.clone(),
+                    temp: common.temp.clone(),
                     hidden: common.hidden.clone(),
                     seen: Seen::default(),
                 },
@@ -366,6 +387,10 @@ impl HarnessBackend {
         }
         // Nobody sends anything: this waits for the last thread.
         let _ = self.ended.recv_timeout(grace);
+        // Only if it is empty: the user may want what is in there. The system clears it.
+        if let Some(dir) = &self.common.temp {
+            let _ = fs::remove_dir(dir);
+        }
     }
 }
 
@@ -392,7 +417,22 @@ fn load(
     Ok(loaded)
 }
 
-/// Tells the user when the thread of a session ends with a bug.
+/// A new directory that only the user can look into.
+fn own_directory(base: &Path) -> io::Result<PathBuf> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("yach-{}-{number}", std::process::id()));
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            // Of an old yach, or somebody else's.
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            made => return made.and_then(|()| dir.canonicalize()),
+        }
+    }
+}
+
+/// When the thread of a session ends, a prompt that was accepted ends too: one that nobody
+/// took because the session was closed, or one that met a bug.
 struct Guard {
     id: SessionId,
     session: Arc<Session>,
@@ -402,18 +442,21 @@ struct Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if !thread::panicking() {
+        // From here on no other prompt is accepted.
+        self.session.close();
+        if self.session.lock().running.take().is_none() {
             return;
         }
-        let was_running = self.session.lock().running.take().is_some();
-        self.session.close();
-        if was_running {
+        let reason = if thread::panicking() {
             let why = "a bug in yach ended this session, /new starts another one";
-            let _ = self.events.send(AgentEvent::Turn {
-                session: self.id.clone(),
-                state: TurnState::Idle(StopReason::Error(why.into())),
-            });
-        }
+            StopReason::Error(why.into())
+        } else {
+            StopReason::Cancelled
+        };
+        let _ = self.events.send(AgentEvent::Turn {
+            session: self.id.clone(),
+            state: TurnState::Idle(reason),
+        });
     }
 }
 
@@ -576,5 +619,44 @@ impl Drop for HarnessBackend {
     /// Also after a panic no command stays behind.
     fn drop(&mut self) {
         self.stop(DROP_GRACE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every prompt that was accepted ends, also one that nobody began with.
+    #[test]
+    fn a_prompt_for_a_closed_session() {
+        for has_prompt in [true, false] {
+            let session = Arc::new(Session::default());
+            if has_prompt {
+                let mut state = session.lock();
+                state.running = Some(Cancel::default());
+                state.prompt = Some(Prompt {
+                    before: Vec::new(),
+                    text: "go".into(),
+                    cancel: Cancel::default(),
+                });
+            }
+            let (events, sent) = mpsc::channel();
+            let guard = Guard {
+                id: SessionId("a".into()),
+                session: Arc::clone(&session),
+                events,
+                _alive: None,
+            };
+            session.close();
+            assert!(session.next_prompt().is_none());
+            drop(guard);
+            let ends = |event: &AgentEvent| {
+                let cancelled = TurnState::Idle(StopReason::Cancelled);
+                matches!(event, AgentEvent::Turn { state, .. } if *state == cancelled)
+            };
+            let sent: Vec<_> = sent.iter().collect();
+            assert_eq!(sent.iter().filter(|event| ends(event)).count(), sent.len());
+            assert_eq!(sent.len(), usize::from(has_prompt));
+        }
     }
 }

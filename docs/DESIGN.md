@@ -157,7 +157,8 @@ must follow:
 - Unknown input from the agent becomes a `Warning` or a `Log`, never a panic.
 - `submit` never sends events itself. The event channel has a limit, so that a
   flood slows the agent down instead of filling memory, and the main thread would
-  wait for itself.
+  wait for itself. It may put them in a queue of its own that has no limit, for a thread
+  that sends them. yach's own agent does so: what it queues is small and slow.
 - `shutdown` works while nobody takes events.
 
 The same set of contract tests runs against every backend. Only the crash of an agent

@@ -348,7 +348,9 @@ impl Turns {
             tries += 1;
             let is_hopeless = !self.has_worked && tries >= FIRST_TRIES;
             let pause = self.common.pause * 2_u32.saturating_pow(tries.min(16) - 1);
-            let pause = wait.unwrap_or(pause).min(MAX_PAUSE);
+            // A server may say 0 seconds, again and again.
+            let pause = wait.map_or(pause, |wait| wait.max(self.common.pause));
+            let pause = pause.min(MAX_PAUSE);
             if is_hopeless || start.elapsed() + pause > self.common.patience {
                 return Err(Failure::Final(why));
             }
@@ -359,9 +361,12 @@ impl Turns {
                 _ => AgentEvent::Log(text),
             });
             let until = Instant::now() + pause;
-            while Instant::now() < until {
+            loop {
                 if cancel.is_cancelled() {
                     return Err(Failure::Cancelled);
+                }
+                if Instant::now() >= until {
+                    break;
                 }
                 std::thread::sleep(TICK.min(pause));
             }
@@ -510,6 +515,7 @@ impl Turns {
                 Ok(Output { text, is_stopped }) => (is_stopped, text),
                 Err(ToolError(text)) => (true, text),
             };
+            tools::limit(&mut text);
             self.ended(&id, text.clone(), failed);
             let mut hasher = DefaultHasher::new();
             (&call.name, &call.arguments, &text).hash(&mut hasher);

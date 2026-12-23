@@ -125,6 +125,8 @@ impl Tool for Shell {
         let command = ["sh", "-c", &intent.exact].map(str::to_string);
         let mut env = ENVIRONMENT.to_vec();
         env.extend(job.place.hidden.iter().map(|name| (name.as_str(), None)));
+        let temp = job.place.temp.as_deref().and_then(Path::to_str);
+        env.extend(temp.map(|dir| ("TMPDIR", Some(dir))));
         let started = Process::start_merged(&command, &job.place.cwd, &env);
         let (process, mut pipe) =
             started.map_err(|err| ToolError(format!("Cannot run a command here: {err}.")))?;

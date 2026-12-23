@@ -54,12 +54,17 @@ fn before(path: &Path, shown: &str, place: &Place) -> Result<Option<fs::Metadata
 }
 
 /// What files that yach writes need.
-pub fn need(path: &Path, place: &Place) -> Result<Need, ToolError> {
+pub fn need(given: &str, path: &Path, place: &Place) -> Result<Need, ToolError> {
     if files::is_in_git(path) {
         let text = "Files of git are not written here. Use git for that.";
         return Err(ToolError(text.into()));
     }
-    Ok(files::why_not_inside(path, place).map_or(Need::Write, Need::WriteOutside))
+    let why = files::why_secret(given, path).or_else(|| files::why_not_inside(path, place));
+    Ok(match why {
+        Some(why) => Need::WriteOutside(why),
+        None if files::is_temp(path, place) => Need::Nothing,
+        None => Need::Write,
+    })
 }
 
 impl Tool for Write {
@@ -86,8 +91,9 @@ impl Tool for Write {
     }
 
     fn plan(&self, args: &Value, place: &Place) -> Result<Intent, ToolError> {
-        let path = files::target(text_of(args, "path"), place)?;
-        let need = need(&path, place)?;
+        let given = text_of(args, "path");
+        let path = files::target(given, place)?;
+        let need = need(given, &path, place)?;
         let shown = files::shown(&path, place);
         let old = before(&path, &shown, place)?
             .filter(|data| data.len() <= MAX_SHOWN as u64)
@@ -238,6 +244,31 @@ mod tests {
             tool("write").plan(&args, &p.place)
         };
         assert_eq!(plan("new/file").unwrap().need, Need::Write);
+        // The directory for temporary files, but not what is next to it.
+        let temp = |name: &str| p.base.join(name).display().to_string();
+        assert_eq!(plan(&temp("temp/new/a")).unwrap().need, Need::Nothing);
+        for name in ["$TMPDIR/new/a", "${TMPDIR}//new/a"] {
+            let intent = plan(name).unwrap();
+            assert_eq!(intent.need, Need::Nothing);
+            assert_eq!(intent.path, p.base.join("temp/new/a"));
+        }
+        assert_eq!(plan("$TMPDIR2/a").unwrap().need, Need::Write);
+        let out = plan("$TMPDIR/../a").unwrap().need;
+        assert!(matches!(out, Need::WriteOutside(_)), "{out:?}");
+        symlink(p.base.join("other"), p.base.join("temp/out")).unwrap();
+        fs::write(dir.join(".env"), "").unwrap();
+        symlink(".env", dir.join("plain")).unwrap();
+        read(&p, ".env");
+        for path in [
+            &temp("temp2"),
+            &temp("temp/out/a"),
+            &temp("temp/.env"),
+            ".env",
+            "plain",
+        ] {
+            let need = plan(path).unwrap().need;
+            assert!(matches!(need, Need::WriteOutside(_)), "{path}: {need:?}");
+        }
         for path in [
             "out/a",
             "out/new/a",

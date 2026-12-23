@@ -156,6 +156,15 @@ Rules:
   `old` shows that it knows the file, from a command maybe.
 - **Paths** are resolved with their links, also of files that do not exist yet, before the
   question. Before the change they are resolved again. `.git` is never written.
+- **`.env`** and its kind ask before a change as they do before reading, and `auto` refuses both.
+- **What is wrong with an `edit`** tells something about the text of the file. For a file that
+  asks, the model learns it only after a yes.
+- **Temporary files:** yach makes one directory when it starts, `yach-<pid>-<n>` in the
+  directory of the system for them, with mode 0700. In there nothing asks, in any mode. Commands
+  have it as `TMPDIR`, and `read`, `write` and `edit` understand `$TMPDIR/name` too. So the
+  instructions need no path: it is another one after `--resume`, and the server would have to
+  read the whole session again (H11). The rest of `/tmp` is outside as everything else. yach removes the directory at
+  its end only if it is empty: the user may want what is in there.
 - **shell** starts a new process group each time in the project directory, without a
   terminal and with stdin closed, so that a question for a password fails at once.
   `PAGER=cat` and `GIT_TERMINAL_PROMPT=0` are set. What is left of its processes is stopped
@@ -354,6 +363,8 @@ Only in `auto`, since the user is not there:
   with a question, it is told to decide and to note what it assumed.
 - After 3 such reminders in a row without a call to a tool, the turn ends.
 - A limit for time and one for steps can be set. The 100 steps of 4.1 do not count here.
+  **Not built yet, it comes with the modes in step 3.** Until then only the same call again and
+  again ends a turn in `auto`, besides the model and the user.
 
 No separate mode for the night, then. **Later, an idea: `/until <command>`.** The work goes
 on until this command succeeds, for example `cargo test`. That is a better end than the word
@@ -510,8 +521,8 @@ scripted model server. A question about this repository is answered with the loc
 **Step 2. `write` and `edit`, sessions.** Done on 2026-12-23, see section 9. Exit: a small bug in a scratch copy of yach is fixed and
 tested by the local model. Killed in the middle, the session loads and goes on.
 
-**Step 3. Sandbox and modes.** The prefix, `plan`, `edit` and `auto`, `docs/SANDBOX.md` with
-examples for macOS and Linux. Exit: in `auto` with the example for macOS, `cargo test` runs
+**Step 3. Sandbox and modes.** The prefix, `plan`, `edit` and `auto`, the limits for `auto` of
+4.6, `docs/SANDBOX.md` with examples for macOS and Linux. Exit: in `auto` with the example for macOS, `cargo test` runs
 without a question, and nothing is written outside of the project.
 
 **Step 4. Context.** Compaction, `/compact`, loop detection. Exit: a task that needs three times

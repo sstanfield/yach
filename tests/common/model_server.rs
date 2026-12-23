@@ -26,6 +26,8 @@ pub enum Say {
     Drop,
     /// Instead of everything else: a status and a body.
     Status(u16, &'static str),
+    /// Too many requests, try again after so many seconds.
+    Later(u64),
     /// These bytes and no more, as a complete answer.
     Raw(Vec<u8>),
 }
@@ -133,6 +135,12 @@ impl ModelServer {
         mut reader: BufReader<TcpStream>,
         parts: Vec<Say>,
     ) -> std::io::Result<()> {
+        if let Some(Say::Later(seconds)) = parts.first() {
+            return write!(
+                stream,
+                "HTTP/1.1 429 X\r\nRetry-After: {seconds}\r\nContent-Length: 0\r\n\r\n"
+            );
+        }
         if let Some(Say::Status(status, body)) = parts.first() {
             let length = body.len();
             return write!(
@@ -178,7 +186,7 @@ impl ModelServer {
                     }
                     return stream.write_all(b"0\r\n\r\n");
                 }
-                Say::Status(..) => panic!("only as the first part"),
+                Say::Status(..) | Say::Later(_) => panic!("only as the first part"),
             };
             event(json!({"choices": [{"delta": delta}]}))?;
         }
