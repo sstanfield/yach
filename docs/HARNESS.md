@@ -260,8 +260,9 @@ The sandbox is what protects. The modes only say how often yach asks. They are o
 | `auto` | free | free in the project | free. **Never asks anything.** |
 
 - **`auto` never waits for the user.** What another mode would ask about in `read`, `write` or
-  `edit` is refused, with a reason the model can use. Without a sandbox it is allowed too, and
-  the status line says so.
+  `edit` is refused, with a reason the model can use. It is allowed without the setting
+  `sandbox` too: yach may be in a container or a virtual machine already. The status line
+  says that yach has not set one, and not that there is none.
 - Our own tools check paths, after links and `..` are resolved: the project, and more
   directories from the configuration. `.git` is not written by them. They run inside of yach
   and not in the sandbox, so this check is what limits them.
@@ -503,7 +504,7 @@ its own, when missed in daily use.
 | 2 | Local server | **Decided: the same client** over plain TCP |
 | 3 | Search in layer 2 | **Decided: run `rg`**, else `git grep` |
 | 4 | Sandbox | **Decided: programs that exist,** as a prefix that the user sets, with examples that were tried. No setuid program and no sandbox of our own. The network is part of it. |
-| 5 | Default mode | **Decided: `ask` at first.** The aim is to work on without questions, inside a sandbox, and no lists of commands. **Proposed:** the modes in 4.5 and the rules in 4.6. |
+| 5 | Default mode | **Decided: `ask` at first.** The aim is to work on without questions, inside a sandbox, and no lists of commands. The modes are in 4.5 and the rules for `auto` in 4.6. |
 | 6 | Order | **Decided: steps 0 to 4 before MCP** |
 
 **One HTTP client, three ways to connect.** Plain TCP, `rustls`, or `curl -i --raw --http1.1`,
