@@ -301,7 +301,8 @@ The sandbox is what protects. The modes only say how often yach asks. They are o
 | `edit` | free | free in the project | ask |
 | `auto` | free | free in the project | free. Asks only about other files, see below. |
 
-- Step 1 has only `ask` and `auto`.
+- `plan` says so to the model too, with the prompt, and once more when it ends. A command that the
+  user allows can still change files.
 - The variables with keys are taken out of the environment of commands. That is no protection
   from a command that looks at yach's own process, a sandbox can be.
 - **`auto` asks about files outside of the project and `.env`,** as the other modes do. To
@@ -357,9 +358,8 @@ Only in `auto`, since the user is not there:
 - If the model ends its turn with open points in its plan, it is told to go on. If it ends
   with a question, it is told to decide and to note what it assumed.
 - After 3 such reminders in a row without a call to a tool, the turn ends.
-- A limit for time and one for steps can be set. The 100 steps of 4.1 do not count here.
-  **Not built yet, it comes with the modes in step 3.** Until then only the same call again and
-  again ends a turn in `auto`, besides the model and the user.
+- A limit for time and one for steps can be set: `"auto": {"steps": 500, "minutes": 480}`. They
+  are for one turn, and looked at before each request. The 100 steps of 4.1 do not count here.
 
 No separate mode for the night, then. **Later, an idea: `/until <command>`.** The work goes
 on until this command succeeds, for example `cargo test`. That is a better end than the word

@@ -10,19 +10,35 @@ use crate::model::{Choice, PermissionKind, PermissionOption, SessionOption};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
+    /// Look and think. No file is changed, whatever was allowed before.
+    Plan,
     #[default]
     Ask,
+    /// As `Ask`, but files of the project are changed without a question.
+    Edit,
     /// Works without the user, and asks only about what is outside of its place.
     Auto,
 }
 
 /// The modes, their values, names and what they do.
-const MODES: [(Mode, &str, &str, &str); 2] = [
+const MODES: [(Mode, &str, &str, &str); 4] = [
+    (
+        Mode::Plan,
+        "plan",
+        "plan",
+        "reads and makes a plan, changes no files, and asks before every command",
+    ),
     (
         Mode::Ask,
         "ask",
         "ask",
         "asks before every command and change, and before it reads outside of the project",
+    ),
+    (
+        Mode::Edit,
+        "edit",
+        "edit",
+        "changes files of the project, asks before every command and about other files",
     ),
     (
         Mode::Auto,
@@ -64,6 +80,8 @@ pub fn option(now: Mode) -> SessionOption {
 pub enum Decision {
     Run,
     Ask,
+    /// And what to tell the model.
+    Refuse(&'static str),
 }
 
 /// Ids of the answers.
@@ -100,7 +118,12 @@ impl Rules {
         let allowed =
             || self.all.contains(group) || self.same.contains(&(group, intent.exact.clone()));
         match (&intent.need, mode) {
+            (Need::Write | Need::WriteOutside(_), Mode::Plan) => Decision::Refuse(
+                "Not allowed: the user wants a plan first, so no file is changed. Say what you \
+                 would change. The user switches the mode when it is good.",
+            ),
             (Need::Nothing | Need::Run | Need::Write, Mode::Auto) => Decision::Run,
+            (Need::Write, Mode::Edit) => Decision::Run,
             _ if allowed() => Decision::Run,
             _ => Decision::Ask,
         }
@@ -174,17 +197,19 @@ mod tests {
     fn who_is_asked() {
         let rules = Rules::default();
         let why = || "it is outside".to_string();
-        for (need, ask, auto) in [
-            (Need::Nothing, "run", "run"),
-            (Need::Run, "ask", "run"),
-            (Need::Write, "ask", "run"),
-            (Need::ReadOutside(why()), "ask", "ask"),
-            (Need::WriteOutside(why()), "ask", "ask"),
+        let modes = ["plan", "ask", "edit", "auto"].map(|mode| Mode::from_value(mode).unwrap());
+        for (need, all) in [
+            (Need::Nothing, ["run", "run", "run", "run"]),
+            (Need::Run, ["ask", "ask", "ask", "run"]),
+            (Need::Write, ["refuse", "ask", "run", "run"]),
+            (Need::ReadOutside(why()), ["ask", "ask", "ask", "ask"]),
+            (Need::WriteOutside(why()), ["refuse", "ask", "ask", "ask"]),
         ] {
-            for (mode, expected) in [(Mode::Ask, ask), (Mode::Auto, auto)] {
+            for (mode, expected) in modes.into_iter().zip(all) {
                 let got = match rules.decide(mode, &intent(need.clone(), "x")) {
                     Decision::Run => "run",
                     Decision::Ask => "ask",
+                    Decision::Refuse(_) => "refuse",
                 };
                 assert_eq!(got, expected, "{need:?} {mode:?}");
             }
@@ -222,6 +247,8 @@ mod tests {
 
         // All files of the project, and none outside.
         assert!(rules.answer(Some("all"), &intent(Need::Write, "a")));
+        let plan = rules.decide(Mode::Plan, &intent(Need::Write, "a"));
+        assert!(matches!(plan, Decision::Refuse(_)));
         assert_eq!(
             rules.decide(Mode::Ask, &intent(Need::Write, "b")),
             Decision::Run

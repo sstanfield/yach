@@ -52,6 +52,9 @@ Its commands run in a sandbox of the system: they change files only in the proje
 $TMPDIR and caches. Linux needs bubblewrap for it. \"sandbox\" can be \"on\", \"offline\"
 (no network), \"off\", or a command of your own. /sandbox changes it for a session.
 
+/mode is plan (changes no files), ask, edit (asks only before commands) or auto. A limit
+for a turn in auto: \"auto\": { \"steps\": 500, \"minutes\": 480 }
+
 Files: the history of prompts and a log are in $XDG_STATE_HOME/yach, by default
 ~/.local/state/yach. Only you can read them.
 ";

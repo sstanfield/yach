@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use yach::app;
 use yach::backend::acp::AcpBackend;
@@ -150,6 +151,9 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
             sandbox::Setting::Own(words.iter().map(word).collect())
         }
     };
+    settings.auto_steps = config.auto_steps;
+    let minutes = |n: u32| Duration::from_secs(60 * u64::from(n));
+    settings.auto_time = config.auto_minutes.map(minutes);
     settings.tap = tap;
     Ok(settings)
 }

@@ -61,6 +61,9 @@ pub struct Config {
     pub model: Option<String>,
     /// `None` if the file says nothing about it.
     pub sandbox: Option<Sandbox>,
+    /// The most requests and minutes of a turn in the mode `auto`.
+    pub auto_steps: Option<u32>,
+    pub auto_minutes: Option<u32>,
     /// Edit prompts as vi does.
     pub vi: bool,
     /// Show what the model thinks.
@@ -77,6 +80,8 @@ impl Default for Config {
             models: BTreeMap::new(),
             model: None,
             sandbox: None,
+            auto_steps: None,
+            auto_minutes: None,
             vi: false,
             thinking: true,
         }
@@ -193,11 +198,31 @@ impl Config {
                         wrong("\"on\", \"offline\", \"off\" or a program and its arguments")
                     })?);
                 }
+                "auto" => {
+                    let example = "an object such as {\"steps\": 500, \"minutes\": 480}";
+                    for (name, value) in value.as_object().ok_or_else(|| wrong(example))? {
+                        let number = value.as_u64().and_then(|n| u32::try_from(n).ok());
+                        let number = number.filter(|n| *n > 0);
+                        let text = match name.as_str() {
+                            "steps" | "minutes" if number.is_none() => "must be a number above 0",
+                            "steps" => {
+                                config.auto_steps = number;
+                                continue;
+                            }
+                            "minutes" => {
+                                config.auto_minutes = number;
+                                continue;
+                            }
+                            _ => "is not known, there are \"minutes\" and \"steps\"",
+                        };
+                        return Err(error(&[key, name], format!("{name:?} {text}")));
+                    }
+                }
                 "thinking" => {
                     config.thinking = value.as_bool().ok_or_else(|| wrong("true or false"))?;
                 }
                 _ => {
-                    let text = "is not known, there are \"agent\", \"agents\", \"editor\", \
+                    let text = "is not known, there are \"agent\", \"agents\", \"auto\", \"editor\", \
                                 \"model\", \"models\", \"sandbox\" and \"thinking\"";
                     return Err(error(&[key], format!("{key:?} {text}")));
                 }
@@ -458,6 +483,24 @@ mod tests {
         assert_eq!(config.models["a"].request["stream_options"], Value::Null);
         // Without models it says so only when it is used.
         assert_eq!(Config::parse(r#"{"agent": "yach"}"#).unwrap().model, None);
+    }
+
+    #[test]
+    fn limits_of_auto() {
+        let config = Config::parse(r#"{"auto": {"steps": 5, "minutes": 60}}"#).unwrap();
+        assert_eq!(
+            (config.auto_steps, config.auto_minutes),
+            (Some(5), Some(60))
+        );
+        for (wrong, part) in [
+            ("1", "\"auto\" must be an object"),
+            ("{\"steps\": 0}", "\"steps\" must be"),
+            ("{\"minutes\": \"1\"}", "\"minutes\" must be"),
+            ("{\"hours\": 1}", "\"hours\" is not known"),
+        ] {
+            let error = Config::parse(&format!("{{\n\"auto\": {wrong}}}")).unwrap_err();
+            assert!(error.line == 2 && error.message.contains(part), "{error}");
+        }
     }
 
     #[test]

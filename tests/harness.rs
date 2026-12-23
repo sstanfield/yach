@@ -343,6 +343,41 @@ fn nothing_without_an_answer() {
     assert!(!server.bodies().concat().contains("password"));
 }
 
+/// The modes between a question for everything and none.
+#[test]
+fn plan_and_edit() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a"), "1\n").unwrap();
+    let calls = || vec![edit("a", "1", "2"), shell("true")];
+    let end = || vec![Say::Text("end")];
+    let server = steps(vec![calls(), end(), end(), calls(), end()]);
+    let mut settings = server.settings();
+    settings.sessions = Some(project.0.join("sessions"));
+    let mut agent = project.agent(settings);
+    set_mode(&mut agent, "plan");
+    let (events, _) = work(&mut agent, "all");
+    assert_eq!(count(&events, is_question), 1, "for the command");
+    assert!(results(&server)[0].contains("wants a plan first"));
+    assert_eq!(fs::read(project.cwd().join("a")).unwrap(), b"1\n");
+    let note = |n: usize, text: &str| {
+        let messages = messages(&server.bodies()[n]);
+        let is_it = |m: &&Value| m["role"] == "user" && m.to_string().contains(text);
+        messages.iter().filter(is_it).count()
+    };
+    assert_eq!(note(0, "[yach: the user wants a plan"), 1);
+    // Said once, also after the session was opened again: then the mode is "ask".
+    let (id, cwd) = (agent.session.clone(), project.cwd());
+    load(&mut agent, &id, cwd);
+    work(&mut agent, "no");
+    assert_eq!(note(2, "files can be changed again"), 1);
+    set_mode(&mut agent, "edit");
+    let (events, _) = work(&mut agent, "no");
+    assert_eq!(count(&events, is_question), 1, "for the command");
+    assert_eq!(fs::read(project.cwd().join("a")).unwrap(), b"2\n");
+    assert_eq!(note(4, "files can be changed again"), 1);
+    server.bodies().iter().for_each(|body| check_history(body));
+}
+
 /// H15: work goes on when nobody answers, and a night is not lost with waiting.
 #[test]
 fn nobody_answers() {
@@ -646,6 +681,21 @@ fn limits_of_a_turn() {
     agent.prompt("go").unwrap();
     while server.bodies().len() < 40 {
         assert!(!is_idle(&agent.next()));
+    }
+
+    drop(agent);
+    // Unless the user set one.
+    for (steps, time) in [(Some(5), None), (None, Some(Duration::from_millis(200)))] {
+        let before = server.bodies().len();
+        let mut settings = server.settings();
+        (settings.auto_steps, settings.auto_time) = (steps, time);
+        let mut agent = project.agent(settings);
+        set_mode(&mut agent, "auto");
+        match (work(&mut agent, "").1, steps) {
+            (StopReason::MaxRequests, Some(5)) => assert_eq!(server.bodies().len() - before, 5),
+            (StopReason::Other(why), None) => assert!(why.contains("time"), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     // The same again and again.

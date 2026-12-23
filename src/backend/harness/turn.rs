@@ -48,6 +48,10 @@ const CUT: &str = "[yach: your answer reached the limit of tokens before anythin
 const IN_TEXT: &str = "[yach: you wrote a tool call as text, nothing ran. Call the tool itself.]";
 const LOOP: &str = "[yach: this call gave the same result several times. Do something else.]";
 
+const PLAN: &str = "[yach: the user wants a plan first. Look at what you need, change nothing, and \
+                    end with the plan.]";
+const PLAN_ENDS: &str = "[yach: files can be changed again.]";
+
 /// Why there is no answer.
 enum Failure {
     Cancelled,
@@ -72,6 +76,8 @@ pub struct Turns {
     pub next_tool: u64,
     /// A request has worked. Then a server that does not answer will come back.
     pub has_worked: bool,
+    /// The model knows that nothing may be changed.
+    pub told_to_plan: bool,
 }
 
 impl Turns {
@@ -93,6 +99,15 @@ impl Turns {
             self.title(&text);
         }
         self.record(&Entry::Prompt(text), true);
+    }
+
+    /// Tell the model when it may change files, if that is news.
+    fn tell_mode(&mut self) {
+        let is_plan = self.session.settings().mode == Mode::Plan;
+        if is_plan != self.told_to_plan {
+            self.told_to_plan = is_plan;
+            self.note(if is_plan { PLAN } else { PLAN_ENDS });
+        }
     }
 
     fn note(&mut self, text: &str) {
@@ -118,6 +133,8 @@ impl Turns {
             match entry {
                 Entry::Prompt(text) => self.text(Role::User, text),
                 // The user has not seen it then either.
+                Entry::Note(text) if text == PLAN => self.told_to_plan = true,
+                Entry::Note(text) if text == PLAN_ENDS => self.told_to_plan = false,
                 Entry::Note(_) => {}
                 Entry::Answer {
                     text,
@@ -211,6 +228,7 @@ impl Turns {
             let mut tokens = Tokens::default();
             self.take(before);
             self.user(text);
+            self.tell_mode();
             let reason = loop {
                 let reason = self.turn(&cancel, &mut tokens);
                 // Prompts that came with the last answer go on in the same turn.
@@ -263,9 +281,20 @@ impl Turns {
         let mut last = VecDeque::new();
         let (mut cut, mut told_in_text) = (0, false);
         let mut steps = 0;
+        let start = Instant::now();
         loop {
             let settings = self.session.settings();
-            let limit = (settings.mode == Mode::Ask).then_some(self.common.max_steps);
+            let limit = match settings.mode {
+                Mode::Auto => self.common.auto_steps,
+                Mode::Plan | Mode::Ask | Mode::Edit => Some(self.common.max_steps),
+            };
+            let time = self
+                .common
+                .auto_time
+                .filter(|_| settings.mode == Mode::Auto);
+            if time.is_some_and(|time| start.elapsed() >= time) {
+                return StopReason::Other("the time for a turn in the mode auto is over".into());
+            }
             if limit.is_some_and(|limit| steps >= limit) {
                 return StopReason::MaxRequests;
             }
@@ -550,6 +579,7 @@ impl Turns {
         // The mode as it is now, the user may have changed it a moment ago.
         match self.rules.decide(self.session.settings().mode, &intent) {
             Decision::Run => self.tool_event(id, details),
+            Decision::Refuse(why) => return Err(ToolError(why.into())),
             Decision::Ask => {
                 if self.session.is_nobody_there() {
                     let text = "Not allowed: this needs a yes, and the user is away. Go on \

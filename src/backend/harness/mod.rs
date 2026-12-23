@@ -62,6 +62,9 @@ pub struct Settings {
     pub sandbox: sandbox::Setting,
     /// Requests to the model in a turn, while the user is there to go on.
     pub max_steps: u32,
+    /// The same for the mode `auto`, and how long a turn may take. `None` is no limit.
+    pub auto_steps: Option<u32>,
+    pub auto_time: Option<Duration>,
     /// How long to wait for a server that is away.
     pub patience: Duration,
     /// The first pause before another try, the next ones are longer.
@@ -81,6 +84,8 @@ impl Settings {
             hidden: Vec::new(),
             sandbox: sandbox::Setting::Off,
             max_steps: 100,
+            auto_steps: None,
+            auto_time: None,
             patience: Duration::from_secs(60 * 60),
             pause: Duration::from_secs(1),
             answer_time: Duration::from_secs(10 * 60),
@@ -98,6 +103,8 @@ struct Common {
     hidden: Vec<String>,
     sandbox: Arc<Sandbox>,
     max_steps: u32,
+    auto_steps: Option<u32>,
+    auto_time: Option<Duration>,
     patience: Duration,
     pause: Duration,
     answer_time: Duration,
@@ -267,6 +274,8 @@ impl HarnessBackend {
             hidden,
             sandbox,
             max_steps,
+            auto_steps,
+            auto_time,
             patience,
             pause,
             answer_time,
@@ -315,6 +324,8 @@ impl HarnessBackend {
                 hidden,
                 sandbox: Arc::new(Sandbox::new(sandbox)),
                 max_steps,
+                auto_steps,
+                auto_time,
                 patience,
                 pause,
                 answer_time,
@@ -404,6 +415,7 @@ impl HarnessBackend {
                 next_message: 0,
                 next_tool: 0,
                 has_worked: false,
+                told_to_plan: false,
                 id: id.clone(),
                 session: Arc::clone(&session),
                 common,
