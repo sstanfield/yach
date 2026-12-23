@@ -19,8 +19,8 @@ says so.
    knowledge, and ACP's kinds of tools towards our own interface, which has them already.
 4. **A new tool should rarely be Rust.** In this order: a program that the shell can run,
    described by a skill; a command in the configuration; an MCP server; a built-in tool.
-5. **It can be done with no new crate**, including HTTPS, by running `curl`. Six decisions
-   for the owner are in section 8.
+5. **`rustls` is the one new dependency**, for hosted models. Search and other helpers run
+   programs that are installed. The state of the decisions is in section 8.
 6. **`ui` does not change** for the first version. Everything needed is in `AgentEvent`:
    tools, diffs, plans, permissions, options, usage, steering.
 
@@ -373,7 +373,7 @@ backend/
     repair.rs     bad calls
     prompt.md     the instructions
     model/
-      http.rs     request and stream (curl)
+      http.rs     request and stream, over TCP or rustls
       chat.rs     OpenAI chat completions
     tools/
       mod.rs      Tool, registry, limits
@@ -442,24 +442,38 @@ its own, when missed in daily use.
 | H13 | A project that is not trusted starts nothing by itself. | test |
 | H14 | A session loads after a crash at any byte of its file. | test that cuts the file at every byte |
 
-## 8. Decisions for the owner
+## 8. Decisions
 
-| | Question | Recommendation | Instead |
+| | Question | State |
+|---|---|---|
+| 1 | HTTPS for hosted models | **Decided: built in, with `rustls`,** only Rust and no system libraries. HTTP/1.1 by hand on top. `curl` is only for the model's own use in the shell. **Open: the crypto provider**, below. |
+| 2 | Local server | **Decided: the same client** over plain TCP |
+| 3 | Search in layer 2 | **Decided: run `rg`**, else `git grep` |
+| 4 | Sandbox | **Open.** Mostly the user's own matter, as in pi, with something simple that comes with yach. |
+| 5 | Default mode | **Decided: `ask` at first.** The aim is a harness that can run overnight without questions, inside a sandbox. No lists of allowed and refused commands as strings. Simple checks in our own `read`, `write` and `edit` are fine. Section 4.5 has to follow decision 4. |
+| 6 | Order | **Decided: steps 0 to 4 before MCP** |
+
+`rustls` leaves the cryptography to a provider:
+
+| Provider | Crates, with build | C files | Notes |
 |---|---|---|---|
-| 1 | HTTPS for hosted models | **Run `curl`.** No crate, and proxies, certificates and HTTP/2 come with it. It was tried (section 9). The cost: a program that must be there, and one process for each request. | `ureq` with rustls: 20 crates. `rustls` alone: 12, and HTTP by hand. |
-| 2 | Local server | **The same `curl`**, so that there is one way | HTTP over `std::net` by hand, as DESIGN.md section 7 says: about 300 lines by my estimate, only without TLS |
-| 3 | Search in layer 2 | **Run `rg`**, else `git grep` | crates `grep` and `ignore`: 33 |
-| 4 | First to be safe | **Sandbox on macOS, questions on Linux** until Landlock | Questions everywhere, simpler and more annoying |
-| 5 | Default mode | **`ask`** | `edit`, once the sandbox has proved itself |
-| 6 | Order | **Steps 0 to 4 before MCP.** goose keeps working all the time. | MCP first is of no use without a loop: with goose the servers are goose's |
+| `graviola` | 13 | 0 | Only `rustc` is needed. Assembly inside of Rust, much of it formally proven, so not only safe Rust. Its authors call it very new. Only aarch64 and x86_64, not older than about 2014 or a Raspberry Pi 4. |
+| `ring` | 15 | 17 | Proven for years. Needs a C compiler to build, no library to run. |
+| `aws-lc-rs` | 18 | 429 | Default of rustls. Needs a C compiler. |
+| `rustls-rustcrypto` | not measured | | Closest to only safe Rust, but experimental: only alpha and pre-releases. |
 
-Crate counts are from `cargo tree -e normal` on 2026-12-23, on macOS.
+Counts are for `rustls` 0.23.49 with `webpki-roots` on macOS, 2026-12-23, and include `libc`,
+which yach has. Root certificates are part of the program, so a server with a private
+certificate needs a field in the configuration.
 
 ## 9. What was tried
 
 On macOS 15, on 2026-12-22 and 23, by hand and once. These are not tests.
 
-**`curl` as the client.** Against a small server that sends an event every 0.3 s:
+**`rustls` with `graviola`.** A program of 25 lines got answers over TLS 1.3 from four hosts,
+three of them model APIs. It refused an expired, a wrong and a self-signed certificate.
+
+**`curl` as the client**, not chosen. Against a small server that sends an event every 0.3 s:
 
 - With `-N` each event arrived when it was sent. A request of 300 kB was no problem.
 - The key was given on stdin as a configuration (`-K -`) and was not in the list of
