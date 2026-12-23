@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use self::context::Context;
 use self::model::Model;
@@ -62,6 +62,8 @@ pub struct Settings {
     pub patience: Duration,
     /// The first pause before another try, the next ones are longer.
     pub pause: Duration,
+    /// How long a question waits in the mode `auto`. Then it counts as a no.
+    pub answer_time: Duration,
     pub tap: Option<Tap>,
 }
 
@@ -76,6 +78,7 @@ impl Settings {
             max_steps: 100,
             patience: Duration::from_secs(60 * 60),
             pause: Duration::from_secs(1),
+            answer_time: Duration::from_secs(10 * 60),
             tap: None,
         }
     }
@@ -91,6 +94,7 @@ struct Common {
     max_steps: u32,
     patience: Duration,
     pause: Duration,
+    answer_time: Duration,
     tap: Option<Tap>,
     permissions: AtomicU64,
 }
@@ -129,6 +133,16 @@ struct State {
     open: Option<(PermissionId, Vec<String>)>,
     /// The answer to it: an option, or none.
     answer: Option<Option<String>>,
+    /// A question got no answer in time, and the user has done nothing since.
+    is_away: bool,
+}
+
+/// How a question ended.
+enum Answered {
+    /// The option that the user took, `None` if none of them.
+    Option(Option<String>),
+    /// There was no answer in time.
+    Nobody,
 }
 
 /// What `submit` and the thread of a session share. Locked for short work only.
@@ -184,20 +198,33 @@ impl Session {
         state.open = Some((request, options));
     }
 
-    /// The option that the user took, `None` if none of them.
-    fn wait_for_answer(&self, cancel: &Cancel) -> Option<String> {
+    /// Only `auto` has a limit for it: in the other modes the user is there.
+    fn wait_for_answer(&self, cancel: &Cancel, limit: Duration) -> Answered {
+        let start = Instant::now();
         let mut state = self.lock();
         loop {
             if cancel.is_cancelled() || state.is_closed {
                 state.open = None;
-                return None;
+                return Answered::Option(None);
             }
             if let Some(answer) = state.answer.take() {
-                return answer;
+                return Answered::Option(answer);
+            }
+            if state.chosen.mode == Mode::Auto && start.elapsed() >= limit {
+                state.open = None;
+                state.is_away = true;
+                return Answered::Nobody;
             }
             let next = self.changed.wait_timeout(state, TICK);
             state = next.unwrap_or_else(PoisonError::into_inner).0;
         }
+    }
+
+    /// Then another question would only take time. Not in the other modes: who chose one of
+    /// them wants to be asked.
+    fn is_nobody_there(&self) -> bool {
+        let state = self.lock();
+        state.is_away && state.chosen.mode == Mode::Auto
     }
 
     fn close(&self) {
@@ -234,6 +261,7 @@ impl HarnessBackend {
             max_steps,
             patience,
             pause,
+            answer_time,
             tap,
         } = settings;
         let keeps_sessions = journals.is_some();
@@ -280,6 +308,7 @@ impl HarnessBackend {
                 max_steps,
                 patience,
                 pause,
+                answer_time,
                 tap,
                 permissions: AtomicU64::new(0),
             }),
@@ -525,6 +554,7 @@ impl Backend for HarnessBackend {
                     return Err(BackendError::Busy);
                 }
                 let cancel = Cancel::default();
+                state.is_away = false;
                 state.running = Some(cancel.clone());
                 let before = std::mem::take(&mut state.steers);
                 state.prompt = Some(Prompt {
@@ -545,6 +575,7 @@ impl Backend for HarnessBackend {
                 if state.running.as_ref().is_none_or(Cancel::is_cancelled) {
                     return Err(BackendError::Unsupported);
                 }
+                state.is_away = false;
                 state.steers.push((steer, text));
                 // With the lock: the session takes it in after this.
                 let _ = events.send(AgentEvent::Steered {
@@ -604,6 +635,7 @@ impl Backend for HarnessBackend {
                     }
                     _ => return Err(BackendError::UnknownOption),
                 }
+                state.is_away = false;
                 let _ = events.send(options(&self.common, &id, state.chosen));
             }
         }

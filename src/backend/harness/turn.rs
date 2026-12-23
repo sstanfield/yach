@@ -13,11 +13,11 @@ use super::context::{Context, LOST};
 use super::model::Model;
 use super::model::chat::{self, Delta, Parser, RawCall, Reply};
 use super::model::http::{self, Piece};
-use super::permission::{self, Decision, Rules};
+use super::permission::{self, Decision, Mode, Rules};
 use super::repair;
 use super::session::{self, Call, Entry, Journal};
 use super::tools::{self, Cancel, Intent, Job, Output, Place, TICK, Tool, ToolError};
-use super::{Common, Prompt, Session};
+use super::{Answered, Common, Prompt, Session};
 use crate::backend::Way;
 use crate::model::{
     AgentEvent, Fate, MessageId, PermissionAsk, Role, SessionId, SteerId, StopReason, Tokens,
@@ -265,7 +265,7 @@ impl Turns {
         let mut steps = 0;
         loop {
             let settings = self.session.settings();
-            let limit = (settings.mode == permission::Mode::Ask).then_some(self.common.max_steps);
+            let limit = (settings.mode == Mode::Ask).then_some(self.common.max_steps);
             if limit.is_some_and(|limit| steps >= limit) {
                 return StopReason::MaxRequests;
             }
@@ -550,8 +550,12 @@ impl Turns {
         // The mode as it is now, the user may have changed it a moment ago.
         match self.rules.decide(self.session.settings().mode, &intent) {
             Decision::Run => self.tool_event(id, details),
-            Decision::Refuse(why) => return Err(ToolError(why)),
             Decision::Ask => {
+                if self.session.is_nobody_there() {
+                    let text = "Not allowed: this needs a yes, and the user is away. Go on \
+                                without it, and say at the end what is missing.";
+                    return Err(ToolError(text.into()));
+                }
                 let options = permission::options(&intent);
                 let ids = options.iter().map(|option| option.id.clone()).collect();
                 let request = self.common.next_permission();
@@ -565,10 +569,17 @@ impl Turns {
                         options,
                     }),
                 });
-                let answer = self.session.wait_for_answer(cancel);
+                let limit = self.common.answer_time;
+                let answer = self.session.wait_for_answer(cancel, limit);
                 if cancel.is_cancelled() {
                     return Err(stopped());
                 }
+                let Answered::Option(answer) = answer else {
+                    let text = "Not allowed: this needs a yes, and nobody answered in time. It \
+                                did not run. Go on without it, and say at the end what is \
+                                missing.";
+                    return Err(ToolError(text.into()));
+                };
                 if !self.rules.answer(answer.as_deref(), &intent) {
                     let text = "The user did not allow this. It did not run.";
                     return Err(ToolError(text.into()));

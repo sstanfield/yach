@@ -590,7 +590,8 @@ can still be scrolled. It shows the kind of
 operation, the full command or paths, an edit as a change, and the agent's options
 numbered. The
 agent's title is marked as the agent's words. Options can be clicked or chosen by
-number. There is no default answer: Enter does nothing. Several requests queue.
+number. There is no default answer: Enter does nothing. Several requests queue. A
+request goes away when its tool call has ended: an agent can have a time limit for it.
 
 Two rules keep typed text from approving anything. Keys and clicks before the
 request has been visible for 300 ms are ignored. And a number counts only 700 ms

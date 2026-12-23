@@ -156,7 +156,7 @@ Rules:
   `old` shows that it knows the file, from a command maybe.
 - **Paths** are resolved with their links, also of files that do not exist yet, before the
   question. Before the change they are resolved again. `.git` is never written.
-- **`.env`** and its kind ask before a change as they do before reading, and `auto` refuses both.
+- **`.env`** and its kind ask before a change as they do before reading, in every mode.
 - **What is wrong with an `edit`** tells something about the text of the file. For a file that
   asks, the model learns it only after a yes.
 - **Temporary files:** yach makes one directory when it starts, `yach-<pid>-<n>` in the
@@ -299,14 +299,18 @@ The sandbox is what protects. The modes only say how often yach asks. They are o
 | `plan` | free | refused | ask |
 | `ask` (default) | free | ask | ask |
 | `edit` | free | free in the project | ask |
-| `auto` | free | free in the project | free. **Never asks anything.** |
+| `auto` | free | free in the project | free. Asks only about other files, see below. |
 
 - Step 1 has only `ask` and `auto`.
 - The variables with keys are taken out of the environment of commands. That is no protection
   from a command that looks at yach's own process, a sandbox can be.
-- **`auto` never waits for the user.** What another mode would ask about in `read`, `write` or
-  `edit` is refused, with a reason the model can use. It is allowed without the setting
-  `sandbox` too: yach may be in a container or a virtual machine already. The status line
+- **`auto` asks about files outside of the project and `.env`,** as the other modes do. To
+  refuse would surprise a user who is there and wants just that. It happens rarely.
+  **A question waits for 10 minutes, then it counts as a no,** and the model goes on without it.
+  After one without an answer the next ones are refused at once, until the user gives a prompt
+  or changes a setting: so a night loses 10 minutes, not 10 for each. In the other modes a
+  question waits for ever.
+- `auto` is allowed without the setting `sandbox` too: yach may be in a container or a virtual machine already. The status line
   says that yach has not set one, and not that there is none.
 - Our own tools check paths, after links and `..` are resolved: the project, and more
   directories from the configuration. `.git` is not written by them. They run inside of yach
@@ -540,7 +544,7 @@ its own, when missed in daily use.
 
 | ID | Requirement | Check |
 |---|---|---|
-| H1 | No change in `ui` or `model` up to step 6. | `git diff` over the milestones |
+| H1 | No change in `ui` or `model` up to step 6. One was made: a question goes when its tool has ended, for any agent (DESIGN, section 6). | `git diff` over the milestones |
 | H2 | Every call in the history has exactly one result, whatever happens. | random test: cancel, crash, refusal and bad calls at every step |
 | H3 | Cancel ends the turn within 1 s, and no process of a command is left. | test with a command that ignores `SIGTERM` |
 | H4 | A tool that needs permission does nothing before the answer. Not by a repair, a link, `..`, or a second call in the same step. | tests for each |
@@ -554,7 +558,7 @@ its own, when missed in daily use.
 | H12 | Tools and instructions of layer 1 are at most 1,500 tokens (estimated as bytes / 4). | test |
 | H13 | A project that is not trusted starts nothing by itself. | test |
 | H14 | A session loads after a crash at any byte of its file. | test that cuts the file at every byte |
-| H15 | In `auto` nothing waits for the user. | test: everything that asks in `ask` |
+| H15 | In `auto` no command waits for the user, and a question about a file only for its time, once until the user is back. | test: everything that asks in `ask`; test without an answer |
 | H16 | yach builds and reaches a hosted server without the feature `tls`. | CI runs the tests of the harness without it too, one of them compares `curl` with a socket; by hand with an `https` address |
 
 ## 8. Decisions

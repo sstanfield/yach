@@ -873,6 +873,13 @@ impl State {
     }
 
     fn tool(&mut self, id: ToolId, patch: ToolPatch, now: Instant) {
+        if matches!(
+            patch.status,
+            Some(ToolStatus::Completed | ToolStatus::Failed)
+        ) {
+            // It has ended, so nobody waits for an answer: the agent may have a time limit.
+            self.asks.retain(|ask| ask.ask.tool != id);
+        }
         let at = match self.tools.get(&id) {
             Some(at) => *at,
             None => {
@@ -1187,6 +1194,33 @@ mod tests {
         state.apply(event, Instant::now());
         let kinds = state.asks[0].ask.options.iter().map(|o| o.kind);
         assert!(kinds.eq([AllowOnce, AllowAlways, RejectOnce, RejectAlways, Unknown]));
+    }
+
+    #[test]
+    fn a_question_goes_with_its_tool() {
+        let mut state = state();
+        for (n, id) in ["a", "b"].iter().enumerate() {
+            let ask = PermissionAsk {
+                tool: ToolId((*id).into()),
+                details: ToolPatch::default(),
+                options: Vec::new(),
+            };
+            let event = AgentEvent::Permission {
+                session: sid(),
+                request: PermissionId(n as u64),
+                ask: ask.into(),
+            };
+            state.apply(event, Instant::now());
+        }
+        let status = |status| ToolPatch {
+            status: Some(status),
+            ..ToolPatch::default()
+        };
+        tool(&mut state, "a", status(ToolStatus::Running));
+        assert_eq!(state.asks.len(), 2);
+        tool(&mut state, "a", status(ToolStatus::Failed));
+        assert_eq!(state.asks.len(), 1);
+        assert_eq!(state.asks[0].ask.tool, ToolId("b".into()));
     }
 
     #[test]

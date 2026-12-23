@@ -12,7 +12,7 @@ use crate::model::{Choice, PermissionKind, PermissionOption, SessionOption};
 pub enum Mode {
     #[default]
     Ask,
-    /// Never waits for the user.
+    /// Works without the user, and asks only about what is outside of its place.
     Auto,
 }
 
@@ -29,7 +29,7 @@ const MODES: [(Mode, &str, &str, &str); 2] = [
         "auto",
         // yach cannot know whether it is in a container.
         "auto (yach set no sandbox)",
-        "never asks: runs every command, changes files of the project, and refuses others",
+        "runs every command and changes files of the project, asks only about other files",
     ),
 ];
 
@@ -65,8 +65,6 @@ pub fn option(now: Mode) -> SessionOption {
 pub enum Decision {
     Run,
     Ask,
-    /// And what to tell the model.
-    Refuse(String),
 }
 
 /// Ids of the answers.
@@ -105,10 +103,7 @@ impl Rules {
         match (&intent.need, mode) {
             (Need::Nothing | Need::Run | Need::Write, Mode::Auto) => Decision::Run,
             _ if allowed() => Decision::Run,
-            (_, Mode::Ask) => Decision::Ask,
-            (Need::ReadOutside(why) | Need::WriteOutside(why), Mode::Auto) => Decision::Refuse(
-                format!("Not allowed: {why}. Nobody is there to ask. Go on without it."),
-            ),
+            _ => Decision::Ask,
         }
     }
 
@@ -184,14 +179,13 @@ mod tests {
             (Need::Nothing, "run", "run"),
             (Need::Run, "ask", "run"),
             (Need::Write, "ask", "run"),
-            (Need::ReadOutside(why()), "ask", "refuse"),
-            (Need::WriteOutside(why()), "ask", "refuse"),
+            (Need::ReadOutside(why()), "ask", "ask"),
+            (Need::WriteOutside(why()), "ask", "ask"),
         ] {
             for (mode, expected) in [(Mode::Ask, ask), (Mode::Auto, auto)] {
                 let got = match rules.decide(mode, &intent(need.clone(), "x")) {
                     Decision::Run => "run",
                     Decision::Ask => "ask",
-                    Decision::Refuse(_) => "refuse",
                 };
                 assert_eq!(got, expected, "{need:?} {mode:?}");
             }

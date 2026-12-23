@@ -226,11 +226,11 @@ fn temporary_files() {
 
     let (mut agent, server) = start();
     set_mode(&mut agent, "auto");
-    let (events, _) = work(&mut agent, "");
-    assert_eq!(count(&events, is_question), 0);
+    let (events, _) = work(&mut agent, "no");
+    assert_eq!(count(&events, is_question), 1);
     let results = results(&server);
     assert_eq!(results[1], "1\thi\n");
-    assert!(results[4].starts_with("Not allowed: "), "{results:?}");
+    assert!(results[4].starts_with("The user did not"), "{results:?}");
     drop(agent);
     fs::remove_dir_all(own().remove(0)).unwrap();
 
@@ -262,7 +262,7 @@ fn no_guesses_about_a_secret() {
             guess(".env", "password=b"),
         ]]
     };
-    for (mode, questions) in [("ask", 4), ("auto", 0)] {
+    for (mode, questions) in [("ask", 4), ("auto", 4)] {
         let server = steps(calls());
         let mut agent = project.agent(server.settings());
         set_mode(&mut agent, mode);
@@ -326,20 +326,75 @@ fn nothing_without_an_answer() {
     );
     assert!(!server.bodies().concat().contains("password"));
 
-    // H15: in auto nothing asks, and what would is run or refused.
+    // H15: in auto commands run, and only the files outside need an answer.
     let server = steps(calls());
     let mut agent = project.agent(server.settings());
     set_mode(&mut agent, "auto");
-    let (events, _) = work(&mut agent, "no question should come");
-    assert_eq!(count(&events, is_question), 0);
+    let (events, _) = work(&mut agent, "no");
+    assert_eq!(count(&events, is_question), 2);
     let results = results(&server);
     assert_eq!(results[..2], ["[no output]", "[no output]"]);
-    assert!(
-        results[2..].iter().all(|r| r.starts_with("Not allowed: ")),
-        "{results:?}"
+    assert_eq!(
+        results[2..],
+        ["The user did not allow this. It did not run."; 2]
     );
     assert!(project.cwd().join("ran1").exists() && project.cwd().join("ran2").exists());
     assert!(!server.bodies().concat().contains("password"));
+}
+
+/// H15: work goes on when nobody answers, and a night is not lost with waiting.
+#[test]
+fn nobody_answers() {
+    let project = Project::new();
+    fs::write(project.cwd().join(".env"), "A=1\n").unwrap();
+    let calls = || {
+        vec![
+            edit(".env", "A=1", "A=2"),
+            edit(".env", "A=1", "A=3"),
+            shell("true"),
+        ]
+    };
+    let server = steps(vec![
+        calls(),
+        vec![Say::Text("end")],
+        calls(),
+        vec![Say::Text("end")],
+        calls(),
+    ]);
+    let mut settings = server.settings();
+    settings.answer_time = Duration::from_millis(300);
+    let mut agent = project.agent(settings);
+    set_mode(&mut agent, "auto");
+    agent.prompt("go").unwrap();
+    let mut events = agent.wait_for(is_question);
+    let late = match events.last() {
+        Some(AgentEvent::Permission { request, .. }) => *request,
+        other => panic!("{other:?}"),
+    };
+    events.extend(agent.wait_for(is_idle));
+    assert_eq!(count(&events, is_question), 1, "only the first one waits");
+    let told = results(&server);
+    assert!(told[0].contains("nobody answered") && told[1].contains("the user is away"));
+    assert_eq!(told[2], "[no output]");
+    assert_eq!(agent.answer(late, "yes"), Err(BackendError::UnknownRequest));
+    assert_eq!(fs::read(project.cwd().join(".env")).unwrap(), b"A=1\n");
+
+    // The user is back, and is asked again. The second edit does not fit any more.
+    let (events, _) = work(&mut agent, "yes");
+    assert_eq!(count(&events, is_question), 2);
+    assert_eq!(fs::read(project.cwd().join(".env")).unwrap(), b"A=2\n");
+
+    // In the other mode the user is there and may take any time.
+    set_mode(&mut agent, "ask");
+    agent.prompt("go").unwrap();
+    agent.wait_for(is_question);
+    std::thread::sleep(Duration::from_millis(500));
+    agent.cancel();
+    let events = agent.wait_for(is_idle);
+    let failed = |event: &AgentEvent| matches!(event, AgentEvent::Tool { patch, .. } if patch.status == Some(ToolStatus::Failed));
+    let stopped = |event: &AgentEvent| failed(event) && format!("{event:?}").contains("stopped");
+    assert_eq!(count(&events, failed), 3);
+    assert_eq!(count(&events, stopped), 3, "not by the time: {events:?}");
 }
 
 #[test]
@@ -918,7 +973,7 @@ fn changes_files() {
         ]
     );
 
-    // H15: nothing outside of the project in auto, and no hooks.
+    // Nothing outside of the project without an answer, and no hooks.
     std::os::unix::fs::symlink(&project.0, project.cwd().join("up")).unwrap();
     fs::write(project.0.join("theirs"), "text").unwrap();
     let server = steps(vec![vec![
@@ -930,10 +985,10 @@ fn changes_files() {
     ]]);
     let mut agent = project.agent(server.settings());
     set_mode(&mut agent, "auto");
-    let (events, _) = work(&mut agent, "");
-    assert_eq!(count(&events, is_question), 0);
+    let (events, _) = work(&mut agent, "no");
+    assert_eq!(count(&events, is_question), 3);
     let results = results(&server);
-    let refused = |text: &String| text.starts_with("Not allowed: ");
+    let refused = |text: &String| text.starts_with("The user did not allow");
     assert!(results[..3].iter().all(refused), "{results:?}");
     assert!(results[3].contains("Use git") && results[4].starts_with("Changed a"));
     assert!(!project.0.join("out").exists() && !project.cwd().join(".git").exists());
