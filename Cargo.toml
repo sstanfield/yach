@@ -1,0 +1,26 @@
+[package]
+name = "yach"
+version = "0.1.0"
+edition = "2024"
+# About six months behind stable. Keep in sync with .github/workflows/ci.yml.
+rust-version = "1.97"
+description = "A terminal interface for coding agents."
+license = "MIT"
+readme = "README.md"
+# sl-liner and sl-console are git dependencies until their releases.
+publish = false
+
+# Adding a dependency needs approval, see AGENTS.md. tests/dependencies.rs has the
+# approved ones and the limit. They are added here when something uses them.
+[dependencies]
+
+[lints.rust]
+# Allowed in src/sys.rs only, tests/architecture.rs checks that.
+unsafe_code = "deny"
+
+[lints.clippy]
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"
