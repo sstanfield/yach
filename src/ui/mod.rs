@@ -22,11 +22,12 @@ pub mod terminal;
 mod text;
 mod transcript;
 
-use editor::{Drawing, EditorBox};
+use editor::{Completions, Drawing, EditorBox};
 use line::{Line, Look, Style};
 use permission::Panel;
 use picker::Picker;
 use terminal::{Input, Item};
+use transcript::find::{Found, Step};
 use transcript::{Hit, Transcript, Unit};
 
 /// The smallest window that shows more than a message.
@@ -48,6 +49,7 @@ const DRAG_SCROLL: Duration = Duration::from_millis(40);
 const WHEEL: isize = 3;
 
 const BROWSE_HINT: &str = "Up/Down block, Enter fold, y copy, v select, Esc back";
+const FIND_HINT: &str = "n up, N down, Enter fold, y copy, Esc back";
 const PICK_HINT: &str = "Up/Down and Enter choose, Esc goes back";
 const CARET_HINT: &str = "arrows move, Space marks the start, Enter copies, Esc back";
 
@@ -106,6 +108,8 @@ struct Browse {
     /// The cursor to select text, in columns and rows of the view.
     caret: Option<(usize, usize)>,
     marking: bool,
+    /// What the user looks for, and the place where they are.
+    find: Option<(String, Found)>,
 }
 
 pub struct Ui {
@@ -116,6 +120,7 @@ pub struct Ui {
     picker: Option<Picker>,
     /// The transcript that the view belongs to.
     epoch: u32,
+    commands: Vec<&'static str>,
     browse: Option<Browse>,
     mouse: bool,
     press: Option<Press>,
@@ -149,6 +154,7 @@ impl Ui {
             panel: Panel::default(),
             picker: None,
             epoch: 0,
+            commands: Vec::new(),
             browse: None,
             mouse: true,
             press: None,
@@ -183,6 +189,30 @@ impl Ui {
 
     pub fn is_picking(&self) -> bool {
         self.picker.is_some()
+    }
+
+    /// The commands of yach, to complete them.
+    pub fn set_commands(&mut self, names: Vec<&'static str>) {
+        self.commands = names;
+    }
+
+    /// Browse the places with this text, from the last one on. False if there is
+    /// none.
+    pub fn find(&mut self, text: &str, state: &State) -> bool {
+        self.follow(state);
+        let found = self.view.find(state, text, None, Step::Last);
+        let Some(found) = found else {
+            return false;
+        };
+        self.browse = Some(Browse {
+            block: found.block,
+            caret: None,
+            marking: false,
+            find: Some((text.into(), found)),
+        });
+        // An older one would hide how many there are.
+        self.message = None;
+        true
     }
 
     /// Start over when the transcript is another one.
@@ -275,6 +305,11 @@ impl Ui {
         self.input_row = height - 1 - input_rows;
         self.view.resize(width, self.input_row);
 
+        if self.press.is_none() {
+            // What was found stays in view.
+            let finds = self.browse.as_ref().is_some_and(|b| b.find.is_some());
+            self.view.set_hold(state, finds);
+        }
         let chosen = self.browse.as_ref().map(|browse| browse.block);
         if let Some(press) = self.press.as_ref().filter(|press| press.scroll != 0) {
             let (rows, at) = (press.scroll, press.at);
@@ -313,14 +348,27 @@ impl Ui {
         {
             self.message = None;
         }
-        let hint = self.browse.as_ref().map(|browse| match browse.caret {
-            Some(_) => CARET_HINT,
-            None => BROWSE_HINT,
-        });
+        let hint = self
+            .browse
+            .as_ref()
+            .map(|browse| match (browse.caret, &browse.find) {
+                (Some(_), _) => CARET_HINT.to_string(),
+                (None, Some((_, found))) => {
+                    format!("{} of {}, {FIND_HINT}", found.number, found.count)
+                }
+                (None, None) => BROWSE_HINT.to_string(),
+            });
         let is_list = self.picker.is_some() && state.asks.is_empty();
-        let hint = hint.or(is_list.then_some(PICK_HINT));
+        let hint = hint.or_else(|| is_list.then(|| PICK_HINT.to_string()));
         let message = self.message.as_ref().map(|(text, _)| text.as_str());
-        let status = status::draw(state, now, message.or(hint), self.mouse, width, self.look);
+        let status = status::draw(
+            state,
+            now,
+            message.or(hint.as_deref()),
+            self.mouse,
+            width,
+            self.look,
+        );
         self.put_rows(&mut out, height - 1, vec![status]);
 
         if out.is_empty() && cursor == self.shown_cursor {
@@ -468,7 +516,12 @@ impl Ui {
             }
             _ => {
                 self.last_key = Some(now);
-                if editor.key(key)? {
+                let completions = Completions {
+                    own: &self.commands,
+                    agent: &state.commands,
+                    cwd: &state.cwd,
+                };
+                if editor.key(key, completions)? {
                     self.view.show_end();
                     return Ok(Some(Action::Submit(editor.text())));
                 }
@@ -561,6 +614,7 @@ impl Ui {
             block: state.blocks.len().checked_sub(1)?,
             caret: None,
             marking: false,
+            find: None,
         })
     }
 
@@ -620,6 +674,15 @@ impl Ui {
                 self.view.toggle(state, browse.block);
                 return None;
             }
+            KeyCode::Char(c @ ('n' | 'N')) => {
+                let (text, from) = browse.find.as_mut()?;
+                let step = if c == 'n' { Step::Up } else { Step::Down };
+                if let Some(found) = self.view.find(state, text, Some(*from), step) {
+                    *from = found;
+                    browse.block = found.block;
+                }
+                return None;
+            }
             KeyCode::Char('y') => {
                 let text = self.view.block_text(state, browse.block);
                 self.browse = None;
@@ -631,6 +694,9 @@ impl Ui {
                 return None;
             }
             KeyCode::Esc | KeyCode::Char('q') => {
+                if browse.find.is_some() {
+                    self.view.clear_selection();
+                }
                 self.browse = None;
                 return None;
             }

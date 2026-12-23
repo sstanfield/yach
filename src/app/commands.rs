@@ -22,6 +22,8 @@ pub enum Own {
         code: bool,
     },
     Save(Option<String>),
+    /// Go through the places with this text.
+    Find(String),
     Restart,
 }
 
@@ -38,6 +40,7 @@ const HELP: &[(&str, &str)] = &[
         "/copy [code]",
         "copy the last answer, or the last code block",
     ),
+    ("/find TEXT", "go to a text, also in folded blocks"),
     ("/save [FILE]", "write the transcript to a Markdown file"),
     (
         "/restart",
@@ -48,6 +51,7 @@ const HELP: &[(&str, &str)] = &[
 
 const KEYS: &str = "\
 Enter sends, Ctrl-J is a new line, Up and Down go through old prompts
+Tab completes commands and file names
 Ctrl-C stops the agent, clears the prompt, or quits when pressed twice
 Ctrl-O folds, copies and selects with the keyboard
 PageUp, PageDown, Ctrl-Home, Ctrl-End or the wheel scroll
@@ -76,6 +80,7 @@ pub fn parse(prompt: &str) -> Option<Result<Own, String>> {
         "mode" => Ok(Own::Option("mode", text)),
         "model" => Ok(Own::Option("model", text)),
         "save" => Ok(Own::Save(text)),
+        "find" => text.map(Own::Find).ok_or("use /find TEXT".into()),
         "sessions" => match rest {
             "" => Ok(Own::Sessions { all: false }),
             "all" => Ok(Own::Sessions { all: true }),
@@ -88,6 +93,12 @@ pub fn parse(prompt: &str) -> Option<Result<Own, String>> {
         },
         _ => return None,
     })
+}
+
+/// The names of our commands, with the slash.
+pub fn names() -> Vec<&'static str> {
+    let names = HELP.iter().filter_map(|(name, _)| name.split(' ').next());
+    names.chain(["/help"]).collect()
 }
 
 /// The text of `/help`.
@@ -127,7 +138,9 @@ mod tests {
         assert_eq!(parse("/mode smart approve"), Some(Ok(mode)));
         let save = Own::Save(Some("a b.md".into()));
         assert_eq!(parse("/save a b.md"), Some(Ok(save)));
-        for wrong in ["/quit now", "/copy x", "/sessions x"] {
+        let find = Own::Find("a  b".into());
+        assert_eq!(parse("/find  a  b "), Some(Ok(find)));
+        for wrong in ["/find", "/quit now", "/copy x", "/sessions x"] {
             assert!(matches!(parse(wrong), Some(Err(_))), "{wrong}");
         }
         for theirs in [
@@ -146,7 +159,8 @@ mod tests {
     #[test]
     fn every_command_in_the_help_works() {
         for (name, _) in HELP {
-            let name = name.split(' ').next().unwrap();
+            // What is in brackets may be left out.
+            let name = name.split(" [").next().unwrap();
             assert!(matches!(parse(name), Some(Ok(_))), "{name}");
         }
     }

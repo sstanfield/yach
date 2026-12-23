@@ -15,6 +15,8 @@ use super::text::{self, Layout, Margin, Row, Wrap};
 use crate::model::state::{Block, Kind, Level, State, Tool, ToolState};
 use crate::model::{Diff, PlanState, ToolContent};
 
+pub mod find;
+
 /// Columns left of the text.
 const GUTTER: usize = 2;
 

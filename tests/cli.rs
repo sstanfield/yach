@@ -6,6 +6,7 @@ use std::process::{Command, Output};
 fn yach(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_yach"))
         .args(args)
+        .env("XDG_CONFIG_HOME", "/nowhere")
         .output()
         .unwrap()
 }

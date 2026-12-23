@@ -54,8 +54,11 @@ pub struct Options {
     pub resume: Option<SessionId>,
     /// Where the history, the log and rescued transcripts go. `None` keeps nothing.
     pub state_dir: Option<PathBuf>,
-    /// The command of the agent if it is not the default one, for the exit summary.
+    /// The arguments that name the agent if it is not the default one, for the exit
+    /// summary.
     pub agent: Vec<String>,
+    /// Edit with the keys of vi.
+    pub vi: bool,
 }
 
 /// What wakes the main thread.
@@ -95,7 +98,7 @@ pub fn run(start: Start, options: Options) -> Result<(), String> {
             return Err(format!("cannot use the terminal: {err}"));
         }
     };
-    let mut parts = Parts::default();
+    let mut parts = Parts::new(options.vi);
     let (log, warnings) = open_files(options.state_dir.as_deref(), &mut parts);
     let mut state = State::new(options.cwd.clone());
     if let Some(id) = options.resume.clone() {
@@ -116,6 +119,7 @@ pub fn run(start: Start, options: Options) -> Result<(), String> {
         quit: false,
         saved: None,
     };
+    app.ui.set_commands(commands::names());
     app.log.line("started");
     let started = Instant::now();
     let ended = panic::catch_unwind(AssertUnwindSafe(|| app.run(&mut parts)));
@@ -519,6 +523,12 @@ impl App {
                 let path = self.save_path(name);
                 self.save(path, false, now);
             }
+            Own::Find(text) => {
+                if !self.ui.find(&text, &self.state) {
+                    let text = format!("{text} is not in the transcript");
+                    self.ui.say(SafeText::one_line(&text).as_str(), now);
+                }
+            }
             Own::Restart => self.restart(now),
         }
         Ok(())
@@ -817,7 +827,13 @@ fn summary(state: &State, time: Duration, options: &Options, rescue: Option<&Pat
         const MOST: usize = 20;
         lines.push("Files the agent says it changed:".into());
         let names = state.changed.iter().take(MOST);
-        lines.extend(names.map(|name| format!("  {name}")));
+        // Some agents send whole paths, others not.
+        let short = |name: &String| {
+            let path = Path::new(name);
+            let path = path.strip_prefix(&state.cwd).unwrap_or(path);
+            format!("  {}", path.display())
+        };
+        lines.extend(names.map(short));
         if state.changed.len() > MOST {
             lines.push(format!("  and {} more", state.changed.len() - MOST));
         }
@@ -826,11 +842,8 @@ fn summary(state: &State, time: Duration, options: &Options, rescue: Option<&Pat
         lines.push(format!("Session {}", id.0));
         if state.features.load_session {
             let mut command = format!("yach --resume {}", quoted(&id.0));
-            if !options.agent.is_empty() {
-                command.push_str(" --");
-                for part in &options.agent {
-                    command.push_str(&format!(" {}", quoted(part)));
-                }
+            for part in &options.agent {
+                command.push_str(&format!(" {}", quoted(part)));
             }
             if state.cwd != options.cwd {
                 let cwd = quoted(&state.cwd.to_string_lossy());
@@ -870,7 +883,9 @@ fn quoted(word: &str) -> String {
 /// The message when the program of the agent does not start.
 pub fn cannot_start(command: &[String], err: &io::Error) -> String {
     let program = command.first().map_or("", String::as_str);
-    format!("cannot start the agent {program:?}: {err}. Install it, or name another one after --")
+    format!(
+        "cannot start the agent {program:?}: {err}. Install it, or name another one with --agent or after --"
+    )
 }
 
 #[cfg(test)]
@@ -898,7 +913,7 @@ mod tests {
         let mut state = State::new("/work".into());
         let options = Options {
             cwd: "/home".into(),
-            agent: vec!["my agent".into(), "acp".into()],
+            agent: vec!["--".into(), "my agent".into(), "acp".into()],
             ..Options::default()
         };
         let show = |state: &State| summary(state, Duration::from_secs(75), &options, None);
@@ -938,7 +953,7 @@ mod tests {
                     kind: Some(ToolKind::Edit),
                     status: Some(ToolStatus::Completed),
                     locations: Some(vec![Location {
-                        path: "a\x1bb.rs".into(),
+                        path: "/work/a\x1bb.rs".into(),
                         line: None,
                     }]),
                     ..ToolPatch::default()

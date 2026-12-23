@@ -1,7 +1,7 @@
 # yach design
 
-Status, 2026-12-22: milestone 1 is done, 0 except for CI. 2 and 3 are built and
-tested. Missing are trying 2 in the named terminals and a day of real work with 3.
+Status, 2026-12-22: milestones 1 and 4 are done, 0 except for CI. 2 and 3 are built
+and tested. Missing are a look at 2 in Terminal.app, and a day of real work with 3.
 
 yach is a terminal interface for coding agents, written in Rust (MIT license). The first
 version drives an external agent (goose) over the
@@ -78,8 +78,8 @@ src/
   ui/mod.rs        layout, frames, and what keys and the mouse do
   ui/              transcript (view, folding, selection), text (wrapping), line,
                    editor, status, permission, picker, sanitize, clipboard, terminal
-                   (modes, features, keys); later markdown and diff
-  config.rs        defaults and where files go
+                   (modes, features, keys), markdown, diff, transcript/find
+  config.rs        the configuration file, and where files go
   log.rs           log and protocol log
   sys.rs           the only module with unsafe code
 ```
@@ -175,7 +175,8 @@ The recording is in `tests/fixtures`.
   permission.
 - Ids of its requests are strings. Tool calls have no `kind`, and `other` in the
   permission request. An edit comes as arguments (`before`, `after`), not as a
-  diff.
+  diff. The decoder makes one of it, without line numbers: goose says line 1 for
+  every edit.
 - Output of a running tool comes in `_meta.toolNotification`.
 - A loaded session is replayed before the response, with whole messages.
 - It sends updates after the response to a prompt too (usage, title).
@@ -248,8 +249,34 @@ shown: folded or not, and its wrapped lines for the current width.
 - Only visible blocks are wrapped and drawn, so a long session stays fast. The
   place of the view is a point in a block, not a number of rows, so the height
   of the whole transcript is never needed.
+- A tool line names the file if the agent's title does not: opencode only says
+  "edit".
 - A block's stored output is capped at 1 MiB. The middle is dropped, and the
   block says so.
+
+### Markdown
+
+`ui/markdown.rs` reads answers and thoughts line by line while they stream:
+headings, emphasis, lists, quotes, code in a line and fenced code. Only the last line
+is read again when more text comes.
+
+The text stays the source. Styles and hidden marks lie over it, so copying and
+`/copy` give the Markdown the agent wrote, and `/find` looks through what is seen.
+Only the stars of emphasis are hidden, and the backticks of code when there is color
+to show it. A list or quote that wraps lines up under its first row.
+
+When in doubt a character is text: a missing star in a glob or a command is worse than
+one too many. So emphasis needs a space or bracket outside and a word inside, ends in
+its line, and `_x_` keeps its underscores. Tables, links and everything else are plain
+text.
+
+### Changes
+
+`ui/diff.rs` compares line by line (Myers), and shows three lines around each change
+and how many lines are left out. Numbers are in the margin and are not copied. They
+start at the line the agent gives, or at 1, and are left out where it is known that
+nobody knows them. Lines begin with `-` and `+`, so color is not needed. Over 500
+changes the rest is shown as one large change.
 
 ### Drawing
 
@@ -361,7 +388,7 @@ each screen.
 | Ctrl-O | Browse the transcript, see below |
 | F2 | Mouse capture on or off |
 | Ctrl-L | Redraw |
-| Tab | Complete slash commands and file names (milestone 4) |
+| Tab | Complete slash commands and file names. Names with control characters are not offered. |
 
 **Browsing.** Ctrl-O gives plain keys to the transcript until Esc, `q` or Ctrl-O,
 and the status line shows them:
@@ -373,13 +400,15 @@ and the status line shows them:
 | Enter, Space | Fold or unfold it |
 | `y` | Copy it |
 | `v` | Select text: arrows move, Space marks the start, Enter or `y` copies |
+| `n`, `N` | After `/find`: the next place up, down |
 
 This replaced Alt-O, Alt-Y, Alt-Up and Alt-Down. Alt is not portable on macOS:
 patter and Terminal.app send accented characters unless told otherwise. Ctrl-O is
 free in pitter (its leader is Ctrl-A) and in sl-liner's keymaps.
 
 Everything else belongs to sl-liner's keymap (emacs by default, vi optional).
-Esc is left alone because vi mode needs it.
+Esc is left alone because vi mode needs it. With the keys of vi the prompt begins
+with `i` or `n`, for insert and normal mode.
 
 **Our own commands**, the only ones that do not go to the agent:
 
@@ -394,7 +423,7 @@ Esc is left alone because vi mode needs it.
 | `/save [file]` | Write the whole transcript as Markdown, unfolded, with mode 0600. Asks before it overwrites a file. |
 | `/restart` | Stop the agent, start another one and load the session |
 | `/quit` | Leave |
-| `/find text` | Milestone 4: jump between matches, also in folded blocks |
+| `/find text` | Go through the places with this text, from the last one up. Unfolds what it is in. Capitals count only if there are some. |
 
 With a space in front a command goes to the agent, for one of the same name. Lists
 take the editor's place: arrows and Enter or a click choose, typing searches, Esc
@@ -414,6 +443,25 @@ suggests `/restart`. Each agent has a number, and events of an old one are ignor
 It is stopped on another thread, which yach waits for before it exits (A4).
 
 Updates for a session that is not the current one are ignored.
+
+### Configuration
+
+`$XDG_CONFIG_HOME/yach/config.json`, by default `~/.config/yach/config.json`. It is
+optional, and so is each key:
+
+```json
+{
+  "agent": "goose",
+  "agents": { "goose": ["goose", "acp"], "opencode": ["opencode", "acp"] },
+  "editor": "emacs"
+}
+```
+
+`agent` is the one to run without `--agent NAME` or `-- COMMAND`. `editor` can be
+`vi`. goose is known without a file. A key that is not known, there twice or of the
+wrong type is an error with the file, line and key, and yach does not start: a typo
+that is ignored is hard to find. `serde_json` does not say where a key is, so
+`config.rs` looks for the lines itself.
 
 ### Files
 
@@ -456,7 +504,8 @@ state is never dropped, and a message is cut off instead. `agents` counts only w
 
 The request takes the editor's place, any typed text is kept, and the transcript
 can still be scrolled. It shows the kind of
-operation, the full command or paths, and the agent's options numbered. The
+operation, the full command or paths, an edit as a change, and the agent's options
+numbered. The
 agent's title is marked as the agent's words. Options can be clicked or chosen by
 number. There is no default answer: Enter does nothing. Several requests queue.
 
@@ -464,6 +513,9 @@ Two rules keep typed text from approving anything. Keys and clicks before the
 request has been visible for 300 ms are ignored. And a number counts only 700 ms
 after the key before it: a trial with goose showed that a request can appear while
 somebody types a prompt, and the number in it was taken as an answer.
+
+In a small window the panel may take all rows. An option that still is not on the
+screen cannot be chosen.
 
 Options are shown in the order allow once, allow always, reject once, reject always,
 whatever the agent sends. goose puts "allow always" first, and keeps such an answer
@@ -565,7 +617,7 @@ Rules for adding a dependency are in `AGENTS.md`.
 | ID | Requirement | Check |
 |---|---|---|
 | S1 | No control sequence from the agent reaches the terminal. | unit tests; tmux test with OSC 52, title, clear and cursor sequences |
-| S2 | Nothing is approved without a deliberate key press. | tests: type ahead, then a request arrives; type text with numbers while it is shown |
+| S2 | Nothing is approved without a deliberate key press, or without having been shown. | tests: type ahead, then a request arrives; type text with numbers while it is shown; a tiny window |
 | S3 | Permission requests show the whole command and all paths, scrolling if needed. | test with a 200 line command |
 | S4 | Logs are created with mode 0600. Message contents are logged only with `--log-protocol`. | unit test |
 
@@ -628,8 +680,7 @@ Exit conditions:
 - [x] Every status field and state is reachable from a script
       (`cargo run --example demo`).
 - [ ] Tried by hand in patter, in pitter, and in one terminal without the kitty
-      protocol (Terminal.app). (The owner found it fine on a quick check, not yet in
-      each of these.)
+      protocol (Terminal.app). (Done by the owner in pitter inside of patter.)
 
 ### 3. Usable with goose
 
@@ -648,13 +699,14 @@ summary.
 Markdown, diffs, completion, vi mode, `/find`, config file, more than one agent
 configured.
 
-- [ ] Markdown: headings, emphasis, lists, quotes, inline code and fenced code
+- [x] Markdown: headings, emphasis, lists, quotes, inline code and fenced code
       are styled while streaming. Anything else shows as plain text, unharmed.
-- [ ] `/find` reaches text inside folded blocks.
-- [ ] Diffs show line numbers and stay readable without color. `NO_COLOR` works.
-- [ ] A second ACP agent completes A1 without any agent-specific code in `ui` or
-      `app`.
-- [ ] A config error names the file, line and key.
+- [x] `/find` reaches text inside folded blocks.
+- [x] Diffs show line numbers and stay readable without color. `NO_COLOR` works.
+      (Not for goose: its edits do not say which lines.)
+- [x] A second ACP agent completes A1 without any agent-specific code in `ui` or
+      `app`. By hand with opencode 2.5.1 and a local model.
+- [x] A config error names the file, line and key.
 
 ### Later
 

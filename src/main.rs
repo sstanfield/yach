@@ -8,8 +8,8 @@ use std::sync::Arc;
 use yach::app;
 use yach::backend::Backend;
 use yach::backend::acp::{AcpBackend, Tap, Way};
-use yach::cli::{self, Action};
-use yach::config::{self, DEFAULT_AGENT};
+use yach::cli::{self, Action, Agent};
+use yach::config::{self, Config};
 use yach::log::ProtocolLog;
 use yach::model::SessionId;
 use yach::ui::sanitize::SafeText;
@@ -48,11 +48,38 @@ fn main() -> ExitCode {
     }
 }
 
-/// The command of the agent, and the directory to work in.
-fn setup(agent: Option<Vec<String>>) -> Result<(Vec<String>, PathBuf), String> {
+/// What to run.
+struct Setup {
+    agent: Vec<String>,
+    /// The arguments for yach to get this agent again.
+    arguments: Vec<String>,
+    cwd: PathBuf,
+    config: Config,
+}
+
+fn setup(agent: Agent) -> Result<Setup, String> {
     let cwd = std::env::current_dir().map_err(|err| format!("no current directory: {err}"))?;
-    let agent = agent.unwrap_or_else(|| DEFAULT_AGENT.iter().map(|s| s.to_string()).collect());
-    Ok((agent, cwd))
+    let config = match config::config_file() {
+        Some(path) => Config::load(&path)?,
+        None => Config::default(),
+    };
+    let (agent, arguments) = match agent {
+        Agent::Default => (config.command(&config.agent)?.to_vec(), Vec::new()),
+        Agent::Named(name) => (
+            config.command(&name)?.to_vec(),
+            vec!["--agent".into(), name],
+        ),
+        Agent::Command(command) => {
+            let arguments = [vec!["--".into()], command.clone()].concat();
+            (command, arguments)
+        }
+    };
+    Ok(Setup {
+        agent,
+        arguments,
+        cwd,
+        config,
+    })
 }
 
 /// The protocol log, if the user wants it. Its path goes to stderr at the end.
@@ -74,20 +101,21 @@ fn say_where(log: Option<(PathBuf, Tap)>) {
     }
 }
 
-fn run_interface(
-    agent: Option<Vec<String>>,
-    resume: Option<String>,
-    log_protocol: bool,
-) -> Result<(), String> {
+fn run_interface(agent: Agent, resume: Option<String>, log_protocol: bool) -> Result<(), String> {
+    let Setup {
+        agent,
+        arguments,
+        cwd,
+        config,
+    } = setup(agent)?;
     let log = protocol_log(log_protocol)?;
     let tap = log.as_ref().map(|(_, tap)| Arc::clone(tap));
-    let named = agent.clone().unwrap_or_default();
-    let (agent, cwd) = setup(agent)?;
     let options = app::Options {
         cwd: cwd.clone(),
         resume: resume.map(SessionId),
         state_dir: config::state_dir(),
-        agent: named,
+        agent: arguments,
+        vi: config.vi,
     };
     let start = move |sink| match AcpBackend::start_with_tap(&agent, &cwd, sink, tap.clone()) {
         Ok(backend) => Ok(Box::new(backend) as Box<dyn Backend>),
@@ -98,14 +126,10 @@ fn run_interface(
     result
 }
 
-fn print_answer(
-    prompt: &str,
-    agent: Option<Vec<String>>,
-    log_protocol: bool,
-) -> Result<(), String> {
+fn print_answer(prompt: &str, agent: Agent, log_protocol: bool) -> Result<(), String> {
+    let Setup { agent, cwd, .. } = setup(agent)?;
     let log = protocol_log(log_protocol)?;
     let tap = log.as_ref().map(|(_, tap)| Arc::clone(tap));
-    let (agent, cwd) = setup(agent)?;
     let result = app::print::run(prompt, &agent, &cwd, tap);
     say_where(log);
     result

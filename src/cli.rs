@@ -10,28 +10,51 @@ yach, a terminal interface for coding agents
 Usage: yach [OPTIONS] [-- AGENT [ARGUMENTS]]
 
 AGENT is a program that speaks the Agent Client Protocol on stdin and stdout.
-The default is: goose acp
+Without one it is the agent of the configuration file, or else: goose acp
 
 Options:
   -p, --print PROMPT  Send one prompt, print the answer and exit. Everything the
                       agent asks permission for is refused, but it does not ask
                       for everything: that depends on its own configuration.
+  -a, --agent NAME    Run this agent from the configuration file.
   -r, --resume ID     Go on with a session. /sessions lists them inside of yach.
   --log-protocol      Write every message to and from the agent to a new file in
                       the state directory. It contains everything that is said.
   -h, --help          Print this help
   -V, --version       Print the version
 
+The configuration file is $XDG_CONFIG_HOME/yach/config.json, by default
+~/.config/yach/config.json. All of it can be left out:
+
+  {
+    \"agent\": \"goose\",
+    \"agents\": { \"goose\": [\"goose\", \"acp\"], \"other\": [\"other-agent\"] },
+    \"editor\": \"emacs\"
+  }
+
+The editor can be \"vi\" too.
+
 Files: the history of prompts and a log are in $XDG_STATE_HOME/yach, by default
 ~/.local/state/yach. Only you can read them.
 ";
+
+/// Which agent to run.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Agent {
+    /// The one that is configured.
+    #[default]
+    Default,
+    /// Another one that is configured.
+    Named(String),
+    Command(Vec<String>),
+}
 
 /// What the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Start the interface.
     Run {
-        agent: Option<Vec<String>>,
+        agent: Agent,
         /// The id of the session to go on with.
         resume: Option<String>,
         log_protocol: bool,
@@ -39,7 +62,7 @@ pub enum Action {
     /// Send one prompt and print the answer.
     Print {
         prompt: String,
-        agent: Option<Vec<String>>,
+        agent: Agent,
         log_protocol: bool,
     },
     /// Print [`HELP`].
@@ -64,7 +87,8 @@ impl std::error::Error for UsageError {}
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, UsageError> {
     let mut args = args.into_iter();
     let mut prompt = None;
-    let mut agent = None;
+    let mut agent = Agent::Default;
+    let mut agents = 0;
     let mut resume = None;
     let mut log_protocol = false;
     // The first of --help and --version wins.
@@ -83,13 +107,20 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, UsageEr
                 let id = id.filter(|id| !id.trim().is_empty());
                 resume = Some(id.ok_or_else(|| UsageError("--resume needs a session id".into()))?);
             }
+            Some("-a" | "--agent") => {
+                let name = args.next().map(utf8).transpose()?;
+                let name = name.ok_or_else(|| UsageError("--agent needs a name".into()))?;
+                agent = Agent::Named(name);
+                agents += 1;
+            }
             Some("--log-protocol") => log_protocol = true,
             Some("--") => {
                 let command = args.by_ref().map(utf8).collect::<Result<Vec<_>, _>>()?;
                 if command.is_empty() {
                     return Err(UsageError("no agent after --".into()));
                 }
-                agent = Some(command);
+                agent = Agent::Command(command);
+                agents += 1;
             }
             // Debug form: quoted, and control characters are escaped.
             _ => return Err(UsageError(format!("unknown argument {arg:?}"))),
@@ -97,6 +128,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, UsageEr
     }
     Ok(match (info, prompt) {
         (Some(info), _) => info,
+        _ if agents > 1 => return Err(UsageError("there can be only one agent".into())),
         (None, Some(_)) if resume.is_some() => {
             return Err(UsageError("--print cannot go on with a session".into()));
         }
@@ -135,12 +167,18 @@ mod tests {
                 log_protocol,
             })
         };
-        assert_eq!(parse_strs(&[]), run(None, None, false));
-        assert_eq!(parse_strs(&["-r", "a b"]), run(None, Some("a b"), false));
+        assert_eq!(parse_strs(&[]), run(Agent::Default, None, false));
+        assert_eq!(
+            parse_strs(&["-r", "a b"]),
+            run(Agent::Default, Some("a b"), false)
+        );
         assert_eq!(
             parse_strs(&["--log-protocol", "--resume", "x", "--", "y"]),
-            run(Some(vec!["y".into()]), Some("x"), true)
+            run(Agent::Command(vec!["y".into()]), Some("x"), true)
         );
+
+        let named = Agent::Named("x".into());
+        assert_eq!(parse_strs(&["-a", "x"]), run(named, None, false));
 
         for help in ["-h", "--help"] {
             assert_eq!(parse_strs(&[help]), Ok(Action::Help));
@@ -158,7 +196,9 @@ mod tests {
         let print = |prompt: &str, agent: Option<&[&str]>| {
             Ok(Action::Print {
                 prompt: prompt.into(),
-                agent: agent.map(|a| a.iter().map(|s| s.to_string()).collect()),
+                agent: agent.map_or(Agent::Default, |a| {
+                    Agent::Command(a.iter().map(|s| s.to_string()).collect())
+                }),
                 log_protocol: false,
             })
         };
@@ -168,7 +208,10 @@ mod tests {
             print("hi", Some(&["my agent", "--help", "--"]))
         );
         for bad in [
-            &["-r"][..],
+            &["-a"][..],
+            &["-a", "x", "--", "y"],
+            &["-a", "x", "-a", "y"],
+            &["-r"],
             &["-r", ""],
             &["-r", "x", "-p", "y"],
             &["-p"],

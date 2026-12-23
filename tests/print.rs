@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 fn yach(mode: &str, prompt: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_yach"));
+    // Never the configuration of the person who runs the tests.
+    command.env("XDG_CONFIG_HOME", "/nowhere");
     command.args(["--print", prompt, "--"]);
     command.args(common::fake_agent(mode));
     command
@@ -59,6 +61,7 @@ fn errors() {
         assert!(err.contains(expected), "{err}");
     }
     let mut missing = Command::new(env!("CARGO_BIN_EXE_yach"));
+    missing.env("XDG_CONFIG_HOME", "/nowhere");
     missing.args(["-p", "x", "--", "/no/such/agent"]);
     let out = missing.output().unwrap();
     assert_eq!(out.status.code(), Some(1));

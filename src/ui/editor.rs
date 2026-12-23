@@ -10,7 +10,13 @@ use std::path::Path;
 use std::rc::Rc;
 
 use sl_console::event::Key;
-use sl_liner::{DefaultEditorRules, Editor, Emacs, EmptyCompleter, History, KeyMap, Prompt};
+use sl_liner::{
+    Completer, DefaultEditorRules, Editor, Emacs, EmptyCompleter, Event, EventKind,
+    FilenameCompleter, History, KeyMap, Prompt, Vi,
+};
+
+use super::sanitize::SafeText;
+use crate::model::AgentCommand;
 
 /// Where the editor writes to.
 #[derive(Clone, Default)]
@@ -40,11 +46,63 @@ pub struct Parts {
     history: History,
     buffer: String,
     rules: DefaultEditorRules<sl_liner::DefaultWordDivideRule, sl_liner::DefaultNewlineRule>,
-    keymap: Emacs,
+    keymap: Box<dyn KeyMap>,
 }
 
-impl Default for Parts {
-    fn default() -> Self {
+/// Where the text before the cursor can go on.
+pub struct Completions<'a> {
+    /// Commands of yach, with the slash.
+    pub own: &'a [&'static str],
+    pub agent: &'a [AgentCommand],
+    /// For file names.
+    pub cwd: &'a Path,
+}
+
+struct Complete<'a> {
+    from: Completions<'a>,
+    /// The word is the first thing in the prompt.
+    is_first: bool,
+}
+
+impl Completer for Complete<'_> {
+    fn completions(&mut self, start: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        if self.is_first && start.starts_with('/') {
+            let agent = self.from.agent.iter().map(|c| format!("/{}", c.name));
+            let own = self.from.own.iter().map(|c| c.to_string());
+            found.extend(own.chain(agent).filter(|c| c.starts_with(start)));
+        }
+        if found.is_empty() {
+            // Such as /etc.
+            found = FilenameCompleter::new(Some(self.from.cwd)).completions(start);
+        }
+        // Names can have anything in them, and the editor draws what it gets.
+        found.retain(|name| SafeText::one_line(name).as_str() == name);
+        found
+    }
+
+    fn on_event(&mut self, event: Event<'_, '_>) {
+        if matches!(event.kind, EventKind::BeforeComplete) {
+            let cursor = event.editor.cursor();
+            let buffer = event.editor.current_buffer();
+            let before = buffer.range_graphemes(0, cursor).slice();
+            self.is_first = !before.contains(char::is_whitespace);
+        }
+    }
+}
+
+impl Parts {
+    /// With the keys of vi, or those of emacs.
+    pub fn new(vi: bool) -> Self {
+        let keymap: Box<dyn KeyMap> = if vi {
+            let mut vi = Vi::new();
+            // As wide as each other, so that the text does not move.
+            vi.set_insert_prompt_prefix(Some("i".into()));
+            vi.set_normal_prompt_prefix(Some("n".into()));
+            Box::new(vi)
+        } else {
+            Box::new(Emacs::new())
+        };
         let memory = Memory::default();
         Self {
             writer: memory.clone(),
@@ -52,12 +110,10 @@ impl Default for Parts {
             history: History::new(),
             buffer: String::new(),
             rules: DefaultEditorRules::default(),
-            keymap: Emacs::new(),
+            keymap,
         }
     }
-}
 
-impl Parts {
     /// Keep the prompts in this file too, and load those that are there. Only the
     /// user can read it.
     pub fn use_file(&mut self, path: &Path) -> io::Result<()> {
@@ -85,7 +141,7 @@ pub struct Drawing {
 /// The editor for one prompt.
 pub struct EditorBox<'a> {
     editor: Editor<'a>,
-    keymap: &'a mut Emacs,
+    keymap: &'a mut dyn KeyMap,
     memory: Memory,
 }
 
@@ -103,7 +159,7 @@ impl<'a> EditorBox<'a> {
         parts.keymap.init(&mut editor);
         Ok(Self {
             editor,
-            keymap: &mut parts.keymap,
+            keymap: parts.keymap.as_mut(),
             memory: parts.memory.clone(),
         })
     }
@@ -117,10 +173,12 @@ impl<'a> EditorBox<'a> {
     }
 
     /// Handle a key. True if the prompt is complete.
-    pub fn key(&mut self, key: Key) -> io::Result<bool> {
-        let done = self
-            .keymap
-            .handle_key(key, &mut self.editor, &mut EmptyCompleter::new());
+    pub fn key(&mut self, key: Key, completions: Completions<'_>) -> io::Result<bool> {
+        let mut complete = Complete {
+            from: completions,
+            is_first: false,
+        };
+        let done = self.keymap.handle_key(key, &mut self.editor, &mut complete);
         self.memory.take();
         done
     }
