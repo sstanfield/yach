@@ -6,7 +6,7 @@
 )]
 
 use std::io::{self, PipeReader};
-use std::os::fd::{IntoRawFd, RawFd};
+use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -155,13 +155,13 @@ unsafe fn errno() -> *mut libc::c_int {
 }
 
 /// Handle these signals from now on. Each one can be read from the returned pipe
-/// as a byte with its number. Call it once.
+/// as a byte with its number. Works once; after an error nothing is changed.
 ///
 /// Signals are not blocked: a child inherits that, and the agent would then
 /// ignore `SIGTERM`. A handler is reset in a child.
 pub fn catch_signals(signals: &[i32]) -> io::Result<PipeReader> {
     let (reader, writer) = io::pipe()?;
-    let fd = writer.into_raw_fd();
+    let fd = writer.as_raw_fd();
     // SAFETY: fd is the open pipe, F_GETFL and F_SETFL take and return flags.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
@@ -175,7 +175,7 @@ pub fn catch_signals(signals: &[i32]) -> io::Result<PipeReader> {
     {
         return Err(io::Error::other("signals are already handled"));
     }
-    for signal in signals {
+    for (index, signal) in signals.iter().enumerate() {
         // SAFETY: sigaction is plain data and all zeroes is valid. on_signal only
         // does what a signal handler may.
         unsafe {
@@ -184,10 +184,18 @@ pub fn catch_signals(signals: &[i32]) -> io::Result<PipeReader> {
             action.sa_flags = libc::SA_RESTART;
             libc::sigemptyset(&raw mut action.sa_mask);
             if libc::sigaction(*signal, &raw const action, std::ptr::null_mut()) == -1 {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                for signal in signals.iter().take(index) {
+                    libc::signal(*signal, libc::SIG_DFL);
+                }
+                // The pipe closes only after no handler is left to write to it.
+                SIGNAL_PIPE.store(-1, Ordering::Relaxed);
+                return Err(err);
             }
         }
     }
+    // The handler has it now, for as long as the process runs.
+    let _ = writer.into_raw_fd();
     Ok(reader)
 }
 
@@ -229,6 +237,15 @@ mod tests {
     #[test]
     fn signals_arrive_on_the_pipe() {
         // The only test that may call it, there is one pipe for the process.
+        // Nobody can handle SIGKILL. What was done before that is undone.
+        assert!(catch_signals(&[libc::SIGUSR1, libc::SIGKILL]).is_err());
+        assert_eq!(SIGNAL_PIPE.load(Ordering::Relaxed), -1);
+        // SAFETY: this only asks which handler there is.
+        unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGUSR1, std::ptr::null(), &raw mut now);
+            assert_eq!(now.sa_sigaction, libc::SIG_DFL);
+        }
         let mut pipe = catch_signals(&[libc::SIGUSR1]).unwrap();
         // SAFETY: the handler for it is installed.
         unsafe { libc::raise(libc::SIGUSR1) };

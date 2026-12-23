@@ -457,6 +457,16 @@ mod tests {
             (shell.kind, shell.locations),
             (Some(ToolKind::Execute), None)
         );
+        // Other arguments take its place, so no old change stays next to them.
+        let patch = tool(json!({"sessionUpdate": "tool_call", "toolCallId": "1",
+            "rawInput": {"path": "a.rs", "before": "a", "after": "b"}}));
+        assert_eq!(patch.edits.map(|e| e.len()), Some(1));
+        assert_eq!(patch.input, Some(vec![]));
+        let patch = tool(json!({"sessionUpdate": "tool_call", "toolCallId": "1",
+            "rawInput": {"path": "a.rs"}}));
+        assert_eq!(patch.edits, Some(vec![]));
+        let patch = tool(json!({"sessionUpdate": "tool_call", "toolCallId": "1"}));
+        assert_eq!((patch.edits, patch.input), (None, None));
         // Other extensions can have an edit that is something else.
         assert_eq!(call("edit", "calendar").kind, None);
     }

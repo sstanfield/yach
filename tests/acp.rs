@@ -28,10 +28,13 @@ fn text(event: AgentEvent) -> Option<String> {
 impl Agent {
     /// With a session that got this prompt. Room is how many events can wait.
     fn prompt(mode: &str, prompt: &str, room: usize) -> Self {
+        Self::run(&common::fake_agent(mode), prompt, room)
+    }
+
+    fn run(command: &[String], prompt: &str, room: usize) -> Self {
         let (sender, events) = mpsc::sync_channel(room);
         let sink = Box::new(move |event| drop(sender.send(event)));
-        let command = common::fake_agent(mode);
-        let backend = AcpBackend::start(&command, Path::new("/"), sink).unwrap();
+        let backend = AcpBackend::start(command, Path::new("/"), sink).unwrap();
         let mut agent = Self {
             backend: Box::new(backend),
             events,
@@ -86,6 +89,26 @@ fn bad_output_closes_the_connection() {
     let (message, _) = Agent::prompt("", "huge", 100).failure();
     assert!(message.contains("over 64 MiB"), "{message}");
     assert!(start.elapsed() < LIMIT);
+}
+
+/// Requirement A3: it still runs, but nobody will ever answer the prompt.
+#[test]
+fn an_agent_that_closes_its_input() {
+    let script = r#"
+        answer() {
+            read -r line; line=${line#*'"id":'}
+            echo "{\"jsonrpc\":\"2.0\",\"id\":${line%%[,\}]*},\"result\":$1}"
+        }
+        answer '{"protocolVersion":1}'
+        # Before the answer, so that the prompt comes later.
+        read -r line; exec 0<&-; line=${line#*'"id":'}
+        echo "{\"jsonrpc\":\"2.0\",\"id\":${line%%[,\}]*},\"result\":{\"sessionId\":\"s\"}}"
+        exec sleep 60"#;
+    let command = ["sh", "-c", script].map(str::to_string);
+    let start = Instant::now();
+    let (message, _) = Agent::run(&command, "hello", 100).failure();
+    assert!(message.contains("closed its input"), "{message}");
+    assert!(start.elapsed() < Duration::from_secs(10));
 }
 
 /// Requirement A4: a process in another group that ignores SIGTERM and holds a

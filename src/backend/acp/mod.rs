@@ -71,8 +71,8 @@ enum Control {
     Stop(Duration),
     /// The process has exited.
     Exited,
-    /// The agent closed its output.
-    OutputEnded,
+    /// The agent closed one of its pipes.
+    PipeEnded(&'static str),
     /// The agent is of no use any more.
     Fail(String),
 }
@@ -108,9 +108,14 @@ impl Shared {
         let Some(outgoing) = &self.outgoing else {
             return;
         };
-        if let Err(TrySendError::Full(_)) = outgoing.try_send(item) {
-            self.outgoing = None;
-            self.fail("the agent does not read its input".into());
+        match outgoing.try_send(item) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                self.outgoing = None;
+                self.fail("the agent does not read its input".into());
+            }
+            // The writer has told the supervisor why it ended.
+            Err(TrySendError::Disconnected(_)) => self.outgoing = None,
         }
     }
 
@@ -174,7 +179,14 @@ impl AcpBackend {
         });
         let writer_events = Arc::clone(&events);
         let writer_tap = tap.clone();
-        thread::spawn(move || write(stdin, &to_write, &writer_events, writer_tap.as_ref()));
+        let writer_control = control.clone();
+        thread::spawn(move || {
+            if write(stdin, &to_write, &writer_events, writer_tap.as_ref()).is_err() {
+                // Also without another message: the user waits for an answer to this one.
+                let why = "the agent closed its input";
+                let _ = writer_control.send(Control::PipeEnded(why));
+            }
+        });
         let (errors, held) = (Arc::clone(&last_errors), ended_tx.clone());
         let stderr_events = Arc::clone(&events);
         thread::spawn(move || {
@@ -184,7 +196,8 @@ impl AcpBackend {
         let reader = (Arc::clone(&shared), Arc::clone(&events), control.clone());
         thread::spawn(move || {
             read(stdout, &reader.0, &reader.1, tap.as_ref());
-            let _ = reader.2.send(Control::OutputEnded);
+            let why = "the agent closed its output";
+            let _ = reader.2.send(Control::PipeEnded(why));
             drop(ended_tx);
         });
         let supervisor = Supervisor {
@@ -246,21 +259,25 @@ impl Drop for AcpBackend {
 }
 
 /// The writer thread. It ends, and closes the agent's stdin, when the queue is
-/// closed and empty or the agent is gone.
-fn write(mut stdin: ChildStdin, to_write: &Receiver<Outgoing>, events: &Events, tap: Option<&Tap>) {
+/// closed and empty, or with an error when the agent does not take any more.
+fn write(
+    mut stdin: ChildStdin,
+    to_write: &Receiver<Outgoing>,
+    events: &Events,
+    tap: Option<&Tap>,
+) -> io::Result<()> {
     for item in to_write {
         match item {
             Outgoing::Line(line) => {
                 if let Some(tap) = tap {
                     tap(Way::ToAgent, &line);
                 }
-                if stdin.write_all(&line).is_err() {
-                    return;
-                }
+                stdin.write_all(&line)?;
             }
             Outgoing::Event(event) => events.send(event),
         }
     }
+    Ok(())
 }
 
 /// The reader thread.
@@ -364,13 +381,7 @@ impl Supervisor {
                 Ok(Control::Stop(grace)) => End::Asked(grace),
                 Ok(Control::Exited) => End::Exited,
                 Ok(Control::Fail(why)) => End::Failed(why),
-                // It normally exits right after this.
-                Ok(Control::OutputEnded) => match self.controls.recv_timeout(FAILED_GRACE) {
-                    Ok(Control::Stop(grace)) => End::Asked(grace),
-                    Ok(Control::Exited) => End::Exited,
-                    Ok(Control::Fail(why)) => End::Failed(why),
-                    _ => End::Failed("the agent closed its output".into()),
-                },
+                Ok(Control::PipeEnded(why)) => self.after_pipe(why),
                 Err(RecvTimeoutError::Timeout) => {
                     if lock(&self.shared).connection.is_ready() {
                         starting = false;
@@ -380,6 +391,22 @@ impl Supervisor {
                     End::Failed(format!("the agent did not answer within {seconds} seconds"))
                 }
                 Err(RecvTimeoutError::Disconnected) => End::Asked(FAILED_GRACE),
+            };
+        }
+    }
+
+    /// It normally exits right after it closed a pipe, and how it did says more.
+    fn after_pipe(&self, why: &str) -> End {
+        let deadline = Instant::now() + FAILED_GRACE;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            return match self.controls.recv_timeout(left) {
+                Ok(Control::Stop(grace)) => End::Asked(grace),
+                Ok(Control::Exited) => End::Exited,
+                Ok(Control::Fail(why)) => End::Failed(why),
+                // Both of them, if it is about to exit.
+                Ok(Control::PipeEnded(_)) => continue,
+                Err(_) => End::Failed(why.into()),
             };
         }
     }

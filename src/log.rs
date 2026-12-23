@@ -55,7 +55,10 @@ impl Log {
         );
         self.written += line.len() as u64;
         // One write, other yachs may write to the same file.
-        if self.written > MAX_LOG || file.write_all(line.as_bytes()).is_err() {
+        if self.written > MAX_LOG {
+            let _ = file.write_all(b"The log of this run is full, nothing more is written.\n");
+            self.file = None;
+        } else if file.write_all(line.as_bytes()).is_err() {
             self.file = None;
         }
     }
@@ -189,7 +192,9 @@ mod tests {
         }
         drop(log);
         let size = || fs::metadata(dir.join("log")).unwrap().len();
-        assert!(size() <= MAX_LOG);
+        assert!(size() <= MAX_LOG + 100);
+        let text = fs::read_to_string(dir.join("log")).unwrap();
+        assert!(text.ends_with("nothing more is written.\n"), "it says so");
         fs::write(dir.join("log"), vec![b'x'; MAX_LOG as usize + 1]).unwrap();
         Log::open(&dir).unwrap().line("new");
         assert!(size() < 100);

@@ -104,7 +104,8 @@ pub enum LineEnd {
     /// The end. The buffer has what came after the last newline.
     Eof,
     /// The line is longer than allowed, the buffer has its start. The next call
-    /// goes on with the rest.
+    /// returns the rest of the same line, as if it were another one. That is fine for
+    /// text, but a message is lost and what follows is none: give up then.
     TooLong,
 }
 

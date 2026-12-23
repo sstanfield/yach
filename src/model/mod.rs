@@ -215,7 +215,8 @@ pub struct ToolPatch {
     /// The arguments: names, and values as text.
     pub input: Option<Vec<(String, String)>>,
     /// What the arguments say that will change, when they are an edit. Those
-    /// arguments are not in the input.
+    /// arguments are not in the input. Input and edits come together: when there is
+    /// other input, an empty list takes the place of an old edit.
     pub edits: Option<Vec<Diff>>,
 }
 
