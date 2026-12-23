@@ -18,6 +18,10 @@ pub enum Own {
     Option(&'static str, Option<String>),
     /// Choose from all options of the agent.
     Options,
+    /// Choose a field of the status line.
+    Status,
+    /// Show thoughts or not, or the other way round.
+    Thinking(Option<bool>),
     Copy {
         code: bool,
     },
@@ -35,7 +39,13 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("/mode [NAME]", "change how the agent asks for permission"),
     ("/model [NAME]", "change the model"),
+    ("/effort [NAME]", "change how much the model thinks"),
+    (
+        "/thinking [on|off]",
+        "show the thoughts of the model or not",
+    ),
     ("/options", "change any setting the agent has"),
+    ("/status", "show all of the status line, and use it"),
     (
         "/copy [code]",
         "copy the last answer, or the last code block",
@@ -54,8 +64,8 @@ Enter sends, Ctrl-J is a new line, Up and Down go through old prompts
 Tab completes commands and file names
 Ctrl-C stops the agent, clears the prompt, or quits when pressed twice
 Ctrl-O folds, copies and selects with the keyboard
-PageUp, PageDown, Ctrl-Home, Ctrl-End or the wheel scroll
-F2 gives the mouse to the terminal and takes it back, Ctrl-L draws again";
+PageUp, PageDown, Ctrl-Home, Ctrl-End or the wheel scroll, Ctrl-L draws again
+A click on the status line shows more or changes a setting, as /status does";
 
 /// Our command in this prompt. `None` if it is for the agent: also with a space in
 /// front, for a command of the agent with the same name. The error is for the user.
@@ -76,9 +86,17 @@ pub fn parse(prompt: &str) -> Option<Result<Own, String>> {
         "quit" => alone(Own::Quit),
         "new" => alone(Own::New),
         "options" => alone(Own::Options),
+        "status" => alone(Own::Status),
         "restart" => alone(Own::Restart),
         "mode" => Ok(Own::Option("mode", text)),
         "model" => Ok(Own::Option("model", text)),
+        "effort" => Ok(Own::Option("thought_level", text)),
+        "thinking" => match rest {
+            "" => Ok(Own::Thinking(None)),
+            "on" => Ok(Own::Thinking(Some(true))),
+            "off" => Ok(Own::Thinking(Some(false))),
+            _ => Err("use /thinking on or /thinking off".into()),
+        },
         "save" => Ok(Own::Save(text)),
         "find" => text.map(Own::Find).ok_or("use /find TEXT".into()),
         "sessions" => match rest {
@@ -140,7 +158,13 @@ mod tests {
         assert_eq!(parse("/save a b.md"), Some(Ok(save)));
         let find = Own::Find("a  b".into());
         assert_eq!(parse("/find  a  b "), Some(Ok(find)));
-        for wrong in ["/find", "/quit now", "/copy x", "/sessions x"] {
+        for wrong in [
+            "/find",
+            "/quit now",
+            "/copy x",
+            "/sessions x",
+            "/thinking x",
+        ] {
             assert!(matches!(parse(wrong), Some(Err(_))), "{wrong}");
         }
         for theirs in [

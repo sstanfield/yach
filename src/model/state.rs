@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::{
-    AgentCommand, AgentEvent, AgentInfo, CloseReason, Command, Diff, Features, Location, MessageId,
-    PermissionAsk, PermissionId, PlanEntry, Request, Role, SessionId, SessionOption, StopReason,
-    ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState, Usage,
+    AgentCommand, AgentEvent, AgentInfo, CloseReason, Command, Cost, Diff, Features, Location,
+    MessageId, PermissionAsk, PermissionId, PlanEntry, Request, Role, SessionId, SessionOption,
+    StopReason, Tokens, ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState, Usage,
 };
 
 /// The most text a block keeps.
@@ -38,6 +38,24 @@ pub enum Kind {
     Tool(Tool),
     Plan(Vec<PlanEntry>),
     Notice(Level),
+    /// The end of a turn.
+    Ended(Ended),
+}
+
+/// What a turn took.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ended {
+    pub time: Duration,
+    /// How many tools ran.
+    pub tools: usize,
+    pub tokens: Option<Tokens>,
+    /// What the session costs more than before.
+    pub cost: Option<Cost>,
+    /// The context before the turn.
+    pub before: Option<u64>,
+    /// The context now.
+    pub used: Option<u64>,
+    pub size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +159,10 @@ pub struct Turn {
     pub cancelling: Option<Instant>,
     /// The user was told that it does not stop.
     told: bool,
+    tools: usize,
+    tokens: Option<Tokens>,
+    /// The usage when it started.
+    before: Usage,
 }
 
 /// A session to start.
@@ -204,6 +226,8 @@ pub struct State {
     tools: HashMap<ToolId, usize>,
     /// The plan of this turn.
     plan: Option<usize>,
+    /// The end of the last turn, and the usage before that turn.
+    ended: Option<(usize, Usage)>,
 }
 
 impl State {
@@ -232,6 +256,7 @@ impl State {
             lines: 0,
             tools: HashMap::new(),
             plan: None,
+            ended: None,
         }
     }
 
@@ -400,6 +425,7 @@ impl State {
         self.options = new.options;
         self.commands = new.commands;
         self.plan = None;
+        self.ended = None;
         self.tools.clear();
         if keep {
             // It has the history already.
@@ -442,6 +468,9 @@ impl State {
             started: now,
             cancelling: None,
             told: false,
+            tools: 0,
+            tokens: None,
+            before: self.usage.clone(),
         });
         Some(Command::Prompt { session, text })
     }
@@ -528,6 +557,12 @@ impl State {
                 // The cost may come less often.
                 let cost = usage.cost.or(self.usage.cost.take());
                 self.usage = Usage { cost, ..usage };
+                self.update_ended();
+            }
+            AgentEvent::Tokens { tokens, .. } => {
+                if let Some(turn) = &mut self.turn {
+                    turn.tokens = Some(tokens);
+                }
             }
             AgentEvent::Title { title, .. } => self.title = title,
             AgentEvent::Failed { request, message } => {
@@ -564,7 +599,7 @@ impl State {
     }
 
     fn turn_ended(&mut self, reason: &StopReason, now: Instant) {
-        self.turn = None;
+        let turn = self.turn.take();
         self.asks.clear();
         self.interrupt_tools(now);
         match reason {
@@ -580,6 +615,52 @@ impl State {
             StopReason::Other(why) => self.notice(Level::Info, &format!("stopped: {why}")),
             StopReason::Error(why) => self.notice(Level::Error, why),
         }
+        let Some(turn) = turn else {
+            return;
+        };
+        // Some agents only count the last request to the model. Then the total is the
+        // size of the context, and that is not what a turn with tools used. They also
+        // send the numbers of the turn before when there are no new ones.
+        let is_context = |t: &Tokens| Some(t.total) == self.usage.used;
+        let is_old = turn.before.used == self.usage.used;
+        let is_sum = |t: &Tokens| !is_context(t) || (turn.tools == 0 && !is_old);
+        let ended = Ended {
+            time: now.saturating_duration_since(turn.started),
+            tools: turn.tools,
+            tokens: turn.tokens.filter(is_sum),
+            cost: None,
+            before: None,
+            used: None,
+            size: None,
+        };
+        let at = self.push(Kind::Ended(ended), "");
+        self.ended = Some((at, turn.before));
+        self.update_ended();
+    }
+
+    /// Agents also send the usage after the end of a turn.
+    fn update_ended(&mut self) {
+        let Some((at, before)) = self.ended.as_ref().filter(|_| self.turn.is_none()) else {
+            return;
+        };
+        let Some(block) = self.blocks.get_mut(*at) else {
+            return;
+        };
+        let Kind::Ended(ended) = &mut block.kind else {
+            return;
+        };
+        let spent = before.cost.as_ref().map_or(0.0, |c| c.amount);
+        ended.cost = self.usage.cost.as_ref().and_then(|cost| {
+            let amount = cost.amount - spent;
+            (amount > 0.0).then(|| Cost {
+                amount,
+                currency: cost.currency.clone(),
+            })
+        });
+        ended.before = before.used;
+        ended.used = self.usage.used;
+        ended.size = self.usage.size;
+        block.revision += 1;
     }
 
     /// Tools that did not end never will.
@@ -636,6 +717,9 @@ impl State {
                     started: (!self.replay).then_some(now),
                     ended: None,
                 };
+                if let Some(turn) = &mut self.turn {
+                    turn.tools += 1;
+                }
                 let at = self.push(Kind::Tool(tool), "");
                 self.tools.insert(id, at);
                 at
@@ -1059,5 +1143,89 @@ mod tests {
         assert!(block.text().starts_with("start漢") && block.text().ends_with("字\nend"));
         assert_eq!(block.text().matches("left out]").count(), 1);
         assert!(block.revision() > 0);
+    }
+    fn usage(state: &mut State, used: u64, cost: Option<f64>, now: Instant) {
+        let session = state.session.clone().unwrap();
+        let cost = cost.map(|amount| Cost {
+            amount,
+            currency: "USD".into(),
+        });
+        let usage = Usage {
+            used: Some(used),
+            size: Some(1000),
+            cost,
+        };
+        state.apply(AgentEvent::Usage { session, usage }, now);
+    }
+
+    /// Run a turn that takes two seconds, and return what is said about it.
+    fn turn(state: &mut State, tools: usize, used: u64, total: u64) -> Ended {
+        let now = Instant::now();
+        let session = state.session.clone().unwrap();
+        state.queue.push_back("x".into());
+        state.next_prompt(now).unwrap();
+        for n in 0..tools {
+            let id = ToolId(format!("{}-{n}", state.turns));
+            let event = |patch| AgentEvent::Tool {
+                session: session.clone(),
+                id: id.clone(),
+                patch,
+            };
+            // More about the same one does not count again.
+            state.apply(event(ToolPatch::default()), now);
+            state.apply(event(ToolPatch::default()), now);
+        }
+        usage(state, used, None, now);
+        let tokens = Tokens { total, written: 5 };
+        state.apply(
+            AgentEvent::Tokens {
+                session: session.clone(),
+                tokens,
+            },
+            now,
+        );
+        let end = AgentEvent::Turn {
+            session,
+            state: TurnState::Idle(StopReason::Done),
+        };
+        state.apply(end, now + Duration::from_secs(2));
+        last_end(state)
+    }
+
+    fn last_end(state: &State) -> Ended {
+        match &state.blocks.last().unwrap().kind {
+            Kind::Ended(ended) => ended.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_turn_says_what_it_took() {
+        let mut state = state();
+        let end = turn(&mut state, 2, 100, 250);
+        assert_eq!((end.time, end.tools), (Duration::from_secs(2), 2));
+        assert_eq!(end.tokens.map(|t| t.total), Some(250));
+        assert_eq!((end.before, end.used), (None, Some(100)));
+        // The usage can come after the end, also with a cost.
+        usage(&mut state, 120, Some(0.5), Instant::now());
+        let end = last_end(&state);
+        assert_eq!(end.used, Some(120));
+        assert_eq!(end.cost.map(|c| c.amount), Some(0.5));
+        // Only what this turn added.
+        turn(&mut state, 0, 150, 150);
+        usage(&mut state, 150, Some(0.75), Instant::now());
+        let end = last_end(&state);
+        assert_eq!(end.before, Some(120));
+        assert_eq!(end.cost.map(|c| c.amount), Some(0.25));
+    }
+
+    /// As goose does it: the total is that of the last request.
+    #[test]
+    fn a_context_is_not_what_a_turn_used() {
+        let mut state = state();
+        assert!(turn(&mut state, 0, 100, 100).tokens.is_some());
+        assert_eq!(turn(&mut state, 1, 200, 200).tokens, None);
+        // The numbers of the turn before.
+        assert_eq!(turn(&mut state, 0, 200, 200).tokens, None);
     }
 }

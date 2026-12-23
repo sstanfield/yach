@@ -270,6 +270,22 @@ fn settings() {
     t.wait_for("there is no mode nonsense");
     t.prompt("/model");
     t.wait_for("no model to change");
+    t.prompt("/effort high");
+    t.wait_for("│ effort high");
+    t.prompt("/effort x");
+    t.wait_for("there is no effort x, /effort shows all");
+    // With the mouse.
+    let click = |name: &str| {
+        let screen = t.wait_for(name);
+        let last = screen.lines().last().unwrap().to_string();
+        let column = last[..last.find(name).unwrap()].chars().count();
+        t.click((column, 29));
+    };
+    click("effort high");
+    let screen = t.wait_for("Slow");
+    let row = screen.lines().position(|r| r.contains("Quick")).unwrap();
+    t.click((3, row));
+    t.wait_for("│ effort low");
 }
 
 /// A question is more important than a list, and the list comes back.
@@ -294,6 +310,26 @@ fn a_question_while_choosing() {
     t.wait_for("stop it first");
     t.keys(&["C-c"]);
     t.wait_for("idle");
+}
+
+/// A click on the status line cannot put a list behind a question, where it would
+/// take the next keys.
+#[test]
+fn a_click_during_a_question() {
+    skip_without_tmux!();
+    let t = start("", "options");
+    t.prompt("ask");
+    let screen = t.wait_for("Allow this?");
+    let last = screen.lines().last().unwrap().to_string();
+    let mode = last[..last.find("│ ask").unwrap()].chars().count() + 2;
+    t.click((mode, 29));
+    t.keys(&["C-c"]);
+    t.wait_for("cancelled");
+    let screen = t.settled();
+    assert!(!screen.contains("Never ask"), "{screen}");
+    t.click((mode - 2, 29));
+    t.prompt("/mode");
+    t.wait_for("Never ask");
 }
 
 #[test]

@@ -44,7 +44,7 @@ Contents: [Goals](#1-goals) · [Decisions](#2-decisions) ·
 | D6 | Do not offer ACP's client file system or terminal methods. | They are optional in v1 and removed in v2. goose runs its own tools. |
 | D7 | One package with a library and a binary. Module boundaries are checked by a test. | Workspaces add ceremony this size does not need. |
 | D8 | Edition 2024, `rust-version = "1.97"`. | Matches sl-liner and sl-console, and is just inside the six month window. |
-| D9 | Capture the mouse from the start. | Wheel, click to expand and drag to select are expected in a full-screen program. A key gives the mouse back to the terminal. |
+| D9 | Capture the mouse from the start. | Wheel, click to expand and drag to select are expected in a full-screen program. Shift (Option in iTerm2, Fn in Terminal.app) gives the mouse back to the terminal, so yach has no key for it. |
 | D10 | Use modern terminal features when present, and need none of them. | It should be excellent in patter and pitter, and still work in a plain terminal or over ssh. |
 
 ## 3. Architecture
@@ -229,6 +229,7 @@ ACP v2 becomes a second decoder beside v1, picked after `initialize`.
 │   41 +    if i + 1 < len {                                   │
 │ ◐ shell  cargo test                                 12s      │ running
 │                                             ↓ 14 new lines   │ when scrolled up
+│ ──────────────────────────────────────────────────────────── │ if there is room
 │ > next prompt, editable while the agent works▏               │ sl-liner editor
 │ ◐ working 12s │ agents 1 │ tasks 1 │ ctx 41% │ auto │ ~/yach │ status
 └──────────────────────────────────────────────────────────────┘
@@ -237,11 +238,16 @@ ACP v2 becomes a second decoder beside v1, picked after `initialize`.
 ### Transcript
 
 The transcript is a list of blocks: prompt, answer, thought, tool call, plan,
-notice. `model` holds the full content of each. The UI keeps only how a block is
+notice, end of a turn. `model` holds the full content of each. The UI keeps only how a block is
 shown: folded or not, and its wrapped lines for the current width.
 
 - Tool calls and thoughts start folded to one line with a count of hidden lines.
   Failed tools and everything else start open.
+- `/thinking off`, or `"thinking": false` in the configuration, hides thoughts: on the
+  screen, for `/find`, for the keys and in what is copied. `/save` still writes them.
+  This is only about what yach shows; how much the model thinks is `/effort`.
+- A line separates the transcript from the prompt, a list or a question. It is left out
+  when fewer than 4 rows are above the prompt.
 - Folding is remembered when a block changes or the window is resized.
 - The view follows new output while it is at the bottom. Once the user scrolls
   up it stays on the same text, whatever arrives or folds, and shows how much is
@@ -253,6 +259,23 @@ shown: folded or not, and its wrapped lines for the current width.
   "edit".
 - A block's stored output is capped at 1 MiB. The middle is dropped, and the
   block says so.
+
+### The end of a turn
+
+After each turn one dim line says what it took:
+
+    12s · 2 tools · 9.9k tokens (9.7k in, 180 out) · 0.02 USD · context 5.1k of 128k (3%), +1.2k
+
+What the agent does not tell is left out. Input counts what came from a cache, output
+counts thoughts. Usage updates after the end still count. A loaded session has no such
+lines, since agents do not store the numbers. Browsing with the keyboard skips them.
+
+ACP does not say whether the tokens in the answer to a prompt are those of all
+requests to the model. opencode 2.5.1 adds them up; goose 1.64.0 sends the last
+request, and after some cancelled turns the numbers of the turn before. Such a total is
+the size of the context, so yach leaves the tokens out when the total equals the
+context and either tools ran or the context did not change. The context with its growth
+is still there.
 
 ### Markdown
 
@@ -328,6 +351,7 @@ restored, and the slowest frame took 3 ms. Rules that came out of the tests:
 | Double, triple click | Select a word, a line, and copy it |
 | Click in the editor | Move the cursor |
 | Click "new lines" | Jump to the bottom |
+| Click a field of the status line | Show more, or change a setting, see "Status line" |
 
 A click counts as a click only if the pointer has not moved to another cell, so
 folding and selecting do not fight.
@@ -335,10 +359,9 @@ folding and selecting do not fight.
 **Selection** is of the text, not the screen. Wrapped lines are joined, and fold
 marks, line numbers and padding are left out. It stays put while output streams.
 
-**Native selection.** A key (F2) turns mouse capture off so that the terminal or
-multiplexer selects as usual, and the status line says so. This matters because
-Shift+drag, the usual way around a program's mouse capture, belongs to pitter.
-yach never relies on Shift with the mouse.
+**Native selection.** Shift+drag, or whatever the terminal uses, selects without yach.
+In pitter it is pitter that selects then. So yach never uses Shift with the mouse. There
+was a key, F2, to turn mouse capture off; nobody needed it, and it was removed.
 
 ### Clipboard
 
@@ -386,7 +409,6 @@ each screen.
 | PageUp, PageDown | Scroll |
 | Ctrl-Home, Ctrl-End | Top, bottom |
 | Ctrl-O | Browse the transcript, see below |
-| F2 | Mouse capture on or off |
 | Ctrl-L | Redraw |
 | Tab | Complete slash commands and file names. Names with control characters are not offered. |
 
@@ -418,7 +440,10 @@ with `i` or `n`, for insert and normal mode.
 | `/new` | An empty session |
 | `/sessions [all]` | Go back to a session of this directory, or of any |
 | `/mode [name]`, `/model [name]` | Change it, from a list without a name |
+| `/effort [name]` | Change how much the model thinks, if the agent has an option of ACP's category `thought_level` |
+| `/thinking [on\|off]` | Show thoughts or hide them; without a word the other way round |
 | `/options` | Change any setting the agent has |
+| `/status` | The status line as a list with whole values. Choosing one does what a click does. |
 | `/copy [code]` | Copy the last answer, or the last code block |
 | `/save [file]` | Write the whole transcript as Markdown, unfolded, with mode 0600. Asks before it overwrites a file. |
 | `/restart` | Stop the agent, start another one and load the session |
@@ -453,12 +478,13 @@ optional, and so is each key:
 {
   "agent": "goose",
   "agents": { "goose": ["goose", "acp"], "opencode": ["opencode", "acp"] },
-  "editor": "emacs"
+  "editor": "emacs",
+  "thinking": true
 }
 ```
 
 `agent` is the one to run without `--agent NAME` or `-- COMMAND`. `editor` can be
-`vi`. goose is known without a file. A key that is not known, there twice or of the
+`vi`. `thinking` is whether thoughts are shown at the start. goose is known without a file. A key that is not known, there twice or of the
 wrong type is an error with the file, line and key, and yach does not start: a typo
 that is ignored is hard to find. `serde_json` does not say where a key is, so
 `config.rs` looks for the lines itself.
@@ -471,6 +497,7 @@ In `$XDG_STATE_HOME/yach`, by default `~/.local/state/yach`, a directory with mo
 - `history`: the prompts, written by sl-liner.
 - `log`: starts, ends, errors, what the agent wrote to stderr and what it sent that
   we do not know. No messages. Put aside as `log.old` over 4 MiB.
+  One run writes no more than that, and its last line says so.
 - `protocol-*.jsonl`: every message, only with `--log-protocol`. The form is that of
   `tests/fixtures`.
 - `transcript-*.md`: what was not saved when a signal or a panic ended yach.
@@ -485,20 +512,23 @@ the state directory and its path is printed. Nothing is printed if nothing was s
 
 ### Status line
 
-| Field | Meaning |
-|---|---|
-| state | `starting`, `no session`, `idle`, `working`, `needs approval`, `cancelling` or `disconnected`, with time spent |
-| agents | 1 if the main turn is running, plus child sessions reported as running |
-| tasks | tool calls that are pending or in progress, in all sessions |
-| queued | prompts waiting to be sent |
-| plan | finished/total steps, when the agent sends a plan |
-| ctx, cost | from the agent's usage updates |
-| mode, model | current values |
-| directory | session directory |
-| message | "copied 214 characters", "mouse off" and the like, for a few seconds |
+| Field | Meaning | A click |
+|---|---|---|
+| state | `starting`, `no session`, `idle`, `working`, `needs approval`, `cancelling` or `disconnected`, with time spent | |
+| agents | 1 if the main turn is running, plus child sessions reported as running | |
+| tasks | tool calls that are pending or in progress, in all sessions | goes to the last one |
+| queued | prompts waiting to be sent | |
+| plan | finished/total steps, when the agent sends a plan | goes to it |
+| ctx | how full the context is, from the agent's usage updates | shows or hides the numbers |
+| cost | of the session, from the same updates | |
+| mode, model, effort | current values; effort only if there is a choice | lists the choices |
+| directory | session directory | copies the whole path |
+| message | "copied 214 characters" and the like, for a few seconds | |
 
 Empty fields are hidden. On narrow terminals fields are dropped from the right;
-state is never dropped, and a message is cut off instead. `agents` counts only what the agent reports.
+state is never dropped, and a message is cut off instead. `/status` has them all.
+Fields that do nothing are dim. While a permission request waits only ctx can be
+clicked, so nothing comes between. `agents` counts only what the agent reports.
 
 ### Permission requests
 
@@ -595,7 +625,7 @@ Rules for adding a dependency are in `AGENTS.md`.
 | M1 | Copied text is exactly the source text: wrapped lines joined, no marks or padding, wide characters and combining marks whole. | unit tests; tmux test through OSC 52 |
 | M2 | Every mouse action has a keyboard equivalent. | review against the tables, one test each |
 | M3 | Mouse input that is split, flooded or malformed never types into the prompt. | pty test: 3,000 events in 100 byte chunks |
-| M4 | With mouse capture off, the terminal's own selection works, and capture stays off through redraws. | tmux flag test; by hand in patter and pitter |
+| M4 | Mouse capture stays on through redraws, and yach never uses Shift with the mouse, so that the terminal's own selection works with it. | tmux flag test; by hand in patter and pitter |
 | M5 | With no optional feature at all, every action still works. | tmux test with a terminal that answers no queries |
 | M6 | With the kitty flag on, shortcuts work with Caps Lock and Num Lock on. | input test |
 | M7 | `/save` and the exit summary contain nothing that was sanitized away on screen. | unit test |

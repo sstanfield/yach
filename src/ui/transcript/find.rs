@@ -107,6 +107,9 @@ impl Transcript {
         let mut out = Vec::new();
         let mut line = Vec::new();
         for block in 0..state.blocks.len() {
+            if !self.is_shown(state, block) {
+                continue;
+            }
             let is_tool = state
                 .blocks
                 .get(block)

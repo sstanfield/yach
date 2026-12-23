@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::model::{
     AgentCommand, AgentEvent, AgentInfo, Choice, Cost, Diff, Features, Location, MessageId,
     PermissionAsk, PermissionKind, PermissionOption, PlanEntry, PlanState, Role, SessionId,
-    SessionOption, SessionSummary, StopReason, ToolContent, ToolId, ToolKind, ToolPatch,
+    SessionOption, SessionSummary, StopReason, Tokens, ToolContent, ToolId, ToolKind, ToolPatch,
     ToolStatus, Usage,
 };
 
@@ -104,6 +104,28 @@ pub fn stop_reason(result: &Value) -> StopReason {
         Some(other) => StopReason::Other(other.to_string()),
         None => StopReason::Other("no reason given".into()),
     }
+}
+
+/// The tokens of a turn, in the answer to its prompt.
+pub fn tokens(result: &Value) -> Option<Tokens> {
+    let usage = result.get("usage")?;
+    let get = |key| number(usage, key).unwrap_or(0);
+    let (output, thoughts) = (get("outputTokens"), get("thoughtTokens"));
+    let read = [
+        get("inputTokens"),
+        get("cachedReadTokens"),
+        get("cachedWriteTokens"),
+    ];
+    let read = read.into_iter().fold(0, u64::saturating_add);
+    let all = read.saturating_add(output).saturating_add(thoughts);
+    let total = number(usage, "totalTokens").unwrap_or(all);
+    // Some count the thoughts as output too. Then the sum is too large.
+    let written = if all <= total {
+        output.saturating_add(thoughts)
+    } else {
+        output
+    };
+    (total > 0).then_some(Tokens { total, written })
 }
 
 /// The `configOptions` of a session, `None` if there are none.
@@ -534,6 +556,28 @@ mod tests {
                 text("")
             ]
         );
+    }
+
+    #[test]
+    fn tokens_of_a_turn() {
+        let of = |usage: Value| tokens(&json!({"usage": usage})).map(|t| (t.total, t.written));
+        // opencode 2.5.1 and goose 1.64.0.
+        let opencode = json!({"inputTokens": 841, "outputTokens": 37, "totalTokens": 9972,
+            "thoughtTokens": 143, "cachedReadTokens": 8951});
+        assert_eq!(of(opencode), Some((9972, 180)));
+        let goose = json!({"totalTokens": 6961, "inputTokens": 6931, "outputTokens": 30});
+        assert_eq!(of(goose), Some((6961, 30)));
+        let both = json!({"totalTokens": 15, "inputTokens": 5, "outputTokens": 10,
+            "thoughtTokens": 4});
+        assert_eq!(of(both), Some((15, 10)));
+        assert_eq!(
+            of(json!({"inputTokens": u64::MAX, "outputTokens": 1}))
+                .unwrap()
+                .1,
+            1
+        );
+        assert_eq!(of(json!("much")), None);
+        assert_eq!(tokens(&json!({})), None);
     }
 
     #[test]

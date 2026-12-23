@@ -19,10 +19,11 @@ use crate::model::{
 use crate::sys;
 use crate::ui::clipboard::Copy;
 use crate::ui::editor::{EditorBox, Parts};
+use crate::ui::numbers::duration;
 use crate::ui::picker::{Item, Picker};
 use crate::ui::sanitize::SafeText;
 use crate::ui::terminal::{self, Input, Terminal};
-use crate::ui::{Action, Ui, duration};
+use crate::ui::{Action, Field, Ui};
 
 mod commands;
 mod export;
@@ -59,6 +60,8 @@ pub struct Options {
     pub agent: Vec<String>,
     /// Edit with the keys of vi.
     pub vi: bool,
+    /// Do not show what the model thinks.
+    pub hide_thinking: bool,
 }
 
 /// What wakes the main thread.
@@ -119,6 +122,7 @@ pub fn run(start: Start, options: Options) -> Result<(), String> {
         quit: false,
         saved: None,
     };
+    app.ui.hide_thoughts(options.hide_thinking);
     app.ui.set_commands(commands::names());
     app.log.line("started");
     let started = Instant::now();
@@ -274,6 +278,7 @@ enum List {
     NoSessions,
     Options(Vec<SessionOption>),
     Choices(SessionOption),
+    Status(Vec<Field>),
     /// Whether to overwrite this file.
     Overwrite(PathBuf),
 }
@@ -449,17 +454,10 @@ impl App {
                     self.submit(command, now);
                 }
             }
-            Action::Picked(index) => self.picked(index, now),
+            Action::Picked(index) => self.picked(index, now)?,
+            Action::Choose(category) => self.option(category, None, now),
             Action::Restart => self.restart(now),
             Action::Copy(text) => self.copy(text, now)?,
-            Action::ToggleMouse => {
-                let on = !self.terminal.has_mouse();
-                self.terminal.set_mouse(on)?;
-                self.ui.set_mouse(on);
-                if on {
-                    self.ui.say("mouse on", now);
-                }
-            }
             Action::UseKitty => self.terminal.use_kitty()?,
             Action::Redraw => self.ui.redraw(),
             Action::Quit => self.quit = true,
@@ -506,6 +504,19 @@ impl App {
                     item(&option.name, current.map_or(&option.current, |c| &c.name))
                 });
                 self.show("Settings", items.collect(), 0, List::Options(options));
+            }
+            Own::Status => {
+                let fields = Ui::fields(&self.state);
+                let items = fields.iter().map(|(_, name, value)| item(name, value));
+                let items = items.collect();
+                let fields = fields.iter().map(|(field, ..)| *field).collect();
+                self.show("Status", items, 0, List::Status(fields));
+            }
+            Own::Thinking(show) => {
+                let hide = show.map_or(!self.ui.hides_thoughts(), |show| !show);
+                self.ui.hide_thoughts(hide);
+                let what = if hide { "hidden" } else { "shown" };
+                self.ui.say(format!("thoughts are {what}"), now);
             }
             Own::Copy { code } => {
                 let text = if code {
@@ -565,9 +576,14 @@ impl App {
 
     fn option(&mut self, category: &str, value: Option<String>, now: Instant) {
         let is_it = |o: &&SessionOption| o.category.as_deref() == Some(category);
+        // As the user knows it.
+        let name = match category {
+            "thought_level" => "effort",
+            category => category,
+        };
         let Some(option) = self.state.options.iter().find(is_it).cloned() else {
             self.ui
-                .say(format!("the agent has no {category} to change"), now);
+                .say(format!("the agent has no {name} to change"), now);
             return;
         };
         let Some(value) = value else {
@@ -581,7 +597,7 @@ impl App {
                 self.set_option(option.id, value, now);
             }
             None => {
-                let text = format!("there is no {category} {value}, /{category} shows all");
+                let text = format!("there is no {name} {value}, /{name} shows all");
                 self.ui.say(SafeText::one_line(&text).as_str(), now);
             }
         }
@@ -649,7 +665,7 @@ impl App {
     }
 
     /// The user chose something from the list.
-    fn picked(&mut self, index: usize, now: Instant) {
+    fn picked(&mut self, index: usize, now: Instant) -> io::Result<()> {
         match self.list.take() {
             Some(List::Sessions(sessions)) => {
                 if let Some(session) = sessions.into_iter().nth(index) {
@@ -671,8 +687,16 @@ impl App {
                     self.save(path, true, now);
                 }
             }
+            Some(List::Status(fields)) => {
+                let field = fields.get(index);
+                let action = field.and_then(|field| self.ui.use_field(*field, &self.state));
+                if let Some(action) = action {
+                    self.act(action, now)?;
+                }
+            }
             Some(List::NoSessions) | None => {}
         }
+        Ok(())
     }
 
     // ----- files and the clipboard -----

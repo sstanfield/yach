@@ -152,14 +152,16 @@ fn prompt(text: &str, input: &Receiver<Value>) -> Value {
 }
 
 /// The settings, for the modes that need them.
-fn options(mode: &str, current: &str) -> Value {
+fn options(mode: &str, current: &str, effort: &str) -> Value {
     if !["options", "forgets", "no-list"].contains(&mode) {
         return Value::Null;
     }
     let choice = |v: &str, what: &str| json!({"value": v, "name": v, "description": what});
     json!([{"id": "m", "name": "Mode", "category": "mode", "type": "select",
         "currentValue": current,
-        "options": [choice("ask", "Ask first"), choice("trust", "Never ask")]}])
+        "options": [choice("ask", "Ask first"), choice("trust", "Never ask")]},
+        {"id": "e", "name": "Effort", "category": "thought_level", "type": "select",
+        "currentValue": effort, "options": [choice("low", "Quick"), choice("high", "Slow")]}])
 }
 
 fn main() {
@@ -182,6 +184,7 @@ fn main() {
     });
     let mut sessions = 0;
     let mut mode_now = "ask".to_string();
+    let mut effort = "low".to_string();
     while let Ok(message) = input.recv() {
         let id = message["id"].clone();
         let params = &message["params"];
@@ -201,7 +204,7 @@ fn main() {
             "session/new" => {
                 sessions += 1;
                 mode_now = "ask".to_string();
-                json!({"sessionId": format!("s{sessions}"), "configOptions": options(&mode, &mode_now)})
+                json!({"sessionId": format!("s{sessions}"), "configOptions": options(&mode, &mode_now, &effort)})
             }
             "session/list" if mode == "no-list" => {
                 let error = json!({"code": -32603, "message": "the disk is gone"});
@@ -236,11 +239,17 @@ fn main() {
                     let params = json!({"sessionId": "stray", "update": update});
                     send(json!({"jsonrpc": "2.0", "method": "session/update", "params": params}));
                 }
-                json!({"configOptions": options(&mode, &mode_now)})
+                json!({"configOptions": options(&mode, &mode_now, &effort)})
             }
             "session/set_config_option" => {
-                mode_now = params["value"].as_str().unwrap().to_string();
-                json!({"configOptions": options(&mode, &mode_now)})
+                let is_effort = params["configId"] == "e";
+                let option = if is_effort {
+                    &mut effort
+                } else {
+                    &mut mode_now
+                };
+                *option = params["value"].as_str().unwrap().to_string();
+                json!({"configOptions": options(&mode, &mode_now, &effort)})
             }
             "session/prompt" => {
                 let text = params["prompt"][0]["text"].as_str().unwrap().to_string();

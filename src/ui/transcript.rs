@@ -10,12 +10,14 @@ use std::time::Instant;
 use super::diff::{self, Mark};
 use super::line::{Color, Line, Look, Style};
 use super::markdown::{Markdown, Marks};
+use super::numbers::{duration, summary};
 use super::sanitize::SafeText;
 use super::text::{self, Layout, Margin, Row, Wrap};
 use crate::model::state::{Block, Kind, Level, State, Tool, ToolState};
 use crate::model::{Diff, PlanState, ToolContent};
 
 pub mod find;
+use find::Step;
 
 /// Columns left of the text.
 const GUTTER: usize = 2;
@@ -260,6 +262,10 @@ fn compose(block: &Block, text: &mut String, marks: &mut Marks) {
                 line(&format!("{mark} {entry}"), style);
             }
         }
+        Kind::Ended(ended) => {
+            let text = summary(ended);
+            line(SafeText::one_line(&text).as_str(), Style::DIM);
+        }
         Kind::Prompt => marks.style(0, Style::BOLD),
         Kind::Notice(Level::Error) => marks.style(0, Style::color(Color::Red)),
         Kind::Notice(Level::Info) => marks.style(0, Style::color(Color::Yellow)),
@@ -338,6 +344,7 @@ pub struct Transcript {
     bodies: HashMap<usize, Body>,
     /// Blocks that are folded or not because the user said so.
     folds: HashMap<usize, bool>,
+    hides_thoughts: bool,
     anchor: Anchor,
     /// The end was on the screen: new text keeps it there.
     end_seen: bool,
@@ -360,6 +367,7 @@ impl Transcript {
             look,
             bodies: HashMap::new(),
             folds: HashMap::new(),
+            hides_thoughts: false,
             anchor: Anchor::End,
             end_seen: true,
             hold: false,
@@ -371,6 +379,27 @@ impl Transcript {
     }
 
     // ----- blocks -----
+
+    pub fn hide_thoughts(&mut self, hide: bool) {
+        self.hides_thoughts = hide;
+        self.selection = None;
+    }
+
+    fn is_shown(&self, state: &State, block: usize) -> bool {
+        let content = state.blocks.get(block);
+        content.is_some_and(|b| !(self.hides_thoughts && b.kind == Kind::Thought))
+    }
+
+    /// The first block to stop at with the keyboard: above this one, or from this one
+    /// on down. The end of a turn has nothing to fold or copy.
+    pub fn stop(&self, state: &State, from: usize, step: Step) -> Option<usize> {
+        let is_end = |block: usize| matches!(state.blocks.get(block), Some(b) if matches!(b.kind, Kind::Ended(_)));
+        let is_stop = |block: &usize| self.is_shown(state, *block) && !is_end(*block);
+        match step {
+            Step::Down => (from..state.blocks.len()).find(is_stop),
+            Step::Up | Step::Last => (0..from).rev().find(is_stop),
+        }
+    }
 
     pub fn is_folded(&self, state: &State, block: usize) -> bool {
         let Some(content) = state.blocks.get(block) else {
@@ -399,13 +428,14 @@ impl Transcript {
             return (false, false, 0);
         };
         let is_tool = |b: &Block| matches!(b.kind, Kind::Tool(_) | Kind::Thought);
-        let above = block
-            .checked_sub(1)
-            .and_then(|above| state.blocks.get(above));
+        if !self.is_shown(state, block) {
+            return (false, false, 0);
+        }
+        let above = (0..block).rev().find(|above| self.is_shown(state, *above));
         // Folded ones stay together.
         let space = above.is_some_and(|above| {
-            let together = is_tool(above) && is_tool(content);
-            !together || !self.is_folded(state, block) || !self.is_folded(state, block - 1)
+            let together = is_tool(content) && state.blocks.get(above).is_some_and(is_tool);
+            !together || !self.is_folded(state, block) || !self.is_folded(state, above)
         });
         let header = header(content).is_some();
         let body = if self.is_folded(state, block) {
@@ -775,7 +805,7 @@ impl Transcript {
             let time = tool.started.map(|t| end.saturating_duration_since(t));
             let time = time.filter(|t| t.as_millis() >= 100);
             if let Some(time) = time.filter(|_| tool.state != ToolState::Pending) {
-                parts.push(super::duration(time, tool.ended.is_some()));
+                parts.push(duration(time, tool.ended.is_some()));
             }
         }
         if folded {
@@ -958,6 +988,9 @@ impl Transcript {
         let Selection { start, end, .. } = self.selection.filter(|s| s.start < s.end)?;
         let mut out = String::new();
         for block in start.block..=end.block {
+            if !self.is_shown(state, block) {
+                continue;
+            }
             let (space, _, _) = self.parts(state, block);
             let folded = self.is_folded(state, block);
             let title = state.blocks.get(block).and_then(header);

@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 use sl_console::event::{Event, Key, KeyCode, KeyMod, MouseButton, MouseEvent};
 
 use crate::model::PermissionAnswer;
-use crate::model::state::{Activity, State};
+use crate::model::state::{Activity, Kind, State, ToolState};
 
 pub mod clipboard;
 pub mod diff;
 pub mod editor;
 mod line;
 mod markdown;
+pub mod numbers;
 mod permission;
 pub mod picker;
 pub mod sanitize;
@@ -26,6 +27,8 @@ use editor::{Completions, Drawing, EditorBox};
 use line::{Line, Look, Style};
 use permission::Panel;
 use picker::Picker;
+pub use status::Field;
+use status::Places;
 use terminal::{Input, Item};
 use transcript::find::{Found, Step};
 use transcript::{Hit, Transcript, Unit};
@@ -53,17 +56,6 @@ const FIND_HINT: &str = "n up, N down, Enter fold, y copy, Esc back";
 const PICK_HINT: &str = "Up/Down and Enter choose, Esc goes back";
 const CARET_HINT: &str = "arrows move, Space marks the start, Enter copies, Esc back";
 
-/// A time for people. Tenths only for what does not change any more.
-pub fn duration(time: Duration, tenths: bool) -> String {
-    let seconds = time.as_secs();
-    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
-        (0, 0, s) if tenths && s < 10 => format!("{:.1}s", time.as_secs_f64()),
-        (0, 0, s) => format!("{s}s"),
-        (0, m, s) => format!("{m}m{s:02}s"),
-        (h, m, _) => format!("{h}h{m:02}m"),
-    }
-}
-
 /// What the user wants, for the event loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -79,8 +71,8 @@ pub enum Action {
     /// Start the agent again.
     Restart,
     Copy(String),
-    /// Turn the mouse on or off.
-    ToggleMouse,
+    /// Let the user change the option of the agent with this category.
+    Choose(&'static str),
     /// The terminal has the kitty keyboard protocol.
     UseKitty,
     /// Draw everything again.
@@ -122,7 +114,9 @@ pub struct Ui {
     epoch: u32,
     commands: Vec<&'static str>,
     browse: Option<Browse>,
-    mouse: bool,
+    /// The status line shows the numbers for the context.
+    numbers: bool,
+    hides_thoughts: bool,
     press: Option<Press>,
     /// The last click: when, where and how many.
     clicks: Option<(Instant, (usize, usize), usize)>,
@@ -135,8 +129,12 @@ pub struct Ui {
     paste: Option<Vec<u8>>,
     /// The terminal marks pasted text.
     marks_paste: bool,
+    /// The rows of the transcript. A line follows if there is room.
+    view_rows: usize,
     /// The first row of the editor or the panel.
     input_row: usize,
+    /// What can be clicked in the status line.
+    places: Places,
     /// How many rows the editor may not use.
     reserved: usize,
     /// The rows as they are on the screen, empty when that is not known.
@@ -156,7 +154,8 @@ impl Ui {
             epoch: 0,
             commands: Vec::new(),
             browse: None,
-            mouse: true,
+            numbers: false,
+            hides_thoughts: false,
             press: None,
             clicks: None,
             message: None,
@@ -164,7 +163,9 @@ impl Ui {
             quitting: None,
             paste: None,
             marks_paste: false,
+            view_rows: 0,
             input_row: 0,
+            places: Places::new(),
             reserved: 0,
             shown: Vec::new(),
             shown_editor: (0, String::new()),
@@ -220,15 +221,49 @@ impl Ui {
         if self.epoch != state.epoch {
             self.epoch = state.epoch;
             self.view = Transcript::new(self.look);
-            self.view.resize(self.size.0, self.input_row);
+            self.view.hide_thoughts(self.hides_thoughts);
+            self.view.resize(self.size.0, self.view_rows);
             self.browse = None;
             self.press = None;
         }
     }
 
-    pub fn set_mouse(&mut self, on: bool) {
-        self.mouse = on;
-        self.press = None;
+    pub fn hides_thoughts(&self) -> bool {
+        self.hides_thoughts
+    }
+
+    pub fn hide_thoughts(&mut self, hide: bool) {
+        self.hides_thoughts = hide;
+        self.view.hide_thoughts(hide);
+    }
+
+    /// The fields of the status line in full, to choose one with the keyboard.
+    pub fn fields(state: &State) -> Vec<(Field, &'static str, String)> {
+        status::list(state)
+    }
+
+    /// Show more about a field of the status line, or let the user change it.
+    pub fn use_field(&mut self, field: Field, state: &State) -> Option<Action> {
+        self.follow(state);
+        let is_it = |kind: &Kind| match kind {
+            Kind::Tool(tool) => {
+                field == Field::Tasks
+                    && matches!(tool.state, ToolState::Pending | ToolState::Running)
+            }
+            Kind::Plan(_) => field == Field::Plan,
+            _ => false,
+        };
+        match field {
+            Field::Context => self.numbers = !self.numbers,
+            Field::Setting(category) => return Some(Action::Choose(category)),
+            Field::Directory => return Some(Action::Copy(state.cwd.display().to_string())),
+            Field::Tasks | Field::Plan => {
+                if let Some(block) = state.blocks.iter().rposition(|b| is_it(&b.kind)) {
+                    self.view.reveal(state, block);
+                }
+            }
+        }
+        None
     }
 
     /// Nothing on the screen can be trusted.
@@ -286,7 +321,7 @@ impl Ui {
         }
 
         // The transcript keeps some rows, the rest is for the editor or panel.
-        let mut most = height - 1 - MIN_TRANSCRIPT;
+        let mut most = (height - 2 - MIN_TRANSCRIPT).max(1);
         self.reserved = height - most;
         let (panel, drawing) = match (state.asks.front(), &mut self.picker) {
             (Some(ask), _) => {
@@ -298,12 +333,19 @@ impl Ui {
                 let rows = self.panel.draw(ask, waiting, now, size, self.look);
                 (rows, None)
             }
-            (None, Some(picker)) => (picker.draw((width, most), self.look), None),
+            (None, Some(picker)) => {
+                // The title and something to choose.
+                most = most.max(2);
+                (picker.draw((width, most), self.look), None)
+            }
             (None, None) => (Vec::new(), Some(editor.draw(self.reserved)?)),
         };
         let input_rows = drawing.as_ref().map_or(panel.len(), |d| d.rows).min(most);
         self.input_row = height - 1 - input_rows;
-        self.view.resize(width, self.input_row);
+        // A line between what was said and what is typed, if that leaves enough.
+        let has_rule = self.input_row > MIN_TRANSCRIPT;
+        self.view_rows = self.input_row - usize::from(has_rule);
+        self.view.resize(width, self.view_rows);
 
         if self.press.is_none() {
             // What was found stays in view.
@@ -322,6 +364,11 @@ impl Ui {
         let rows = self.view.draw(state, now, chosen);
         self.view.tidy();
         self.put_rows(&mut out, 0, rows);
+        if has_rule {
+            let mut rule = Line::new(width, self.look);
+            rule.text(&self.look.symbol("─", "-").repeat(width), Style::DIM);
+            self.put_rows(&mut out, self.view_rows, vec![rule.finish()]);
+        }
 
         let cursor = match &drawing {
             Some(drawing) => {
@@ -361,14 +408,15 @@ impl Ui {
         let is_list = self.picker.is_some() && state.asks.is_empty();
         let hint = hint.or_else(|| is_list.then(|| PICK_HINT.to_string()));
         let message = self.message.as_ref().map(|(text, _)| text.as_str());
-        let status = status::draw(
+        let (status, places) = status::draw(
             state,
             now,
             message.or(hint.as_deref()),
-            self.mouse,
+            self.numbers,
             width,
             self.look,
         );
+        self.places = places;
         self.put_rows(&mut out, height - 1, vec![status]);
 
         if out.is_empty() && cursor == self.shown_cursor {
@@ -481,7 +529,6 @@ impl Ui {
         match (key.code, key.mods) {
             (KeyCode::Char('c'), CTRL) => return Ok(self.interrupt(state, editor, now)),
             (KeyCode::Char('l'), CTRL) => return Ok(Some(Action::Redraw)),
-            (KeyCode::F(2), None) => return Ok(Some(Action::ToggleMouse)),
             (KeyCode::Char('o'), CTRL) => {
                 self.browse = match self.browse {
                     Some(_) => None,
@@ -611,7 +658,7 @@ impl Ui {
 
     fn start_browse(&self, state: &State) -> Option<Browse> {
         Some(Browse {
-            block: state.blocks.len().checked_sub(1)?,
+            block: self.view.stop(state, state.blocks.len(), Step::Up)?,
             caret: None,
             marking: false,
             find: None,
@@ -620,12 +667,11 @@ impl Ui {
 
     fn browse_key(&mut self, key: Key, state: &State, now: Instant) -> Option<Action> {
         let browse = self.browse.as_mut()?;
-        let last = state.blocks.len().saturating_sub(1);
         if key.mods.is_some() {
             return None;
         }
         if let Some((x, y)) = &mut browse.caret {
-            let bottom = self.input_row.saturating_sub(1);
+            let bottom = self.view_rows.saturating_sub(1);
             match key.code {
                 KeyCode::Left => *x = x.saturating_sub(1),
                 KeyCode::Right => *x = (*x + 1).min(self.size.0 - 1),
@@ -665,11 +711,13 @@ impl Ui {
             }
             return None;
         }
+        let at = browse.block;
+        let go = |from, step| self.view.stop(state, from, step).unwrap_or(at);
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => browse.block = browse.block.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => browse.block = (browse.block + 1).min(last),
-            KeyCode::Home | KeyCode::Char('g') => browse.block = 0,
-            KeyCode::End | KeyCode::Char('G') => browse.block = last,
+            KeyCode::Up | KeyCode::Char('k') => browse.block = go(at, Step::Up),
+            KeyCode::Down | KeyCode::Char('j') => browse.block = go(at + 1, Step::Down),
+            KeyCode::Home | KeyCode::Char('g') => browse.block = go(0, Step::Down),
+            KeyCode::End | KeyCode::Char('G') => browse.block = go(state.blocks.len(), Step::Up),
             KeyCode::Char('\n' | ' ') => {
                 self.view.toggle(state, browse.block);
                 return None;
@@ -740,6 +788,13 @@ impl Ui {
             }
             MouseEvent::Press(MouseButton::Left, x, y) => {
                 let (x, y) = cell(x, y);
+                if y + 1 >= self.size.1 {
+                    let place = self.places.iter().find(|(columns, _)| columns.contains(&x));
+                    // Nothing may cover a question or take its place.
+                    let place = place.filter(|(_, field)| !asks || *field == Field::Context);
+                    let field = place.map(|(_, field)| *field);
+                    return Ok(field.and_then(|field| self.use_field(field, state)));
+                }
                 if let Some(picker) = self.picker.as_ref().filter(|_| on_list && on_panel(y)) {
                     let item = picker.item_at(y - self.input_row);
                     if item.is_some() {
@@ -752,16 +807,17 @@ impl Ui {
                     return Ok(option.and_then(|option| self.choose(option, state, now)));
                 }
                 if y >= self.input_row {
-                    if y + 1 < self.size.1 {
-                        editor.click(self.reserved, y - self.input_row, x)?;
-                    }
+                    editor.click(self.reserved, y - self.input_row, x)?;
+                    return Ok(None);
+                }
+                if y >= self.view_rows {
                     return Ok(None);
                 }
                 self.press_text(state, (x, y), now);
             }
             MouseEvent::Hold(x, y) => {
                 let at = cell(x, y);
-                let bottom = self.input_row;
+                let bottom = self.view_rows;
                 if let Some(press) = &mut self.press
                     && (press.moved || press.from != at)
                 {

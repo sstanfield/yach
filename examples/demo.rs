@@ -15,7 +15,7 @@ use yach::model::*;
 
 const HELP: &str = "\
 Prompts: hello, count N (lines at once), stream N (slowly), fast N (10,000 a second), flood N (as fast as \
-possible), tools, plan, evil (control sequences), ask, long, two (requests), edit, \
+possible), tools, work, plan, evil (control sequences), ask, long, two (requests), edit, \
 markdown, commands (to complete), wait, crash, panic";
 
 fn sid() -> SessionId {
@@ -170,6 +170,55 @@ fn script(prompt: &str) -> Vec<Step> {
             }),
             pause(60_000),
         ],
+        // Everything that the end of a turn tells.
+        "work" => {
+            let usage = |used, amount| {
+                Step::Event(AgentEvent::Usage {
+                    session: sid(),
+                    usage: Usage {
+                        used: Some(used),
+                        size: Some(128_000),
+                        cost: Some(Cost {
+                            amount,
+                            currency: "USD".into(),
+                        }),
+                    },
+                })
+            };
+            let choice = |name: &str| Choice {
+                value: name.into(),
+                name: name.into(),
+                description: None,
+            };
+            vec![
+                Step::Event(AgentEvent::Options {
+                    session: sid(),
+                    options: [("model", "large"), ("thought_level", "high")]
+                        .map(|(category, current)| SessionOption {
+                            id: category.into(),
+                            name: category.into(),
+                            category: Some(category.into()),
+                            current: current.into(),
+                            choices: vec![choice("small"), choice(current)],
+                        })
+                        .into(),
+                }),
+                usage(4000, 0.10),
+                text(Role::Thought, "t1", "I look at it first."),
+                tool("1", "read a.rs", ToolStatus::Completed, "a\n"),
+                text(Role::Thought, "t2", "Now the other one."),
+                tool("2", "read b.rs", ToolStatus::Completed, "b\n"),
+                say("Both are fine."),
+                usage(5100, 0.25),
+                Step::Event(AgentEvent::Tokens {
+                    session: sid(),
+                    tokens: Tokens {
+                        total: 9972,
+                        written: 180,
+                    },
+                }),
+            ]
+        }
         "plan" => {
             use PlanState::{Completed, Pending, Running};
             vec![

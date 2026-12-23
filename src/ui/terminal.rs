@@ -45,7 +45,6 @@ pub struct Terminal {
     out: Option<RawTerminal<Conout>>,
     input: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
-    mouse: bool,
     kitty: bool,
 }
 
@@ -58,7 +57,6 @@ impl Terminal {
             out: Some(conout().into_raw_mode()?),
             input: None,
             stop: Arc::new(AtomicBool::new(false)),
-            mouse: true,
             kitty: false,
         };
         terminal.write(ENTER)?;
@@ -93,15 +91,6 @@ impl Terminal {
         };
         out.write_all(text.as_bytes())?;
         out.flush()
-    }
-
-    pub fn has_mouse(&self) -> bool {
-        self.mouse
-    }
-
-    pub fn set_mouse(&mut self, on: bool) -> io::Result<()> {
-        self.mouse = on;
-        self.write(if on { MOUSE_ON } else { MOUSE_OFF })
     }
 
     /// The terminal said that it has the kitty keyboard protocol.

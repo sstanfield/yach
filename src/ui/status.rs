@@ -1,23 +1,47 @@
 //! The last row of the screen.
 
+use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
 
-use super::duration;
 use super::line::{Color, Line, Look, Style};
+use super::numbers::{duration, percent, short};
 use super::sanitize::SafeText;
 use super::text;
 use crate::model::state::{Activity, State};
+
+/// A field that shows more, or changes something, when it is clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    /// Numbers for the context, or only how full it is.
+    Context,
+    /// An option of the agent with this category.
+    Setting(&'static str),
+    Tasks,
+    Plan,
+    Directory,
+}
+
+/// Categories of options with a field, and their names.
+const SETTINGS: [(&str, &str); 3] = [
+    ("mode", "Mode"),
+    ("model", "Model"),
+    ("thought_level", "Effort"),
+];
+
+/// The fields that can be clicked, and their columns.
+pub type Places = Vec<(Range<usize>, Field)>;
 
 /// Draw the status line. The message is shown for a short time only.
 pub fn draw(
     state: &State,
     now: Instant,
     message: Option<&str>,
-    mouse: bool,
+    numbers: bool,
     width: usize,
     look: Look,
-) -> String {
+) -> (String, Places) {
+    let mut places = Vec::new();
     let mut line = Line::new(width, look);
     let (name, mark, style) = match state.activity() {
         Activity::Starting => ("starting", look.symbol("◌", "."), Style::DIM),
@@ -44,51 +68,98 @@ pub fn draw(
         line.text(&format!(" {}", duration(time, false)), style);
     }
     let separator = look.symbol(" │ ", " | ");
-    for (index, field) in fields(state, message, mouse).iter().enumerate() {
-        let field = SafeText::one_line(field);
+    for (index, (text, field)) in fields(state, message, numbers).iter().enumerate() {
+        let text = SafeText::one_line(text);
         let wide = |text| text::clusters(text).map(|c| c.width).sum::<usize>();
         // Whole fields only, and none after one that is missing. But the beginning
         // of a message is better than no message.
         let is_message = index == 0 && message.is_some();
-        if wide(separator) + wide(field.as_str()) > line.left() && !is_message {
+        if wide(separator) + wide(text.as_str()) > line.left() && !is_message {
             break;
         }
         line.text(separator, Style::DIM);
-        line.text(field.as_str(), Style::PLAIN);
+        let start = width - line.left();
+        // What does nothing steps back.
+        let is_plain = field.is_some() || is_message;
+        let style = if is_plain { Style::PLAIN } else { Style::DIM };
+        line.text(text.as_str(), style);
+        places.extend(field.map(|field| (start..width - line.left(), field)));
     }
-    line.finish()
+    (line.finish(), places)
 }
 
 /// The fields after the activity, the most important first.
-fn fields(state: &State, message: Option<&str>, mouse: bool) -> Vec<String> {
-    let mut fields: Vec<String> = message.map(str::to_string).into_iter().collect();
-    if !mouse {
-        fields.push("mouse off (F2)".into());
-    }
-    let mut count = |name: &str, count: usize| {
+fn fields(state: &State, message: Option<&str>, numbers: bool) -> Vec<(String, Option<Field>)> {
+    let mut fields: Vec<_> = message.map(|m| (m.to_string(), None)).into_iter().collect();
+    let mut count = |name: &str, count: usize, field| {
         if count > 0 {
-            fields.push(format!("{name} {count}"));
+            fields.push((format!("{name} {count}"), field));
         }
     };
     // Agents that work for this one are not reported by any agent we know.
-    count("agents", usize::from(state.turn.is_some()));
-    count("tasks", state.active_tools());
-    count("queued", state.queue.len());
+    count("agents", usize::from(state.turn.is_some()), None);
+    count("tasks", state.active_tools(), Some(Field::Tasks));
+    count("queued", state.queue.len(), None);
     if let Some((done, all)) = state.plan() {
-        fields.push(format!("plan {done}/{all}"));
+        fields.push((format!("plan {done}/{all}"), Some(Field::Plan)));
     }
     if let (Some(used), Some(size @ 1..)) = (state.usage.used, state.usage.size) {
-        let percent = u128::from(used) * 100 / u128::from(size);
-        fields.push(format!("ctx {percent}%"));
+        let mut text = format!("ctx {}%", percent(used, size));
+        if numbers {
+            text.push_str(&format!(" {} of {}", short(used), short(size)));
+        }
+        fields.push((text, Some(Field::Context)));
     }
     if let Some(cost) = &state.usage.cost {
-        fields.push(format!("{:.2} {}", cost.amount, cost.currency));
+        fields.push((format!("{:.2} {}", cost.amount, cost.currency), None));
     }
-    for category in ["mode", "model"] {
-        fields.extend(state.option(category).map(str::to_string));
+    for (category, _) in SETTINGS {
+        let is_effort = category == "thought_level";
+        let name = if is_effort { "effort " } else { "" };
+        // One that cannot be another says nothing.
+        let is_open = !is_effort
+            || state
+                .options
+                .iter()
+                .any(|o| o.category.as_deref() == Some(category) && o.choices.len() > 1);
+        let value = state.option(category).filter(|_| is_open);
+        let field = Some(Field::Setting(category));
+        fields.extend(value.map(|value| (format!("{name}{value}"), field)));
     }
-    fields.push(directory(&state.cwd, std::env::home_dir().as_deref()));
+    let cwd = directory(&state.cwd, std::env::home_dir().as_deref());
+    fields.push((cwd, Some(Field::Directory)));
     fields
+}
+
+/// All that can be used in the status line, with a name and the whole value.
+pub fn list(state: &State) -> Vec<(Field, &'static str, String)> {
+    let mut list = Vec::new();
+    let usage = &state.usage;
+    if let Some(used) = usage.used {
+        let mut text = short(used);
+        if let Some(size @ 1..) = usage.size {
+            text.push_str(&format!(" of {} ({}%)", short(size), percent(used, size)));
+        }
+        if let Some(cost) = &usage.cost {
+            text.push_str(&format!(", {:.2} {}", cost.amount, cost.currency));
+        }
+        list.push((Field::Context, "Context", text));
+    }
+    for (category, name) in SETTINGS {
+        let value = state.option(category);
+        list.extend(value.map(|value| (Field::Setting(category), name, value.into())));
+    }
+    let tasks = state.active_tools();
+    if tasks > 0 {
+        list.push((Field::Tasks, "Tasks", format!("{tasks} running")));
+    }
+    if let Some((done, all)) = state.plan() {
+        let text = format!("{done} of {all} steps done");
+        list.push((Field::Plan, "Plan", text));
+    }
+    let cwd = state.cwd.display().to_string();
+    list.push((Field::Directory, "Directory", cwd));
+    list
 }
 
 fn directory(cwd: &Path, home: Option<&Path>) -> String {
@@ -114,7 +185,7 @@ mod tests {
         let mut state = State::new("/work/x".into());
         let now = Instant::now();
         let show = |state: &State, width| {
-            let line = draw(state, now, None, true, width, LOOK);
+            let (line, _) = draw(state, now, None, false, width, LOOK);
             // Without the styles.
             let mut parts = line.split('\x1b');
             let first = parts.next().unwrap_or_default().to_string();
@@ -153,9 +224,12 @@ mod tests {
         assert_eq!(show(&state, 40), "◐ working 0s │ agents 1 │ queued 1");
         assert_eq!(show(&state, 20), "◐ working 0s");
         assert_eq!(show(&state, 6), "◐ work");
-        let long = draw(&state, now, Some("a long message"), true, 24, LOOK);
+        let (long, _) = draw(&state, now, Some("a long message"), false, 24, LOOK);
         assert!(long.contains("a long m"), "{long}");
         assert!(!long.contains("agents"), "{long}");
+        // Columns belong to what is there, with the numbers too.
+        let (_, places) = draw(&state, now, None, true, 60, LOOK);
+        assert_eq!(places, [(37..54, Field::Context)]);
         // The agent has not said yet that it stopped.
         assert!(state.cancel(now).is_some());
         assert!(show(&state, 100).contains("cancelling 0s"));

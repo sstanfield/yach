@@ -6,6 +6,7 @@ use crate::model::state::{Block, Kind, State, Tool, ToolState};
 use crate::model::{Diff, ToolContent};
 use crate::model::{PlanEntry, PlanState};
 use crate::ui::diff;
+use crate::ui::numbers::summary;
 use crate::ui::sanitize::SafeText;
 
 /// The whole transcript, nothing folded. The text is as safe as on the screen.
@@ -53,6 +54,10 @@ fn write_block(out: &mut String, block: &Block) {
         Kind::Plan(entries) => {
             let _ = writeln!(out, "### Plan\n");
             entries.iter().for_each(|entry| write_entry(out, entry));
+        }
+        Kind::Ended(ended) => {
+            let text = summary(ended);
+            let _ = writeln!(out, "*{}*", SafeText::one_line(&text));
         }
         Kind::Notice(_) => {
             let _ = writeln!(out, "### yach\n");

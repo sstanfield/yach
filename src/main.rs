@@ -116,6 +116,7 @@ fn run_interface(agent: Agent, resume: Option<String>, log_protocol: bool) -> Re
         state_dir: config::state_dir(),
         agent: arguments,
         vi: config.vi,
+        hide_thinking: !config.thinking,
     };
     let start = move |sink| match AcpBackend::start_with_tap(&agent, &cwd, sink, tap.clone()) {
         Ok(backend) => Ok(Box::new(backend) as Box<dyn Backend>),

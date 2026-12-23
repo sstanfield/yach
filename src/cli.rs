@@ -29,10 +29,11 @@ The configuration file is $XDG_CONFIG_HOME/yach/config.json, by default
   {
     \"agent\": \"goose\",
     \"agents\": { \"goose\": [\"goose\", \"acp\"], \"other\": [\"other-agent\"] },
-    \"editor\": \"emacs\"
+    \"editor\": \"emacs\",
+    \"thinking\": true
   }
 
-The editor can be \"vi\" too.
+The editor can be \"vi\" too, and \"thinking\": false hides thoughts.
 
 Files: the history of prompts and a log are in $XDG_STATE_HOME/yach, by default
 ~/.local/state/yach. Only you can read them.

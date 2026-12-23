@@ -101,6 +101,11 @@ pub enum AgentEvent {
         session: SessionId,
         usage: Usage,
     },
+    /// What the running turn used, shortly before it ends.
+    Tokens {
+        session: SessionId,
+        tokens: Tokens,
+    },
     /// The title of the session, `None` clears it.
     Title {
         session: SessionId,
@@ -133,6 +138,7 @@ impl AgentEvent {
             | Self::Options { session, .. }
             | Self::Commands { session, .. }
             | Self::Usage { session, .. }
+            | Self::Tokens { session, .. }
             | Self::Title { session, .. } => Some(session),
             Self::Ready { .. }
             | Self::Sessions(_)
@@ -347,6 +353,14 @@ pub struct Usage {
     /// Tokens that fit in the context.
     pub size: Option<u64>,
     pub cost: Option<Cost>,
+}
+
+/// The tokens of all requests to the model in a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Tokens {
+    pub total: u64,
+    /// Those that the model wrote, thoughts too.
+    pub written: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]

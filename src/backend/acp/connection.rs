@@ -405,18 +405,28 @@ impl Connection {
             Pending::Prompt(session) => {
                 let state = self.sessions.entry(session.clone()).or_default();
                 state.running = false;
+                let mut events = Vec::new();
                 let reason = match result {
-                    Ok(result) => decode::stop_reason(&result),
+                    Ok(result) => {
+                        let tokens = decode::tokens(&result);
+                        events.extend(tokens.map(|tokens| AgentEvent::Tokens {
+                            session: session.clone(),
+                            tokens,
+                        }));
+                        decode::stop_reason(&result)
+                    }
                     // Some agents answer a cancelled prompt with an error.
                     Err(_) if state.cancelled => StopReason::Cancelled,
                     Err((why, _)) => StopReason::Error(why),
                 };
+                let lines = self.cancel_permissions(&session);
+                events.push(AgentEvent::Turn {
+                    session,
+                    state: TurnState::Idle(reason),
+                });
                 Output {
-                    lines: self.cancel_permissions(&session),
-                    events: vec![AgentEvent::Turn {
-                        session,
-                        state: TurnState::Idle(reason),
-                    }],
+                    lines,
+                    events,
                     fail: None,
                 }
             }

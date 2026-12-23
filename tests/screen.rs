@@ -274,8 +274,9 @@ fn a_long_prompt_leaves_room() {
         let screen = t.wait_for("the end");
         let rows: Vec<&str> = screen.lines().collect();
         assert!(rows[size.1 - 1].contains("idle"), "{screen}");
-        // At least three rows of the transcript, with its end.
-        assert!(find(&screen, "line 49") >= 2, "{screen}");
+        // At least three rows of the transcript, with its end, and the line.
+        assert!(find(&screen, "───") >= 3, "{screen}");
+        find(&screen, "line 49");
         assert_eq!(t.variable("cursor_y"), (size.1 - 2).to_string());
         // Up to the start of the text.
         t.keys(&["-N", "45", "Up"]);
@@ -392,7 +393,7 @@ fn fold_and_scroll() {
     }
     // Three events of three rows each.
     t.wait("nine rows up", |s| {
-        s.contains("line 90") && !s.contains("line 91")
+        s.contains("line 92") && !s.contains("line 93")
     });
     for _ in 0..3 {
         t.mouse(65, (5, 5), 'M');
@@ -416,7 +417,8 @@ fn drag_past_the_edge() {
     let t = Tmux::demo(SIZE);
     t.prompt("count 100");
     t.wait_for("line 99");
-    t.mouse(0, (6, 21), 'M');
+    let last = find(&t.screen(), "line 99");
+    t.mouse(0, (6, last), 'M');
     t.mouse(32, (2, 0), 'M');
     t.wait_for("line 50");
     t.mouse(0, (2, 0), 'm');
@@ -469,23 +471,132 @@ fn mouse_events_in_pieces() {
     assert_eq!(screen.lines().nth(22), Some("> done"), "{screen}");
 }
 
-/// M4
+/// The editor turns the mouse off when it draws, that must not get through.
 #[test]
-fn the_mouse_can_be_turned_off() {
+fn the_mouse_stays_on() {
     skip_without_tmux!();
     let t = Tmux::demo(SIZE);
     assert_eq!(t.variable("mouse_any_flag"), "1");
-    t.keys(&["F2"]);
-    t.wait_for("mouse off");
     t.typed("abc");
     t.prompt(" and more");
     t.wait_for("you said");
-    assert_eq!(t.variable("mouse_any_flag"), "0", "also after drawing");
-    t.keys(&["F2"]);
-    t.wait("the mouse", |_| t.variable("mouse_any_flag") == "1");
-    t.typed("abc");
-    t.wait_for("> abc");
-    assert_eq!(t.variable("mouse_any_flag"), "1", "also after drawing");
+    assert_eq!(t.variable("mouse_any_flag"), "1");
+}
+
+/// A line between the transcript and the prompt, if there is room.
+#[test]
+fn a_line_above_the_prompt() {
+    skip_without_tmux!();
+    for (size, row) in [((80, 24), Some(21)), ((30, 6), Some(3)), ((30, 5), None)] {
+        let t = Tmux::demo(size);
+        let screen = t.settled();
+        let line = "─".repeat(size.0);
+        assert_eq!(screen.lines().position(|r| r == line), row, "{screen}");
+        if let Some(row) = row {
+            // It is no text: nothing is selected and the prompt stays.
+            t.click((3, row));
+            t.typed("ab");
+            t.wait_for("> ab");
+        }
+    }
+}
+
+/// The end of a turn, and the status line with the mouse and with keys.
+#[test]
+fn the_status_line_can_be_used() {
+    skip_without_tmux!();
+    let t = Tmux::demo((100, 30));
+    t.prompt("work");
+    let screen = t.wait_for("context 5.1k");
+    let end = "2 tools · 9.9k tokens (9.7k in, 180 out) · 0.25 USD · context 5.1k of 128k (3%)";
+    assert!(screen.contains(end), "{screen}");
+    // Copying with keys starts at the answer.
+    t.keys(&["C-o"]);
+    t.wait_for("y copy");
+    t.keys(&["y"]);
+    t.wait("the answer", |_| t.clipboard() == "Both are fine.");
+    // The message is over.
+    let click = |name: &str| {
+        let screen = t.wait("the field", |s| {
+            let last = s.lines().last().unwrap_or_default();
+            last.contains(name) && !last.contains("copied") && !last.contains("Esc")
+        });
+        let last = screen.lines().last().unwrap().to_string();
+        let column = last[..last.find(name).unwrap()].chars().count();
+        t.click((column + 1, 29));
+    };
+    click("ctx 3%");
+    t.wait_for("ctx 3% 5.1k of 128k");
+    click("ctx 3%");
+    t.wait("only the share", |s| !s.contains("ctx 3% 5.1k"));
+    click("large");
+    t.wait_for("> large");
+    t.wait_for("  small");
+    t.keys(&["Escape"]);
+    t.wait("the list to close", |s| !s.contains("  small"));
+    click("effort high");
+    t.wait_for("> high");
+    t.keys(&["Escape"]);
+    t.wait("the list to close", |s| !s.contains("> high"));
+    // The same with keys.
+    t.prompt("/effort");
+    t.wait_for("> high");
+    t.keys(&["Escape"]);
+    t.wait("the list to close", |s| !s.contains("> high"));
+    t.prompt("/status");
+    t.wait_for("> Context  5.1k of 128k (3%), 0.25 USD");
+    t.keys(&["Enter"]);
+    t.wait_for("ctx 3% 5.1k of 128k");
+    // Copies the whole path.
+    click("/work/demo");
+    t.wait("the directory", |_| t.clipboard() == "/work/demo");
+}
+
+/// A click on the plan shows it, wherever the view is.
+#[test]
+fn click_the_plan() {
+    skip_without_tmux!();
+    let t = Tmux::demo(SIZE);
+    t.prompt("count 100");
+    t.wait("the end", |s| s.contains("line 99") && s.contains("idle"));
+    t.prompt("plan");
+    t.wait_for("plan 1/3");
+    t.keys(&["C-Home"]);
+    let screen = t.wait_for("❯ count 100");
+    assert!(!screen.contains("[>] fix it"), "{screen}");
+    let last = screen.lines().last().unwrap().to_string();
+    let column = last[..last.find("plan").unwrap()].chars().count();
+    t.click((column, 23));
+    t.wait_for("[>] fix it");
+}
+
+/// Hidden thoughts leave nothing behind, not for the keyboard and not in what is
+/// copied.
+#[test]
+fn thoughts_can_be_hidden() {
+    skip_without_tmux!();
+    let t = Tmux::demo((100, 30));
+    t.prompt("work");
+    let before = t.wait_for("context 5.1k");
+    assert_eq!(before.matches("▸ thought").count(), 2, "{before}");
+    t.prompt("/thinking");
+    let screen = t.wait_for("thoughts are hidden");
+    assert!(!screen.contains("▸ thought"), "{screen}");
+    // The tools stay together.
+    assert_eq!(find(&screen, "b.rs"), find(&screen, "a.rs") + 1, "{screen}");
+    t.prompt("/find look at it first");
+    t.wait_for("is not in the transcript");
+    t.keys(&["C-o", "Up", "Up"]);
+    t.wait_for("y copy");
+    t.keys(&["y"]);
+    t.wait("the first tool", |_| t.clipboard() == "read a.rs\na");
+    let (top, bottom) = (find(&screen, "❯ work"), find(&screen, "Both are"));
+    t.drag((2, top), (5, bottom));
+    t.wait("the selection", |_| t.clipboard().ends_with("Both"));
+    assert!(!t.clipboard().contains("thought"), "{}", t.clipboard());
+    t.prompt("/thinking on");
+    let screen = t.wait_for("thoughts are shown");
+    assert_eq!(screen.matches("▸ thought").count(), 2, "{screen}");
 }
 
 #[test]

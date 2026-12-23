@@ -21,6 +21,8 @@ pub struct Config {
     pub agents: BTreeMap<String, Vec<String>>,
     /// Edit prompts as vi does.
     pub vi: bool,
+    /// Show what the model thinks.
+    pub thinking: bool,
 }
 
 impl Default for Config {
@@ -31,6 +33,7 @@ impl Default for Config {
             agent: name.into(),
             agents: BTreeMap::from([(name.into(), command)]),
             vi: false,
+            thinking: true,
         }
     }
 }
@@ -121,8 +124,12 @@ impl Config {
                         _ => return Err(wrong("\"emacs\" or \"vi\"")),
                     }
                 }
+                "thinking" => {
+                    config.thinking = value.as_bool().ok_or_else(|| wrong("true or false"))?;
+                }
                 _ => {
-                    let text = "is not known, there are \"agent\", \"agents\" and \"editor\"";
+                    let text = "is not known, there are \"agent\", \"agents\", \"editor\" and \
+                                \"thinking\"";
                     return Err(error(&[key], format!("{key:?} {text}")));
                 }
             }
@@ -264,11 +271,11 @@ mod tests {
     fn a_configuration() {
         assert_eq!(Config::parse("{}"), Ok(Config::default()));
         let text = r#"{
-            "agent": "other", "editor": "vi",
+            "agent": "other", "editor": "vi", "thinking": false,
             "agents": { "other": ["env", "A={\"b\": 1}", "x"] }
         }"#;
         let config = Config::parse(text).unwrap();
-        assert!(config.vi);
+        assert!(config.vi && !config.thinking);
         assert_eq!(config.command("other").unwrap()[1], "A={\"b\": 1}");
         // Still there, and can be another one.
         assert_eq!(config.command("goose").unwrap(), ["goose", "acp"]);
@@ -292,6 +299,7 @@ mod tests {
                 2,
                 "\"editor\" must be",
             ),
+            ("{\n\"thinking\": \"off\"}", 2, "\"thinking\" must be"),
             ("{\n\"agents\": []}", 2, "\"agents\" must be"),
             (
                 "{\"agents\": {\n\"a\": [\"x\"],\n\"b\": []}}",
