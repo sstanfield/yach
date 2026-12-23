@@ -8,7 +8,7 @@
 mod table;
 
 use super::line::{Color, Look, Style};
-use super::text::{Cover, Glyph, Margin, shown};
+use super::text::{Cover, GridRow, Margin};
 
 /// How a text looks. All positions are bytes of the text, in order.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -18,8 +18,8 @@ pub struct Marks {
     /// Marks that are not shown.
     pub hidden: Vec<(usize, usize)>,
     pub margins: Vec<Margin>,
-    /// The lines and the padding of tables.
-    pub glyphs: Vec<Glyph>,
+    /// The rows of tables.
+    pub grid: Vec<GridRow>,
 }
 
 impl Marks {
@@ -35,14 +35,14 @@ impl Marks {
             .truncate(self.hidden.partition_point(|(at, _)| *at < from));
         self.margins
             .truncate(self.margins.partition_point(|m| m.line < from));
-        self.glyphs
-            .truncate(self.glyphs.partition_point(|g| g.at < from));
+        self.grid
+            .truncate(self.grid.partition_point(|row| row.start < from));
     }
 
     pub fn cover(&self) -> Cover<'_> {
         Cover {
             hidden: &self.hidden,
-            glyphs: &self.glyphs,
+            grid: &self.grid,
         }
     }
 
@@ -92,9 +92,6 @@ const LONGEST: usize = 16 * 1024;
 
 /// The longest table that is aligned again for each new line.
 const LONGEST_TABLE: usize = 64 * 1024;
-
-/// The least columns for the last cells of a table, when they are wrapped.
-const LAST_COLUMN: usize = 16;
 
 impl Markdown {
     /// Mark the lines from this byte on, the start of a line. The last one may get
@@ -480,7 +477,7 @@ mod tests {
         let mut rows = Vec::new();
         text::wrap(source, 0, layout, &mut rows);
         let draw = |row: &text::Row| {
-            let clusters = text::shown(&source[row.start..row.end], row.start, marks.cover());
+            let clusters = text::row_clusters(source, *row, marks.cover());
             let clusters: Vec<_> = clusters.filter(|c| c.width > 0).collect();
             let wide: usize = clusters.iter().map(|c| c.width).sum();
             let line: String = clusters.iter().map(|c| c.text).collect();
@@ -509,7 +506,7 @@ after";
             "├───────────┼───────┼──────────┤",
             "│ a         │     7 │ bold one │",
             "│ 漢字      │  1234 │ x        │",
-            "│ no | line │",
+            "│ no | line │       │          │",
             "after",
         ];
         assert_eq!(rows(TABLE, 40, true), expected);
@@ -518,17 +515,31 @@ after";
     }
 
     #[test]
-    fn the_last_column_wraps() {
-        let text = "| Flag | What it does |\n|---|---|\n| -v | say more about all that happens |\n";
+    fn every_column_wraps() {
+        let text = "\
+| # | What it says | Kind |
+|--:|---|---|
+| 1 | say more about **all that** happens | Error / Bug |
+| 2 | short | |
+";
         let expected = [
-            "│ Flag │ What it does",
-            "├──────┼────────────────────────",
-            "│ -v   │ say more about all that",
-            "         happens",
+            "│ # │ What it says  │ Kind   │",
+            "├───┼───────────────┼────────┤",
+            "│ 1 │ say more      │ Error  │",
+            "│   │ about all     │ / Bug  │",
+            "│   │ that happens  │        │",
+            "│ 2 │ short         │        │",
         ];
-        assert_eq!(rows(text, 32, true), expected);
+        assert_eq!(rows(text, 30, true), expected);
+        // Long words are broken when nothing else helps.
+        let expected = [
+            "│ # │ What it │ Kind  │",
+            "│   │ says    │       │",
+            "├───┼─────────┼───────┤",
+        ];
+        assert_eq!(rows(text, 23, true)[..3], expected);
         // Not enough room: as it was written.
-        assert_eq!(rows(text, 20, true)[0], "| Flag | What it");
+        assert_eq!(rows(text, 21, true)[0], "| # | What it says |");
     }
 
     #[test]
@@ -540,7 +551,7 @@ after";
             "```\n| a | b |\n|---|---|\n```",
             "| a\t| b |\n|---|---|",
         ] {
-            assert_eq!(marks(text).glyphs, [], "{text:?}");
+            assert_eq!(marks(text).grid, [], "{text:?}");
         }
     }
 

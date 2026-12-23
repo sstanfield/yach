@@ -318,8 +318,19 @@ fn growing_is_the_same_as_new() {
     let mut t = Test::new(20, 7);
     for _ in 0..4000 {
         let id = (next(3)).to_string();
-        let piece =
-            ["a", " word", "\n", "漢", "\n\n", "\t", "e\u{301}", "\u{1b}"][next(8) as usize];
+        let piece = [
+            "a",
+            " word",
+            "\n",
+            "漢",
+            "\n\n",
+            "\t",
+            "e\u{301}",
+            "\u{1b}",
+            "\n| a ",
+            " | bcdef gh |\n",
+            "\n| x | y |\n|--|-:|\n| a longer word |",
+        ][next(11) as usize];
         match next(9) {
             0 => t.tool(&id, ToolStatus::Completed, &piece.repeat(5)),
             1 => t.tool(&id, ToolStatus::Failed, piece),
@@ -350,6 +361,174 @@ fn growing_is_the_same_as_new() {
         let fresh: Vec<_> = fresh.iter().map(|row| plain(row)).collect();
         assert_eq!(rows, fresh);
     }
+}
+
+/// Up to the edge of a row is what this row shows, not the rest of its last cell.
+#[test]
+fn a_row_of_a_wrapped_table() {
+    let mut t = Test::new(26, 6);
+    t.say(
+        "m",
+        "| a | b |\n|---|---|\n| one two three | four five six |\n",
+    );
+    let expected = [
+        "  │ a         │ b        │",
+        "  ├───────────┼──────────┤",
+        "  │ one two   │ four     │",
+        "  │ three     │ five six │",
+    ];
+    assert_eq!(t.rows()[..4], expected);
+    assert_eq!(t.drag((0, 2), (25, 2)), "| one two three | four");
+    assert_eq!(t.drag((0, 2), (99, 2)), "| one two three | four");
+    assert_eq!(t.drag((16, 2), (24, 2)), "four");
+    assert_eq!(t.drag((4, 2), (8, 3)), "one two three");
+    assert_eq!(t.drag((0, 2), (25, 3)), "| one two three | four five six |");
+}
+
+/// Whatever is in a table and however wide the window is: nothing is lost or shown
+/// twice, the lines are straight, and every place is found again.
+#[test]
+fn tables_of_all_kinds() {
+    let mut seed = 5_u64;
+    let mut next = |limit: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as usize % limit
+    };
+    let words = [
+        "a",
+        "word",
+        "**bold one**",
+        "`code`",
+        "漢字",
+        "e\u{301}",
+        "much_longer_name.rs",
+        "\\|",
+        "-",
+        "👩‍💻",
+        "*it*",
+        " ",
+        "x  y",
+        "**",
+        "`a\\|b`",
+    ];
+    let mut wrapped = 0;
+    for _ in 0..3000 {
+        let columns = 1 + next(5);
+        let mut table = String::new();
+        for line in 0..2 + next(5) {
+            table.push_str(["", " "][next(8) / 7]);
+            // Some lines have more cells or less, or no line at the end.
+            let cells = if line == 1 {
+                columns
+            } else {
+                (columns + next(8) / 6).saturating_sub(next(8) / 7).max(1)
+            };
+            for _ in 0..cells {
+                table.push('|');
+                if line == 1 {
+                    table.push_str(["---", " :-- ", "--:", "-"][next(4)]);
+                    continue;
+                }
+                for _ in 0..next(7) {
+                    table.push(' ');
+                    table.push_str(words[next(words.len())]);
+                }
+                table.push_str(["", " "][next(2)]);
+            }
+            table.push_str(["|", "| ", "|", "|"][next(4)]);
+            table.push('\n');
+        }
+        let width = 8 + next(70);
+        let mut t = Test::new(width, 200);
+        t.say("m", &table);
+        let rows = t.rows();
+        let body = &t.view.bodies[&0];
+        let count = body.rows.len();
+        assert!(body.rows.iter().all(|r| r.start <= r.end));
+        assert!(body.rows.is_sorted_by(|a, b| a.start < b.start), "{table}");
+        if body.marks.grid.is_empty() {
+            continue;
+        }
+        wrapped += usize::from(count > table.lines().count());
+        // Every byte that is seen is in one row only, and that one is found.
+        let mut seen = vec![0; table.len()];
+        for (index, row) in body.rows.iter().enumerate() {
+            for cluster in body.clusters(*row).filter(|c| !c.is_frame) {
+                assert_eq!(body.row_at(cluster.at), index, "{table}");
+                assert_eq!(cluster.text, &table[cluster.at..cluster.at + cluster.len]);
+                seen[cluster.at] += 1;
+            }
+            assert_eq!(body.row_at(row.start), index, "{table}");
+        }
+        let mut start = 0;
+        for (number, line) in table.split_inclusive('\n').enumerate() {
+            let mut before = ' ';
+            for (at, c) in line.char_indices() {
+                let is_line = c == '|' && before != '\\';
+                before = if before == '\\' { ' ' } else { c };
+                // Parts of a cluster are not counted.
+                let is_start = text::clusters(line).any(|c| c.at == at);
+                if number != 1 && is_start && !is_line && !c.is_whitespace() {
+                    assert_eq!(seen[start + at], 1, "{c:?} at {at} of {line}{rows:#?}");
+                }
+            }
+            start += line.len();
+        }
+        // The same columns have lines in every row, and nothing is outside.
+        let lines = |row: Row| {
+            let mut column = 0;
+            let mut lines = Vec::new();
+            for cluster in body.clusters(row) {
+                if cluster.is_frame && "│├┼┤".contains(cluster.text) {
+                    lines.push(column);
+                }
+                column += cluster.width;
+            }
+            assert!(column <= width - GUTTER, "{rows:#?}");
+            lines
+        };
+        let first = lines(body.rows[0]);
+        assert!(
+            body.rows.iter().all(|row| lines(*row) == first),
+            "{rows:#?}"
+        );
+        // All of it, a line, and all of a cell as it was written.
+        assert_eq!(
+            t.drag((0, 0), (width, count - 1)),
+            table.trim_end_matches('\n')
+        );
+        let body = &t.view.bodies[&0];
+        let line = table.lines().next().unwrap();
+        let height = body.rows.partition_point(|row| row.start < line.len());
+        assert_eq!(t.drag((0, 0), (width, height - 1)), line);
+        let inside = line.trim_start().strip_prefix('|').unwrap();
+        if !inside.contains('\\') {
+            let cell = inside.split('|').next().unwrap().trim_matches(' ');
+            let body = &t.view.bodies[&0];
+            let last = (0..height).rev().find(|index| {
+                let mut parts = body.clusters(body.rows[*index]).filter(|c| !c.is_frame);
+                parts.any(|c| {
+                    c.at < line.len() - inside.len() + inside.find('|').unwrap_or(inside.len())
+                })
+            });
+            let end = GUTTER + first[1] - 1;
+            assert_eq!(
+                t.drag((GUTTER + 1, 0), (end, last.unwrap_or(0))),
+                cell,
+                "{rows:#?}"
+            );
+        }
+        // Going up row by row shows each row once.
+        let mut small = Test::new(width, 1);
+        small.say("m", &table);
+        small.rows();
+        for row in (0..count).rev() {
+            assert_eq!(small.view.visible, [(0, Part::Body(row))], "{rows:#?}");
+            small.view.scroll(&small.state, -1);
+            small.rows();
+        }
+    }
+    assert!(wrapped > 500, "{wrapped}");
 }
 
 /// Marks are not shown, but they are copied. Rows of a list line up.

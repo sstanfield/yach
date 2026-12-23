@@ -315,11 +315,14 @@ When in doubt a character is text: a missing star in a glob or a command is wors
 one too many. So emphasis needs a space or bracket outside and a word inside, ends in
 its line, and `_x_` keeps its underscores. Links and everything else are plain text.
 
-**Tables** are aligned: spaces around cells are hidden and each `|` is drawn with the
-padding (`Glyph`), so the source stays what is selected and copied. A table that grows
-is laid out again from its first line, up to 64 KiB. If only the last column does not
-fit it wraps in its column. Wider tables are shown as they were written, since a row of
-the screen is always one piece of the source; see "Later".
+**Tables** are aligned, and every column wraps in its place. Words stay whole as long as
+there is room, and the rest of the width goes to the columns with the most text. Each
+row on the screen is a list of parts (`GridRow`): pieces of the source, and what is
+drawn between them. Every part knows its bytes, so the mouse, `/find` and copying work
+on the source as everywhere else, and a cell that wraps is copied without its neighbors.
+The first byte of a row is always after that of the row above, which scrolling needs. A
+table that grows is laid out again from its first line, up to 64 KiB. With fewer than
+about six columns for each cell it is shown as it was written.
 
 ### Changes
 
@@ -775,9 +778,6 @@ configured.
 ### Later
 
 Each gets its own design first.
-
-- **Wide tables:** wrap every cell in its column. For that a row of the screen has to be
-  made of several pieces of the source, which changes selecting, finding and scrolling.
 
 - **5. ACP v2**, once goose supports it or v2 leaves preview.
 - **6. MCP client** over stdio, on the same `rpc` and `process` code. Before

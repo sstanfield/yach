@@ -517,11 +517,9 @@ fn help_and_unknown_commands() {
         s.contains("> /copy") && !s.contains("an empty session")
     });
     t.keys(&["Enter"]);
-    let screen = t.wait_for("> /copy");
-    assert!(
-        !screen.contains("last answer"),
-        "nothing is left:\n{screen}"
-    );
+    t.wait("the command alone", |s| {
+        s.contains("> /copy") && !s.contains("last answer")
+    });
     t.typed("x");
     t.wait_for("> /copy x");
     t.keys(&["C-c"]);

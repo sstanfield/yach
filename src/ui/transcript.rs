@@ -12,7 +12,7 @@ use super::line::{Color, Line, Look, Style};
 use super::markdown::{Markdown, Marks, Paper};
 use super::numbers::{duration, summary};
 use super::sanitize::SafeText;
-use super::text::{self, Cover, Layout, Margin, Row, Wrap};
+use super::text::{self, Cluster, Layout, Margin, Row, Wrap};
 use crate::model::state::{Block, Kind, Level, State, Tool, ToolState};
 use crate::model::{Diff, PlanState, ToolContent};
 
@@ -161,16 +161,14 @@ impl Body {
         self.text.rfind('\n').map_or(0, |at| at + 1)
     }
 
-    fn row(&self, index: usize) -> &str {
-        let row = self.rows.get(index);
-        row.and_then(|row| self.text.get(row.start..row.end))
-            .unwrap_or_default()
+    /// What is shown in a row, without its margin.
+    fn clusters(&self, row: Row) -> impl Iterator<Item = Cluster<'_>> {
+        text::row_clusters(&self.text, row, self.marks.cover())
     }
 
     /// The row with this byte.
     fn row_at(&self, at: usize) -> usize {
-        let after = self.rows.partition_point(|row| row.start <= at);
-        after.saturating_sub(1)
+        text::row_at(&self.rows, at, self.marks.cover())
     }
 
     fn is_hidden(&self, at: usize) -> bool {
@@ -778,25 +776,31 @@ impl Transcript {
                 let Some(body) = self.bodies.get(&block) else {
                     return line.finish();
                 };
-                let (start, indent) = body.rows.get(index).map_or((0, 0), |r| (r.start, r.indent));
-                let row = body.row(index);
-                if indent > 0 {
-                    let end = line.left().saturating_sub(indent);
-                    line.text(body.label(start), Style::DIM);
+                let Some(row) = body.rows.get(index).copied() else {
+                    return line.finish();
+                };
+                if row.indent > 0 {
+                    let end = line.left().saturating_sub(row.indent);
+                    line.text(body.label(row.start), Style::DIM);
                     line.spaces(line.left().saturating_sub(end), Style::PLAIN);
                 }
-                for cluster in text::shown(row, start, body.marks.cover()) {
-                    let at = start + cluster.at;
+                for cluster in body.clusters(row) {
+                    let at = cluster.at;
                     if cluster.width == 0 && body.is_hidden(at) {
                         continue;
                     }
-                    let style = body.marks.style_at(at).reversed(is_selected(true, at));
+                    let style = if cluster.is_frame {
+                        Style::DIM
+                    } else {
+                        body.marks.style_at(at)
+                    };
+                    let style = style.reversed(is_selected(true, at));
                     if !line.cluster(cluster.text, cluster.width, style) {
                         break;
                     }
                 }
                 // Show that the end of the line is selected too.
-                if row.is_empty() && is_selected(true, start) {
+                if row.start == row.end && is_selected(true, row.start) {
                     line.text(" ", Style::REVERSE);
                 }
             }
@@ -858,36 +862,34 @@ impl Transcript {
             x.saturating_sub(GUTTER)
         };
         let same = |point| (point, point);
-        let title;
-        let mut indent = 0;
-        let mut cover = Cover::default();
-        let (body, start, row) = match part {
+        // The cluster at this column, or the end of the row.
+        let find =
+            |mut clusters: &mut dyn Iterator<Item = Cluster<'_>>, indent: usize, end: usize| {
+                let mut column = indent;
+                let is_there = |cluster: &Cluster<'_>| {
+                    column += cluster.width;
+                    x < column
+                };
+                let found = Iterator::find(&mut clusters, is_there);
+                found.map_or((end, end), |c| (c.at, c.at + c.len))
+            };
+        let (body, (from, to)) = match part {
             Part::Space => {
                 let body = state.blocks.get(block).is_some_and(|b| header(b).is_none());
                 return Some(same(Point { block, body, at: 0 }));
             }
             Part::Header => {
-                title = header(state.blocks.get(block)?).unwrap_or_default();
-                (false, 0, title.as_str())
+                let title = header(state.blocks.get(block)?).unwrap_or_default();
+                (false, find(&mut text::clusters(&title), 0, title.len()))
             }
             Part::Body(index) => {
                 let body = self.bodies.get(&block)?;
-                let row = body.rows.get(index)?;
-                indent = row.indent;
-                cover = body.marks.cover();
-                (true, row.start, body.row(index))
+                let row = *body.rows.get(index)?;
+                (true, find(&mut body.clusters(row), row.indent, row.end))
             }
         };
         let point = |at| Point { block, body, at };
-        let mut column = indent;
-        for cluster in text::shown(row, start, cover) {
-            column += cluster.width;
-            if x < column {
-                let at = start + cluster.at;
-                return Some((point(at), point(at + cluster.len)));
-            }
-        }
-        Some(same(point(start + row.len())))
+        Some((point(from), point(to)))
     }
 
     /// The word or line around a point.

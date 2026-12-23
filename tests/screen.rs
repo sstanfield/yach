@@ -552,7 +552,7 @@ fn the_status_line_can_be_used() {
     t.wait("the directory", |_| t.clipboard() == "/work/demo");
 }
 
-/// Columns are aligned, the last one wraps, and copying gives the source.
+/// Columns are aligned and wrap, and copying gives the source.
 #[test]
 fn a_table() {
     skip_without_tmux!();
@@ -560,12 +560,12 @@ fn a_table() {
     t.prompt("table");
     let screen = t.wait_for("That is all.");
     let expected = "
-  │ Name           │ Count │ What it is
-  ├────────────────┼───────┼────────────────────────────────
-  │ a.rs           │     7 │ short
-  │ much_longer.rs │  1234 │ one that says a lot more, so
-                             that it does not fit into one
-                             row of the window
+  │ Name           │ Count │ What it is                    │
+  ├────────────────┼───────┼───────────────────────────────┤
+  │ a.rs           │     7 │ short                         │
+  │ much_longer.rs │  1234 │ one that says a lot more, so  │
+  │                │       │ that it does not fit into one │
+  │                │       │ row of the window             │
 ";
     assert!(screen.contains(expected), "{screen}");
     let row = find(&screen, "a.rs");
@@ -573,13 +573,16 @@ fn a_table() {
     t.wait("the source", |_| {
         t.clipboard().trim_end() == "| `a.rs` | 7 | **short** |"
     });
-    // A part of it, up to a line with padding around it.
-    t.drag((4, row), (19, row));
-    t.wait("a part", |_| t.clipboard() == "a.rs` |");
+    // A cell that wraps, without what is next to it.
+    t.drag((29, row + 1), (45, row + 3));
+    let cell = "one that says a lot more, so that it does not fit into one row of the window";
+    t.wait("the cell", |_| t.clipboard() == cell);
     // It is laid out again.
     t.resize((100, 24));
-    t.wait_for("so that it does not fit into one row of the\n");
-    t.resize((30, 24));
+    t.wait_for("so that it does not fit into one row of the │\n");
+    t.resize((36, 24));
+    t.wait_for("│ much_longer.r │  1234 │ one    │\n");
+    t.resize((24, 24));
     t.wait_for("| Name | Count |");
 }
 

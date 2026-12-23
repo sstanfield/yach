@@ -1,9 +1,13 @@
-//! Tables with columns that are aligned.
+//! Tables with columns that are aligned and wrap.
 //!
-//! The text stays as it is here too. A space or a line between two cells is only
-//! shown wider, and spaces that are too many are hidden.
+//! The text stays as it is here too: this only says which parts of it are next to each
+//! other on the screen, and what is drawn between them.
 
-use super::{Glyph, LAST_COLUMN, LineMarks, Margin, Marks, Paper, Style, shown};
+use super::{LineMarks, Marks, Paper, Style};
+use crate::ui::text::{self, GridRow, Layout, Part, Wrap, shown};
+
+/// The least columns for cells that are wrapped.
+const NARROWEST: usize = 6;
 
 /// A cell: bytes of the line, without the lines around it.
 struct Cell {
@@ -13,6 +17,8 @@ struct Cell {
     text: (usize, usize),
     /// Columns of that text.
     width: usize,
+    /// Columns of its longest word.
+    word: usize,
 }
 
 struct TableRow<'a> {
@@ -25,7 +31,7 @@ struct TableRow<'a> {
 }
 
 /// Mark lines that all start with |. False, and nothing is marked, if they are not a
-/// table or do not fit.
+/// table or the window is too narrow.
 pub fn mark(text: &str, at: usize, paper: Paper, marks: &mut Marks) -> bool {
     let mut rows = Vec::new();
     let mut start = at;
@@ -43,14 +49,7 @@ pub fn mark(text: &str, at: usize, paper: Paper, marks: &mut Marks) -> bool {
         let bold = if is_head { Style::BOLD } else { Style::PLAIN };
         style(row, index == 1, paper, paper.base.and(bold), marks);
     }
-    let count = rows.iter().map(|row| row.cells.len()).max().unwrap_or(0);
-    let mut widths = vec![1; count];
-    for (_, row) in rows.iter().enumerate().filter(|(index, _)| *index != 1) {
-        for (width, cell) in widths.iter_mut().zip(&row.cells) {
-            *width = cell.width.max(*width);
-        }
-    }
-    let Some(last) = last_column(&widths, paper.width) else {
+    let Some(widths) = columns(&rows, paper.width) else {
         marks.cut(at);
         return false;
     };
@@ -58,18 +57,77 @@ pub fn mark(text: &str, at: usize, paper: Paper, marks: &mut Marks) -> bool {
         let cells = ruler.cells.iter();
         cells.map(|cell| is_right(ruler, cell)).collect()
     });
+    let grid = Grid {
+        widths: &widths,
+        to_the_right: &to_the_right,
+        paper,
+    };
     for (index, row) in rows.iter().enumerate() {
-        let layout = Columns {
-            widths: &widths,
-            to_the_right: &to_the_right,
-            last,
-            paper,
-        };
-        layout.row(row, index == 1, marks);
+        if index == 1 {
+            marks.grid.push(grid.ruler(row));
+        } else {
+            grid.row(row, marks);
+        }
     }
-    // Those in cells came first.
-    sort_hidden(marks, at);
     true
+}
+
+/// How wide the columns are, if there is enough room.
+fn columns(rows: &[TableRow<'_>], width: usize) -> Option<Vec<usize>> {
+    let count = rows.iter().map(|row| row.cells.len()).max()?;
+    // A line and two spaces for each, and the line at the end.
+    let room = width.checked_sub(3 * count + 1)?;
+    let mut widest = vec![1; count];
+    let mut words = vec![1; count];
+    for row in rows {
+        let columns = widest.iter_mut().zip(&mut words);
+        for ((width, word), cell) in columns.zip(&row.cells) {
+            *width = cell.width.max(*width);
+            *word = cell.word.max(*word);
+        }
+    }
+    if widest.iter().sum::<usize>() <= room {
+        return Some(widest);
+    }
+    // Words stay whole if they can, only the longest ones are broken.
+    let limited = |limit: usize| words.iter().map(move |word| *word.min(&limit));
+    let fits = |limit: usize| limited(limit).sum::<usize>() <= room;
+    if !fits(NARROWEST) {
+        return None;
+    }
+    // No word can use more than there is.
+    let (mut limit, mut too_many) = (NARROWEST, room + 1);
+    while too_many.saturating_sub(limit) > 1 {
+        let middle = limit.midpoint(too_many);
+        if fits(middle) {
+            limit = middle;
+        } else {
+            too_many = middle;
+        }
+    }
+    let mut widths: Vec<usize> = limited(limit).collect();
+    // The rest is for those that have the most to say.
+    let mut left = room - widths.iter().sum::<usize>();
+    let missing = |widths: &[usize]| -> Vec<usize> {
+        let both = widest.iter().zip(widths);
+        both.map(|(most, width)| most - width).collect()
+    };
+    let parts = missing(&widths);
+    let all = parts.iter().sum::<usize>().max(1);
+    let share = left;
+    for (width, part) in widths.iter_mut().zip(&parts) {
+        // Less than all of the part, since not everything fits.
+        let more = share.saturating_mul(*part) / all;
+        *width += more;
+        left -= more;
+    }
+    let parts = missing(&widths);
+    for (width, part) in widths.iter_mut().zip(parts) {
+        let more = left.min(part).min(1);
+        *width += more;
+        left -= more;
+    }
+    Some(widths)
 }
 
 /// Put what is hidden from this byte on into the order of the text.
@@ -106,6 +164,7 @@ fn row(line: &str, at: usize) -> TableRow<'_> {
             to,
             text: (start, end),
             width: 0,
+            word: 0,
         });
     }
     TableRow {
@@ -154,109 +213,156 @@ fn style(row: &mut TableRow<'_>, is_ruler: bool, paper: Paper, base: Style, mark
             line.hide(from + index, from + index + 1);
         }
         sort_hidden(line.marks, row.at + from);
-        let clusters = shown(text, row.at + from, line.marks.cover());
-        cell.width = clusters.map(|c| c.width).sum();
+        let mut word = 0;
+        for cluster in shown(text, row.at + from, &line.marks.hidden) {
+            cell.width += cluster.width;
+            word = if cluster.text == " " {
+                0
+            } else {
+                word + cluster.width
+            };
+            cell.word = cell.word.max(word);
+        }
     }
 }
 
-/// The last column of a table that fits.
-#[derive(Clone, Copy)]
-enum Last {
-    /// As wide as its text.
-    Fits,
-    /// It starts at this column and wraps there.
-    Wraps(usize),
-}
-
-fn last_column(widths: &[usize], width: usize) -> Option<Last> {
-    let (last, others) = widths.split_last()?;
-    // A line, a space, the text and a space for each.
-    let start = others.iter().map(|w| w + 3).sum::<usize>() + 2;
-    if start + last + 2 <= width {
-        return Some(Last::Fits);
-    }
-    // The margin of a line is never more than half of the width.
-    let wraps = !others.is_empty() && start <= width / 2 && width - start >= LAST_COLUMN;
-    wraps.then_some(Last::Wraps(start))
-}
-
-struct Columns<'a> {
+struct Grid<'a> {
     widths: &'a [usize],
     to_the_right: &'a [bool],
-    last: Last,
     paper: Paper,
 }
 
-impl Columns<'_> {
-    fn row(&self, row: &TableRow<'_>, is_ruler: bool, marks: &mut Marks) {
+/// Something drawn for these bytes.
+fn frame(from: usize, to: usize, text: String) -> Part {
+    Part {
+        from,
+        to,
+        frame: Some(text),
+    }
+}
+
+impl Grid<'_> {
+    /// The bytes of a line between cells: none if it is not written there.
+    fn pipe(row: &TableRow<'_>, index: usize) -> (usize, usize) {
+        let end = row.at + row.line.len();
+        let pipe = row.pipes.get(index).map(|pipe| row.at + pipe);
+        pipe.map_or((end, end), |pipe| (pipe, pipe + 1))
+    }
+
+    fn ruler(&self, row: &TableRow<'_>) -> GridRow {
         let look = self.paper.look;
-        let line = if is_ruler {
-            look.symbol("─", "-")
-        } else {
-            " "
-        };
-        let hide = |marks: &mut Marks, from: usize, to: usize| {
-            if from < to {
-                marks.hidden.push((row.at + from, row.at + to));
-            }
-        };
-        // Spaces around the table are not part of it.
-        let first = row.pipes.first().copied().unwrap_or(0);
-        hide(marks, 0, first);
-        // What is shown left of the next line between cells.
-        let mut before = String::new();
-        for (index, pipe) in row.pipes.iter().enumerate() {
-            let pipe_mark = match (is_ruler, index, row.cells.get(index)) {
-                (false, ..) => look.symbol("│", "|"),
-                (true, 0, _) => look.symbol("├", "|"),
-                (true, _, None) => look.symbol("┤", "|"),
-                (true, ..) => look.symbol("┼", "|"),
-            };
-            let mut shown_here = std::mem::take(&mut before) + pipe_mark;
-            if let Some(cell) = row.cells.get(index) {
-                let width = self.widths.get(index).copied().unwrap_or(1);
-                let wraps_at = match self.last {
-                    Last::Wraps(start) if index + 1 == self.widths.len() => Some(start),
-                    _ => None,
-                };
-                if is_ruler {
-                    let width = wraps_at.map_or(width + 2, |start| self.paper.width - start + 1);
-                    shown_here.push_str(&line.repeat(width));
-                    hide(marks, cell.from, cell.to);
-                } else {
-                    let pad = width.saturating_sub(cell.width);
-                    let is_right = self.to_the_right.get(index) == Some(&true);
-                    let (left, right) = if is_right { (pad, 0) } else { (0, pad) };
-                    let left = if wraps_at.is_some() { 0 } else { left };
-                    shown_here.push_str(&line.repeat(1 + left));
-                    hide(marks, cell.from, cell.text.0);
-                    hide(marks, cell.text.1, cell.to);
-                    before = line.repeat(1 + right);
-                    if let Some(start) = wraps_at {
-                        marks.margins.push(Margin {
-                            line: row.at,
-                            first: 0,
-                            rest: start,
-                            label: String::new(),
-                        });
-                    }
-                }
-                if wraps_at.is_some() {
-                    // Nothing comes after it.
-                    let end = row.pipes.get(index + 1).copied();
-                    hide(marks, end.unwrap_or(row.line.len()), row.line.len());
-                    self.glyph(row.at + pipe, shown_here, marks);
-                    return;
-                }
+        let end = row.at + row.line.len();
+        let mut parts = Vec::new();
+        for (index, width) in self.widths.iter().enumerate() {
+            let (from, to) = Self::pipe(row, index);
+            let (from, mark) = if index == 0 {
+                (row.at, look.symbol("├", "|"))
             } else {
-                hide(marks, pipe + 1, row.line.len());
-            }
-            self.glyph(row.at + pipe, shown_here, marks);
+                (from, look.symbol("┼", "|"))
+            };
+            parts.push(frame(from, to, mark.into()));
+            let cell = row.cells.get(index);
+            let (from, to) = cell.map_or((end, end), |c| (row.at + c.from, row.at + c.to));
+            parts.push(frame(from, to, look.symbol("─", "-").repeat(width + 2)));
+        }
+        let (from, to) = Self::pipe(row, self.widths.len());
+        parts.push(frame(from, to, look.symbol("┤", "|").into()));
+        GridRow {
+            line: row.at,
+            start: row.at,
+            end,
+            parts,
         }
     }
 
-    fn glyph(&self, at: usize, text: String, marks: &mut Marks) {
-        let width = text.chars().count();
-        marks.glyphs.push(Glyph { at, width, text });
+    fn row(&self, row: &TableRow<'_>, marks: &mut Marks) {
+        let mut cells = Vec::new();
+        for (cell, width) in row.cells.iter().zip(self.widths) {
+            let (from, to) = cell.text;
+            let layout = Layout {
+                width: *width,
+                wrap: Wrap::Words,
+                cover: marks.cover(),
+                margins: &[],
+            };
+            let mut pieces = Vec::new();
+            let text = row.line.get(from..to).unwrap_or_default();
+            text::wrap_line(text, row.at + from, layout, (0, 0), &mut pieces);
+            cells.push(pieces);
+        }
+        let height = cells.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        for index in 0..height {
+            let grid_row = self.screen_row(row, &cells, index, marks);
+            marks.grid.push(grid_row);
+        }
+    }
+
+    /// One of the rows on the screen for a line of the table.
+    fn screen_row(
+        &self,
+        row: &TableRow<'_>,
+        cells: &[Vec<text::Row>],
+        index: usize,
+        marks: &Marks,
+    ) -> GridRow {
+        let line = self.paper.look.symbol("│", "|");
+        let line_end = row.at + row.line.len();
+        let start = if index == 0 {
+            row.at
+        } else {
+            let pieces = cells.iter().filter_map(|pieces| pieces.get(index));
+            pieces.map(|piece| piece.start).min().unwrap_or(line_end)
+        };
+        // The line on the left stands for what is before the first cell.
+        let first = if index == 0 {
+            Self::pipe(row, 0).1
+        } else {
+            start
+        };
+        let mut parts = vec![frame(start, first, line.into())];
+        let mut end = line_end;
+        for (column, width) in self.widths.iter().enumerate() {
+            let pieces = cells.get(column).map_or(&[][..], Vec::as_slice);
+            // Nothing is left of a cell that has ended.
+            let cell_end = pieces.last().map_or(line_end, |piece| piece.end);
+            let (from, mut to) = pieces
+                .get(index)
+                .map_or((cell_end, cell_end), |piece| (piece.start, piece.end));
+            let is_whole = index + 1 >= pieces.len();
+            let source = |from: usize, to: usize| {
+                let text = row.line.get(from - row.at..to - row.at);
+                text.unwrap_or_default()
+            };
+            // The space where it was wrapped may be outside of the column.
+            to = from + source(from, to).trim_end_matches(' ').len();
+            let clusters = shown(source(from, to), from, &marks.hidden);
+            let used: usize = clusters.map(|c| c.width).sum();
+            let pad = width.saturating_sub(used);
+            let is_right = self.to_the_right.get(column) == Some(&true);
+            let (left, right) = if is_right { (pad, 0) } else { (0, pad) };
+            parts.push(frame(from, from, " ".repeat(left + 1)));
+            if column < cells.len() {
+                parts.push(Part {
+                    from,
+                    to,
+                    frame: None,
+                });
+            }
+            parts.push(frame(to, to, " ".repeat(right + 1)));
+            let is_last = column + 1 == self.widths.len();
+            if is_last && !is_whole {
+                end = to;
+                parts.push(frame(to, to, line.into()));
+            } else {
+                let (from, to) = Self::pipe(row, column + 1);
+                parts.push(frame(from, to, line.into()));
+            }
+        }
+        GridRow {
+            line: row.at,
+            start,
+            end,
+            parts,
+        }
     }
 }

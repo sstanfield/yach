@@ -15,6 +15,8 @@ pub struct Cluster<'a> {
     /// Its bytes in the source, those of text can be others.
     pub len: usize,
     pub width: usize,
+    /// It is not text, but drawn around it.
+    pub is_frame: bool,
 }
 
 /// The clusters of a line, which starts at column 0 (for tabs).
@@ -39,6 +41,7 @@ pub fn clusters(line: &str) -> impl Iterator<Item = Cluster<'_>> {
             at,
             len,
             width,
+            is_frame: false,
         };
         at += len;
         column += width;
@@ -93,13 +96,35 @@ pub struct Margin {
     pub label: String,
 }
 
-/// Something else that is shown for one cluster, such as the padding of a table.
+/// A piece of a row in a table.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Glyph {
-    /// The byte where the cluster starts.
-    pub at: usize,
-    pub width: usize,
-    pub text: String,
+pub struct Part {
+    /// The bytes that it shows or stands for.
+    pub from: usize,
+    pub to: usize,
+    /// What is drawn there, if it is not the text itself.
+    pub frame: Option<String>,
+}
+
+/// A row on the screen that shows cells of a table side by side. The cells are not
+/// next to each other in the text when they are wrapped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridRow {
+    /// Where the line of the text starts that it belongs to.
+    pub line: usize,
+    /// The first byte that is shown. Later rows always have a later one: a cell that has
+    /// ended does not come back.
+    pub start: usize,
+    /// The byte after what is shown last.
+    pub end: usize,
+    pub parts: Vec<Part>,
+}
+
+impl GridRow {
+    /// Where the parts with text start, empty ones too: the cells of the line.
+    fn cells(&self) -> impl Iterator<Item = &Part> {
+        self.parts.iter().filter(|part| part.frame.is_none())
+    }
 }
 
 /// What is not shown as it is written, in the order of the text.
@@ -107,7 +132,67 @@ pub struct Glyph {
 pub struct Cover<'a> {
     /// Bytes that are not shown, from the first to the one after the last.
     pub hidden: &'a [(usize, usize)],
-    pub glyphs: &'a [Glyph],
+    pub grid: &'a [GridRow],
+}
+
+impl<'a> Cover<'a> {
+    fn grid_row(&self, start: usize) -> Option<&'a GridRow> {
+        let at = self.grid.binary_search_by_key(&start, |row| row.start);
+        at.ok().and_then(|at| self.grid.get(at))
+    }
+}
+
+/// The row that shows this byte.
+pub fn row_at(rows: &[Row], at: usize, cover: Cover<'_>) -> usize {
+    let last = rows
+        .partition_point(|row| row.start <= at)
+        .saturating_sub(1);
+    let grid_row = |index: usize| rows.get(index).and_then(|row| cover.grid_row(row.start));
+    let Some(line) = grid_row(last).map(|row| row.line) else {
+        return last;
+    };
+    // The cells of a line go on in several rows. The first one has all of them.
+    let is_same = |index: &usize| grid_row(*index).is_some_and(|row| row.line == line);
+    let first = (0..=last).rev().take_while(is_same).last().unwrap_or(last);
+    let cells_before = |row: &GridRow| row.cells().take_while(|cell| cell.from <= at).count();
+    let Some(cell) = grid_row(first).and_then(|row| cells_before(row).checked_sub(1)) else {
+        return first;
+    };
+    let shows = |index: &usize| {
+        let part = grid_row(*index).and_then(|row| row.cells().nth(cell));
+        part.is_some_and(|part| part.from <= at && part.from < part.to)
+    };
+    (first..=last).rev().find(shows).unwrap_or(first)
+}
+
+/// The clusters of a row as they are on the screen. Positions are those in the text.
+pub fn row_clusters<'a>(
+    text: &'a str,
+    row: Row,
+    cover: Cover<'a>,
+) -> impl Iterator<Item = Cluster<'a>> {
+    let source = move |from: usize, to: usize| {
+        let clusters = shown(text.get(from..to).unwrap_or_default(), from, cover.hidden);
+        clusters.map(move |cluster| Cluster {
+            at: from + cluster.at,
+            ..cluster
+        })
+    };
+    let grid = cover.grid_row(row.start);
+    let whole = grid.is_none().then(|| source(row.start, row.end));
+    let parts = grid.map_or(&[][..], |grid| &grid.parts);
+    let parts = parts.iter().flat_map(move |part| {
+        let frame = part.frame.as_deref();
+        let text = frame.is_none().then(|| source(part.from, part.to));
+        let frame = clusters(frame.unwrap_or_default()).map(|cluster| Cluster {
+            at: part.from,
+            len: part.to - part.from,
+            is_frame: true,
+            ..cluster
+        });
+        text.into_iter().flatten().chain(frame)
+    });
+    whole.into_iter().flatten().chain(parts)
 }
 
 /// How to wrap a text. Lists are in the order of the text.
@@ -124,24 +209,13 @@ pub struct Layout<'a> {
 pub fn shown<'a>(
     row: &'a str,
     offset: usize,
-    cover: Cover<'a>,
+    hidden: &'a [(usize, usize)],
 ) -> impl Iterator<Item = Cluster<'a>> {
-    let glyphs = cover.glyphs;
-    let first = glyphs.partition_point(|g| g.at < offset);
-    let mut glyphs = glyphs.get(first..).unwrap_or_default().iter().peekable();
-    let mut hidden = cover
-        .hidden
-        .get(cover.hidden.partition_point(|(_, end)| *end <= offset)..)
+    let mut hidden = hidden
+        .get(hidden.partition_point(|(_, end)| *end <= offset)..)
         .unwrap_or_default();
     clusters(row).map(move |cluster| {
         let at = offset + cluster.at;
-        if let Some(glyph) = glyphs.next_if(|g| g.at == at) {
-            return Cluster {
-                text: &glyph.text,
-                width: glyph.width,
-                ..cluster
-            };
-        }
         while let Some((_, rest)) = hidden.split_first().filter(|((_, end), _)| *end <= at) {
             hidden = rest;
         }
@@ -176,9 +250,26 @@ pub fn wrap(text: &str, from: usize, layout: Layout<'_>, rows: &mut Vec<Row>) {
         .iter()
         .skip_while(|m| m.line < from)
         .peekable();
+    let grid = layout.cover.grid;
+    let mut grid = grid
+        .get(grid.partition_point(|row| row.start < from)..)
+        .unwrap_or_default()
+        .iter()
+        .peekable();
     let mut start = from;
     while let Some(rest) = text.get(start..).filter(|rest| !rest.is_empty()) {
         let len = rest.find('\n').unwrap_or(rest.len());
+        if grid.peek().is_some_and(|row| row.line == start) {
+            while let Some(row) = grid.next_if(|row| row.line == start) {
+                rows.push(Row {
+                    start: row.start,
+                    end: row.end,
+                    indent: 0,
+                });
+            }
+            start += len + 1;
+            continue;
+        }
         let margin = margins.next_if(|m| m.line == start);
         // Some of the text always fits.
         let indent = |of: fn(&Margin) -> usize| margin.map_or(0, of).min(layout.width / 2);
@@ -194,7 +285,9 @@ pub fn wrap(text: &str, from: usize, layout: Layout<'_>, rows: &mut Vec<Row>) {
     }
 }
 
-fn wrap_line(
+/// Add the rows for one line that starts at offset. First and rest are the empty columns
+/// before the first row and before the others.
+pub fn wrap_line(
     line: &str,
     offset: usize,
     Layout {
@@ -203,11 +296,8 @@ fn wrap_line(
     (first, rest): (usize, usize),
     rows: &mut Vec<Row>,
 ) {
-    let glyphs = cover.glyphs;
-    let next = glyphs.get(glyphs.partition_point(|g| g.at < offset));
-    let is_plain = next.is_none_or(|g| g.at >= offset + line.len());
     // Most lines fit.
-    if is_plain && first + line.len() <= width && line.is_ascii() && !line.contains('\t') {
+    if first + line.len() <= width && line.is_ascii() && !line.contains('\t') {
         rows.push(Row {
             start: offset,
             end: offset + line.len(),
@@ -219,7 +309,7 @@ fn wrap_line(
     let (mut start, mut column, mut indent) = (0, 0, first);
     // The place after the last space of this row, and the columns up to there.
     let mut space: Option<(usize, usize)> = None;
-    for cluster in shown(line, offset, cover) {
+    for cluster in shown(line, offset, cover.hidden) {
         let end = cluster.at + cluster.len;
         if wrap == Wrap::Words && cluster.text == " " && indent + column >= width {
             // A space at the edge is not seen.
@@ -243,10 +333,7 @@ fn wrap_line(
             indent = rest;
         }
         column += cluster.width;
-        if cluster.width > 0 && line.get(cluster.at..end) != Some(cluster.text) {
-            // The columns of a table stay in one row.
-            space = None;
-        } else if cluster.text == " " {
+        if cluster.text == " " {
             space = Some((end, column));
         }
     }
@@ -283,7 +370,7 @@ mod tests {
         let layout = Layout {
             cover: Cover {
                 hidden: &[(4, 6), (8, 10)],
-                glyphs: &[],
+                grid: &[],
             },
             margins: &[margin],
             ..layout(7, Wrap::Words)
@@ -296,15 +383,7 @@ mod tests {
             .collect();
         assert_eq!(found, [(0, "x"), (0, "- **ab** cd "), (2, "ef")]);
         // A star with a mark on it is shown.
-        let widths = shown(
-            "*\u{301}*a",
-            0,
-            Cover {
-                hidden: &[(0, 1), (3, 4)],
-                glyphs: &[],
-            },
-        )
-        .map(|c| c.width);
+        let widths = shown("*\u{301}*a", 0, &[(0, 1), (3, 4)]).map(|c| c.width);
         assert!(widths.eq([1, 0, 1]));
     }
 
