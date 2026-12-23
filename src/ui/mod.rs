@@ -10,8 +10,10 @@ use crate::model::PermissionAnswer;
 use crate::model::state::{Activity, State};
 
 pub mod clipboard;
+pub mod diff;
 pub mod editor;
 mod line;
+mod markdown;
 mod permission;
 pub mod picker;
 pub mod sanitize;
@@ -254,11 +256,14 @@ impl Ui {
         }
 
         // The transcript keeps some rows, the rest is for the editor or panel.
-        let most = height - 1 - MIN_TRANSCRIPT;
+        let mut most = height - 1 - MIN_TRANSCRIPT;
         self.reserved = height - most;
         let (panel, drawing) = match (state.asks.front(), &mut self.picker) {
             (Some(ask), _) => {
                 let waiting = state.asks.len();
+                // It may take more than the editor: nobody can answer what they
+                // cannot see.
+                most = most.max(Panel::least(ask)).min(height - 1);
                 let size = (width, most);
                 let rows = self.panel.draw(ask, waiting, now, size, self.look);
                 (rows, None)
@@ -537,10 +542,14 @@ impl Ui {
     }
 
     /// Answer the oldest permission request with one of its options.
-    fn choose(&mut self, option: usize, state: &State, now: Instant) -> Option<Action> {
+    fn choose(&mut self, index: usize, state: &State, now: Instant) -> Option<Action> {
         let ask = state.asks.front()?;
-        let option = ask.ask.options.get(option)?;
+        let option = ask.ask.options.get(index)?;
         if !self.panel.may_answer(ask, now) {
+            return None;
+        }
+        if !self.panel.shows(index) {
+            self.say("make the window larger to see all answers", now);
             return None;
         }
         let answer = PermissionAnswer::Option(option.id.clone());

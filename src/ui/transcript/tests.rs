@@ -1,5 +1,7 @@
 use super::*;
-use crate::model::{AgentEvent, MessageId, Role, SessionId, ToolId, ToolPatch, ToolStatus};
+use crate::model::{
+    AgentEvent, Location, MessageId, Role, SessionId, ToolId, ToolPatch, ToolStatus,
+};
 
 const LOOK: Look = Look {
     color: false,
@@ -348,4 +350,119 @@ fn growing_is_the_same_as_new() {
         let fresh: Vec<_> = fresh.iter().map(|row| plain(row)).collect();
         assert_eq!(rows, fresh);
     }
+}
+
+/// Marks are not shown, but they are copied. Rows of a list line up.
+#[test]
+fn markdown_is_shown_without_marks_and_copied_with_them() {
+    let mut t = Test::new(16, 6);
+    let text = "- one **two** three four\n\n```\n**x**\n```";
+    // As it streams.
+    for c in text.chars() {
+        t.say("1", &c.to_string());
+        t.rows();
+    }
+    let rows = [
+        "  - one two",
+        "    three four",
+        "",
+        "  ```",
+        "  **x**",
+        "  ```",
+    ];
+    assert_eq!(t.rows(), rows);
+    assert_eq!(t.drag((0, 0), (15, 5)), text);
+    // From the t of two to the h of three, in what is seen.
+    assert_eq!(t.drag((8, 0), (5, 1)), "two** th");
+    assert_eq!(t.drag((0, 1), (4, 1)), "t", "in the margin");
+    // Another width is not another text.
+    t.view.resize(40, 6);
+    assert_eq!(t.rows()[0], "  - one two three four");
+    t.view.select(&t.state, 9, 0, Unit::Word);
+    assert_eq!(t.view.selected_text(&t.state).as_deref(), Some("two"));
+}
+
+fn edit(t: &mut Test, diff: Diff, line: Option<u64>) {
+    let event = AgentEvent::Tool {
+        session: SessionId("s".into()),
+        id: ToolId("e".into()),
+        patch: ToolPatch {
+            title: Some("edit".into()),
+            status: Some(ToolStatus::Failed),
+            locations: Some(vec![Location {
+                path: diff.path.clone(),
+                line,
+            }]),
+            edits: Some(vec![diff]),
+            content: Some(vec![ToolContent::Text("ok".into())]),
+            ..ToolPatch::default()
+        },
+    };
+    t.state.apply(event, t.now);
+}
+
+#[test]
+fn a_tool_says_which_file() {
+    let mut t = Test::new(30, 8);
+    let diff = Diff {
+        path: "/work/src/a.rs".into(),
+        old: None,
+        new: "x".into(),
+        is_part: false,
+    };
+    edit(&mut t, diff, None);
+    let id = ToolId("e".into());
+    assert!(t.rows()[0].starts_with("▾ edit · a.rs "));
+    let patch = ToolPatch {
+        title: Some("change src/a.rs".into()),
+        ..ToolPatch::default()
+    };
+    let session = SessionId("s".into());
+    t.state
+        .apply(AgentEvent::Tool { session, id, patch }, t.now);
+    assert!(t.rows()[0].starts_with("▾ change src/a.rs  "));
+}
+
+#[test]
+fn diffs_have_numbers_that_are_not_copied() {
+    let diff = Diff {
+        path: "a.rs".into(),
+        old: Some("same\nold\n".into()),
+        new: "same\na new line that is long\n".into(),
+        is_part: false,
+    };
+    let mut t = Test::new(20, 8);
+    edit(&mut t, diff.clone(), Some(99));
+    let rows = [
+        "▾ edit · a.rs      ✗",
+        "  a.rs",
+        "   99   same",
+        "  100 - old",
+        "  100 + a new line t",
+        "        hat is long",
+        "  ok",
+        "",
+    ];
+    assert_eq!(t.rows(), rows, "without color, as here");
+    let copied = "  same\n- old\n+ a new line that is long";
+    assert_eq!(t.drag((0, 2), (19, 5)), copied);
+    let part = Diff {
+        is_part: true,
+        ..diff
+    };
+    edit(&mut t, part, Some(1));
+    assert_eq!(t.rows()[2..4], ["    same", "  - old"]);
+}
+
+#[test]
+fn code_without_color_keeps_its_marks() {
+    let mut t = Test::new(20, 1);
+    t.say("1", "`a` **b**");
+    assert_eq!(t.rows(), ["  `a` b"]);
+    t.view = Transcript::new(Look {
+        color: true,
+        ..LOOK
+    });
+    t.view.resize(20, 1);
+    assert_eq!(t.rows(), ["  a b"]);
 }

@@ -7,11 +7,13 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use super::diff::{self, Mark};
 use super::line::{Color, Line, Look, Style};
+use super::markdown::{Markdown, Marks};
 use super::sanitize::SafeText;
-use super::text::{self, Row, Wrap};
+use super::text::{self, Layout, Margin, Row, Wrap};
 use crate::model::state::{Block, Kind, Level, State, Tool, ToolState};
-use crate::model::{PlanState, ToolContent};
+use crate::model::{Diff, PlanState, ToolContent};
 
 /// Columns left of the text.
 const GUTTER: usize = 2;
@@ -82,23 +84,24 @@ struct Body {
     /// How much of the block's growing text is in it.
     taken: usize,
     text: String,
-    /// The style from a byte on.
-    styles: Vec<(usize, Style)>,
+    marks: Marks,
+    markdown: Markdown,
     rows: Vec<Row>,
     /// Newlines in the text.
     lines: usize,
 }
 
 impl Body {
-    fn update(&mut self, block: &Block, width: usize, is_new: bool) {
+    fn update(&mut self, block: &Block, width: usize, is_new: bool, look: Look) {
         let mut wrapped = self.last_line();
         if is_new || self.revision != block.revision() || block.text().len() < self.taken {
             self.text.clear();
-            self.styles.clear();
+            self.marks.clear();
+            self.markdown = Markdown::default();
             self.taken = 0;
             self.lines = 0;
             self.revision = block.revision();
-            compose(block, &mut self.text, &mut self.styles);
+            compose(block, &mut self.text, &mut self.marks);
             self.lines = newlines(&self.text);
             wrapped = 0;
         }
@@ -115,7 +118,12 @@ impl Body {
         } else {
             SafeText::new(new)
         };
+        let grown = self.last_line();
         self.text.push_str(safe.as_str());
+        if let Some(base) = markdown_style(&block.kind) {
+            self.markdown
+                .mark(&self.text, grown, base, look.color, &mut self.marks);
+        }
         self.lines += newlines(safe.as_str());
         self.taken = block.text().len();
         // The last line may have grown, those before are done.
@@ -126,7 +134,13 @@ impl Body {
         } else {
             Wrap::Words
         };
-        text::wrap(&self.text, wrapped, width, how, &mut self.rows);
+        let layout = Layout {
+            width,
+            wrap: how,
+            hidden: &self.marks.hidden,
+            margins: &self.marks.margins,
+        };
+        text::wrap(&self.text, wrapped, layout, &mut self.rows);
     }
 
     /// Where the last line starts.
@@ -146,10 +160,18 @@ impl Body {
         after.saturating_sub(1)
     }
 
-    fn style_at(&self, at: usize) -> Style {
-        let after = self.styles.partition_point(|(from, _)| *from <= at);
-        let style = after.checked_sub(1).and_then(|i| self.styles.get(i));
-        style.map_or(Style::PLAIN, |(_, style)| *style)
+    fn is_hidden(&self, at: usize) -> bool {
+        let hidden = &self.marks.hidden;
+        let next = hidden.partition_point(|(_, end)| *end <= at);
+        hidden.get(next).is_some_and(|(start, _)| *start <= at)
+    }
+
+    /// What is in the margin of the row that starts here.
+    fn label(&self, start: usize) -> &str {
+        let margins = &self.marks.margins;
+        let margin = margins.binary_search_by_key(&start, |m| m.line);
+        let margin = margin.ok().and_then(|at| margins.get(at));
+        margin.map_or("", |m| &m.label)
     }
 }
 
@@ -162,40 +184,69 @@ fn is_exact(kind: &Kind) -> bool {
     matches!(kind, Kind::Tool(_))
 }
 
+/// The style of plain text where text is Markdown.
+fn markdown_style(kind: &Kind) -> Option<Style> {
+    match kind {
+        Kind::Answer => Some(Style::PLAIN),
+        Kind::Thought => Some(Style::DIM),
+        _ => None,
+    }
+}
+
+/// Write a change with line numbers in the margin, if they are known.
+fn compose_diff(diff: &Diff, tool: &Tool, text: &mut String, marks: &mut Marks) {
+    let line = |content: &str, style, text: &mut String, marks: &mut Marks| {
+        marks.style(text.len(), style);
+        text.push_str(SafeText::one_line(content).as_str());
+        text.push('\n');
+    };
+    line(&diff.path, Style::BOLD, text, marks);
+    // Agents that send a part of the file say where it is.
+    let place = tool.locations.iter().find(|l| l.path == diff.path);
+    let first = place.and_then(|l| usize::try_from(l.line?).ok());
+    let lines = diff::lines(diff, first.unwrap_or(1).max(1));
+    let highest = lines.iter().filter_map(|l| l.number).max();
+    let digits = highest.map_or(0, |n| n.to_string().len());
+    for part in lines {
+        let first = if digits > 0 { digits + 1 } else { 0 };
+        marks.margins.push(Margin {
+            line: text.len(),
+            first,
+            rest: first + 2,
+            label: part
+                .number
+                .map_or(String::new(), |n| format!("{n:>digits$}")),
+        });
+        let content = SafeText::exact(&part.text);
+        marks.style(text.len(), diff_style(part.mark));
+        text.push_str(content.as_str());
+        text.push('\n');
+    }
+}
+
+pub fn diff_style(mark: Mark) -> Style {
+    match mark {
+        Mark::Same => Style::PLAIN,
+        Mark::Old => Style::color(Color::Red),
+        Mark::New => Style::color(Color::Green),
+        Mark::Note => Style::DIM,
+    }
+}
+
 /// Write the part of a block that does not grow.
-fn compose(block: &Block, text: &mut String, styles: &mut Vec<(usize, Style)>) {
+fn compose(block: &Block, text: &mut String, marks: &mut Marks) {
+    if let Kind::Tool(tool) = &block.kind {
+        compose_tool(tool, text, marks);
+        return;
+    }
     let mut line = |content: &str, style: Style| {
-        styles.push((text.len(), style));
+        marks.style(text.len(), style);
         text.push_str(SafeText::exact(content).as_str());
         if !text.ends_with('\n') {
             text.push('\n');
         }
     };
     match &block.kind {
-        Kind::Tool(tool) => {
-            for (name, value) in &tool.input {
-                line(&format!("{name}: {value}"), Style::DIM);
-            }
-            for content in &tool.content {
-                match content {
-                    ToolContent::Text(content) => line(content, Style::PLAIN),
-                    ToolContent::Diff { path, old, new } => {
-                        line(path, Style::BOLD);
-                        for old in old.iter().flat_map(|old| old.lines()) {
-                            line(&format!("- {old}"), Style::color(Color::Red));
-                        }
-                        for new in new.lines() {
-                            line(&format!("+ {new}"), Style::color(Color::Green));
-                        }
-                    }
-                }
-            }
-            line("", Style::PLAIN);
-            // Only the style of what follows was wanted.
-            if text.ends_with("\n\n") || text == "\n" {
-                text.pop();
-            }
-        }
         Kind::Plan(entries) => {
             for entry in entries {
                 let (mark, style) = match entry.state {
@@ -207,21 +258,59 @@ fn compose(block: &Block, text: &mut String, styles: &mut Vec<(usize, Style)>) {
                 line(&format!("{mark} {entry}"), style);
             }
         }
-        Kind::Prompt => styles.push((0, Style::BOLD)),
-        Kind::Thought => styles.push((0, Style::DIM)),
-        Kind::Notice(Level::Error) => styles.push((0, Style::color(Color::Red))),
-        Kind::Notice(Level::Info) => styles.push((0, Style::color(Color::Yellow))),
-        Kind::Answer => {}
+        Kind::Prompt => marks.style(0, Style::BOLD),
+        Kind::Notice(Level::Error) => marks.style(0, Style::color(Color::Red)),
+        Kind::Notice(Level::Info) => marks.style(0, Style::color(Color::Yellow)),
+        // Markdown, or done above.
+        Kind::Answer | Kind::Thought | Kind::Tool(_) => {}
     }
+}
+
+fn compose_tool(tool: &Tool, text: &mut String, marks: &mut Marks) {
+    let line = |content: &str, style: Style, text: &mut String, marks: &mut Marks| {
+        marks.style(text.len(), style);
+        text.push_str(SafeText::exact(content).as_str());
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    };
+    for (name, value) in &tool.input {
+        line(&format!("{name}: {value}"), Style::DIM, text, marks);
+    }
+    for edit in &tool.edits {
+        compose_diff(edit, tool, text, marks);
+    }
+    for content in &tool.content {
+        match content {
+            ToolContent::Text(content) => line(content, Style::PLAIN, text, marks),
+            ToolContent::Diff(diff) => compose_diff(diff, tool, text, marks),
+        }
+    }
+    // For the output that follows.
+    marks.style(text.len(), Style::PLAIN);
 }
 
 /// The text of the header, for the kinds that have one.
 fn header(block: &Block) -> Option<String> {
     match &block.kind {
-        Kind::Tool(tool) if tool.title.is_empty() => Some("tool".into()),
-        Kind::Tool(tool) => Some(SafeText::one_line(&tool.title).as_str().into()),
+        Kind::Tool(tool) => Some(SafeText::one_line(&tool_title(tool)).as_str().into()),
         Kind::Thought => Some("thought".into()),
         _ => None,
+    }
+}
+
+/// Some agents only send the name of the tool. Then the file says more.
+fn tool_title(tool: &Tool) -> String {
+    let title = if tool.title.is_empty() {
+        "tool"
+    } else {
+        &tool.title
+    };
+    let file = tool.locations.first().map(|l| l.path.trim_end_matches('/'));
+    let name = file.and_then(|path| path.rsplit('/').next());
+    match name.filter(|name| !name.is_empty() && !title.contains(name)) {
+        Some(name) => format!("{title} · {name}"),
+        None => title.into(),
     }
 }
 
@@ -298,7 +387,7 @@ impl Transcript {
         let width = self.width.saturating_sub(GUTTER).max(1);
         let is_new = !self.bodies.contains_key(&block);
         let body = self.bodies.entry(block).or_default();
-        body.update(content, width, is_new);
+        body.update(content, width, is_new, self.look);
         Some(body)
     }
 
@@ -648,11 +737,19 @@ impl Transcript {
                 let Some(body) = self.bodies.get(&block) else {
                     return line.finish();
                 };
-                let start = body.rows.get(index).map_or(0, |row| row.start);
+                let (start, indent) = body.rows.get(index).map_or((0, 0), |r| (r.start, r.indent));
                 let row = body.row(index);
-                for cluster in text::clusters(row) {
+                if indent > 0 {
+                    let end = line.left().saturating_sub(indent);
+                    line.text(body.label(start), Style::DIM);
+                    line.spaces(line.left().saturating_sub(end), Style::PLAIN);
+                }
+                for cluster in text::shown(row, start, &body.marks.hidden) {
                     let at = start + cluster.at;
-                    let style = body.style_at(at).reversed(is_selected(true, at));
+                    if cluster.width == 0 && body.is_hidden(at) {
+                        continue;
+                    }
+                    let style = body.marks.style_at(at).reversed(is_selected(true, at));
                     if !line.cluster(cluster.text, cluster.width, style) {
                         break;
                     }
@@ -721,6 +818,8 @@ impl Transcript {
         };
         let same = |point| (point, point);
         let title;
+        let mut indent = 0;
+        let mut hidden: &[(usize, usize)] = &[];
         let (body, start, row) = match part {
             Part::Space => {
                 let body = state.blocks.get(block).is_some_and(|b| header(b).is_none());
@@ -732,12 +831,15 @@ impl Transcript {
             }
             Part::Body(index) => {
                 let body = self.bodies.get(&block)?;
-                (true, body.rows.get(index)?.start, body.row(index))
+                let row = body.rows.get(index)?;
+                indent = row.indent;
+                hidden = &body.marks.hidden;
+                (true, row.start, body.row(index))
             }
         };
         let point = |at| Point { block, body, at };
-        let mut column = 0;
-        for cluster in text::clusters(row) {
+        let mut column = indent;
+        for cluster in text::shown(row, start, hidden) {
             column += cluster.width;
             if x < column {
                 let at = start + cluster.at;

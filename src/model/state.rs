@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::{
-    AgentCommand, AgentEvent, AgentInfo, CloseReason, Command, Features, Location, MessageId,
+    AgentCommand, AgentEvent, AgentInfo, CloseReason, Command, Diff, Features, Location, MessageId,
     PermissionAsk, PermissionId, PlanEntry, Request, Role, SessionId, SessionOption, StopReason,
     ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState, Usage,
 };
@@ -52,6 +52,8 @@ pub struct Tool {
     pub state: ToolState,
     pub input: Vec<(String, String)>,
     pub content: Vec<ToolContent>,
+    /// The changes that its arguments ask for.
+    pub edits: Vec<Diff>,
     pub kind: Option<ToolKind>,
     pub locations: Vec<Location>,
     /// `None` when it ran before the session was loaded.
@@ -518,7 +520,7 @@ impl State {
                 ask.options.sort_by_key(|option| option.kind);
                 // The same details go to the tool in the transcript.
                 self.tool(ask.tool.clone(), ask.details.clone(), now);
-                self.asks.push_back(Ask { request, ask });
+                self.asks.push_back(Ask { request, ask: *ask });
             }
             AgentEvent::Options { options, .. } => self.options = options,
             AgentEvent::Commands { commands, .. } => self.commands = commands,
@@ -628,6 +630,7 @@ impl State {
                     state: ToolState::Pending,
                     input: Vec::new(),
                     content: Vec::new(),
+                    edits: Vec::new(),
                     kind: None,
                     locations: Vec::new(),
                     started: (!self.replay).then_some(now),
@@ -659,6 +662,10 @@ impl State {
         if let Some(input) = patch.input {
             tool.input = input;
         }
+        if let Some(mut edits) = patch.edits {
+            edits.iter_mut().for_each(shorten);
+            tool.edits = edits;
+        }
         // A question about a tool can know less about it than the call.
         let kind = patch.kind.filter(|kind| *kind != ToolKind::Other);
         tool.kind = kind.or(tool.kind).or(patch.kind);
@@ -684,10 +691,7 @@ impl State {
                         self.lines += newlines(text);
                         drop_middle(text, 0);
                     }
-                    ToolContent::Diff { old, new, .. } => {
-                        drop_middle(new, 0);
-                        old.as_mut().map(|old| drop_middle(old, 0));
-                    }
+                    ToolContent::Diff(diff) => shorten(diff),
                 }
             }
             tool.content = content;
@@ -703,6 +707,13 @@ impl State {
     }
 }
 
+fn shorten(diff: &mut Diff) {
+    drop_middle(&mut diff.new, 0);
+    if let Some(old) = &mut diff.old {
+        drop_middle(old, 0);
+    }
+}
+
 /// The files that a tool changed, as far as the agent says so.
 fn changed_files(tool: &Tool) -> impl Iterator<Item = String> + '_ {
     let changes = matches!(
@@ -711,7 +722,7 @@ fn changed_files(tool: &Tool) -> impl Iterator<Item = String> + '_ {
     );
     let named = tool.locations.iter().filter(move |_| changes);
     let diffs = tool.content.iter().filter_map(|content| match content {
-        ToolContent::Diff { path, .. } => Some(path.clone()),
+        ToolContent::Diff(diff) => Some(diff.path.clone()),
         ToolContent::Text(_) => None,
     });
     named.map(|location| location.path.clone()).chain(diffs)
@@ -916,7 +927,7 @@ mod tests {
         let event = AgentEvent::Permission {
             session: sid(),
             request: PermissionId(1),
-            ask,
+            ask: ask.into(),
         };
         state.apply(event, Instant::now());
         let kinds = state.asks[0].ask.options.iter().map(|o| o.kind);
@@ -950,11 +961,12 @@ mod tests {
             "3",
             patch(ToolKind::Edit, ToolStatus::Failed, "failed"),
         );
-        let diff = ToolContent::Diff {
+        let diff = ToolContent::Diff(Diff {
             path: "diff".into(),
             old: None,
             new: "x".into(),
-        };
+            is_part: false,
+        });
         let content = ToolPatch {
             content: Some(vec![diff]),
             status: Some(done),

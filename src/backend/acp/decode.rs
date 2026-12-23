@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use crate::model::{
-    AgentCommand, AgentEvent, AgentInfo, Choice, Cost, Features, Location, MessageId,
+    AgentCommand, AgentEvent, AgentInfo, Choice, Cost, Diff, Features, Location, MessageId,
     PermissionAsk, PermissionKind, PermissionOption, PlanEntry, PlanState, Role, SessionId,
     SessionOption, SessionSummary, StopReason, ToolContent, ToolId, ToolKind, ToolPatch,
     ToolStatus, Usage,
@@ -180,11 +180,12 @@ fn block(value: &Value) -> String {
 fn tool_content(value: &Value) -> ToolContent {
     match value.get("type").and_then(Value::as_str) {
         Some("content") => ToolContent::Text(block(value.get("content").unwrap_or(&Value::Null))),
-        Some("diff") => ToolContent::Diff {
+        Some("diff") => ToolContent::Diff(Diff {
             path: string(value, "path").unwrap_or_default(),
             old: string(value, "oldText"),
             new: string(value, "newText").unwrap_or_default(),
-        },
+            is_part: false,
+        }),
         Some(other) => ToolContent::Text(format!("[{other}]")),
         None => ToolContent::Text(String::new()),
     }
@@ -226,6 +227,19 @@ fn tool_input(value: &Value) -> Option<Vec<(String, String)>> {
         Value::Object(fields) => Some(fields.iter().map(|(k, v)| (k.clone(), text(v))).collect()),
         other => Some(vec![("input".into(), text(other))]),
     }
+}
+
+/// goose sends an edit as arguments: a file, and a text in it before and after.
+/// These are all, so nothing is left out when they are shown as a change.
+fn edit_of(input: &[(String, String)]) -> Option<Diff> {
+    let get = |name: &str| input.iter().find(|(n, _)| n == name).map(|(_, v)| v);
+    let (path, before, after) = (get("path")?, get("before")?, get("after")?);
+    (input.len() == 3).then(|| Diff {
+        path: path.clone(),
+        old: Some(before.clone()),
+        new: after.clone(),
+        is_part: true,
+    })
 }
 
 /// goose sends the output of a running tool like this.
@@ -273,6 +287,8 @@ fn tool_patch(value: &Value) -> ToolPatch {
             line: None,
         }])
     });
+    let edit = input.as_deref().and_then(edit_of);
+    let input = input.map(|input| if edit.is_some() { Vec::new() } else { input });
     ToolPatch {
         title: string(value, "title"),
         kind,
@@ -280,6 +296,8 @@ fn tool_patch(value: &Value) -> ToolPatch {
         content: optional_list(value, "content").map(|c| c.iter().map(tool_content).collect()),
         live_output: live_output(value),
         locations,
+        // Other arguments take the place of an edit.
+        edits: input.is_some().then(|| edit.into_iter().collect()),
         input,
     }
 }
@@ -490,11 +508,12 @@ mod tests {
         };
         assert_eq!(patch.locations, Some(vec![location]));
         let text = |t: &str| ToolContent::Text(t.into());
-        let diff = ToolContent::Diff {
+        let diff = ToolContent::Diff(Diff {
             path: "/a".into(),
             old: None,
             new: "n".into(),
-        };
+            is_part: false,
+        });
         assert_eq!(
             patch.content.unwrap(),
             [

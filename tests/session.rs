@@ -2,6 +2,7 @@
 //! in the comments are the requirements in docs/DESIGN.md.
 #![allow(clippy::unwrap_used, reason = "a panic is how a test fails")]
 
+#[macro_use]
 mod common;
 
 use std::fs;
@@ -13,15 +14,6 @@ use std::time::Duration;
 use common::tmux::Tmux;
 
 const SIZE: (usize, usize) = (100, 30);
-
-macro_rules! skip_without_tmux {
-    () => {
-        if std::env::var_os("YACH_NO_TMUX").is_some() {
-            eprintln!("skipped, YACH_NO_TMUX is set: {}", module_path!());
-            return;
-        }
-    };
-}
 
 fn start(args: &str, mode: &str) -> Tmux {
     let t = Tmux::yach(SIZE, args, mode);

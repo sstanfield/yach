@@ -15,8 +15,8 @@ use yach::model::*;
 
 const HELP: &str = "\
 Prompts: hello, count N (lines at once), stream N (slowly), fast N (10,000 a second), flood N (as fast as \
-possible), tools, plan, evil (control sequences), ask, long, two (requests), wait, \
-crash, panic";
+possible), tools, plan, evil (control sequences), ask, long, two (requests), edit, \
+markdown, commands (to complete), wait, crash, panic";
 
 fn sid() -> SessionId {
     SessionId(SESSION.into())
@@ -79,6 +79,27 @@ fn plan(states: [PlanState; 3]) -> Step {
         entries: names.into_iter().zip(states).map(entry).collect(),
     })
 }
+
+const MARKDOWN: &str = "\
+# What I found
+
+The test in `parser.rs` **fails**, and *only* there. Patterns such as *.rs stay.
+
+1. An empty input is not accepted, which is what this item says in many more words \
+than fit in a row.
+2. **Bold** item
+
+> A quote
+
+| a | b |
+|---|---|
+| 1 | **2** |
+
+```rust
+let a = **b;
+```
+Done.
+";
 
 fn script(prompt: &str) -> Vec<Step> {
     let (word, rest) = prompt.split_once(' ').unwrap_or((prompt, ""));
@@ -183,6 +204,55 @@ fn script(prompt: &str) -> Vec<Step> {
             Step::Ask(ask("q", "second")),
             say("thank you"),
         ],
+        "edit" => {
+            let old: String = (1..=20).map(|n| format!("    line {n}\n")).collect();
+            let new = old.replace("line 9\n", "line nine, a longer one\n    line 9.5\n");
+            let details = ToolPatch {
+                title: Some("edit src/main.rs".into()),
+                input: Some(vec![]),
+                locations: Some(vec![Location {
+                    path: "src/main.rs".into(),
+                    line: Some(95),
+                }]),
+                edits: Some(vec![Diff {
+                    path: "src/main.rs".into(),
+                    old: Some(old),
+                    new,
+                    is_part: false,
+                }]),
+                ..ToolPatch::default()
+            };
+            // Failed ones are not folded.
+            let patch = ToolPatch {
+                status: Some(ToolStatus::Failed),
+                ..details.clone()
+            };
+            let ask = PermissionAsk {
+                details,
+                ..ask("d", "")
+            };
+            let edit = AgentEvent::Tool {
+                session: sid(),
+                id: ToolId("d".into()),
+                patch,
+            };
+            vec![Step::Ask(ask), Step::Event(edit), say("edited")]
+        }
+        "markdown" => MARKDOWN
+            .split_inclusive(' ')
+            .flat_map(|piece| [say(piece), pause(5)])
+            .collect(),
+        "commands" => {
+            let command = |name: &str| AgentCommand {
+                name: name.into(),
+                description: String::new(),
+                hint: None,
+            };
+            vec![Step::Event(AgentEvent::Commands {
+                session: sid(),
+                commands: ["compact", "deploy", "evil\x1b[2J"].map(command).into(),
+            })]
+        }
         "wait" => vec![say("waiting"), pause(60_000)],
         "crash" => vec![say("last words"), Step::Crash],
         _ => vec![say(&format!("you said: {prompt}"))],

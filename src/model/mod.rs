@@ -84,7 +84,8 @@ pub enum AgentEvent {
     Permission {
         session: SessionId,
         request: PermissionId,
-        ask: PermissionAsk,
+        /// In a box, it is much larger than the others.
+        ask: Box<PermissionAsk>,
     },
     /// All options, they replace the ones before.
     Options {
@@ -213,6 +214,9 @@ pub struct ToolPatch {
     pub locations: Option<Vec<Location>>,
     /// The arguments: names, and values as text.
     pub input: Option<Vec<(String, String)>>,
+    /// What the arguments say that will change, when they are an edit. Those
+    /// arguments are not in the input.
+    pub edits: Option<Vec<Diff>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,12 +244,18 @@ pub enum ToolStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolContent {
     Text(String),
-    Diff {
-        path: String,
-        /// `None` for a new file.
-        old: Option<String>,
-        new: String,
-    },
+    Diff(Diff),
+}
+
+/// A change to a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diff {
+    pub path: String,
+    /// `None` for a new file.
+    pub old: Option<String>,
+    pub new: String,
+    /// The texts are a part of the file, and nobody knows which lines.
+    pub is_part: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -311,7 +311,7 @@ impl Connection {
         Output::event(AgentEvent::Permission {
             session,
             request,
-            ask,
+            ask: ask.into(),
         })
     }
 

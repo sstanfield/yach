@@ -2,6 +2,7 @@
 //! comments are the requirements in docs/DESIGN.md.
 #![allow(clippy::unwrap_used, reason = "a panic is how a test fails")]
 
+#[macro_use]
 mod common;
 
 use std::time::{Duration, Instant};
@@ -11,15 +12,6 @@ use common::tmux::{self, Tmux, demo_path};
 const SIZE: (usize, usize) = (80, 24);
 
 /// Without tmux these tests fail, unless the person who runs them says it is fine.
-macro_rules! skip_without_tmux {
-    () => {
-        if std::env::var_os("YACH_NO_TMUX").is_some() {
-            eprintln!("skipped, YACH_NO_TMUX is set: {}", module_path!());
-            return;
-        }
-    };
-}
-
 /// The row with this text.
 fn find(screen: &str, text: &str) -> usize {
     let row = screen.lines().position(|row| row.contains(text));

@@ -2,11 +2,14 @@
 
 use std::time::{Duration, Instant};
 
+use super::diff;
 use super::line::{Color, Line, Look, Style};
+use super::markdown::Marks;
 use super::sanitize::SafeText;
-use super::text::{self, Row, Wrap};
-use crate::model::PermissionId;
+use super::text::{self, Layout, Row, Wrap};
+use super::transcript::diff_style;
 use crate::model::state::Ask;
+use crate::model::{PermissionId, ToolContent};
 
 /// Keys and clicks before the user could read the question do not count.
 const TOO_SOON: Duration = Duration::from_millis(300);
@@ -23,24 +26,49 @@ pub struct Panel {
     scroll: usize,
     /// How far the details can scroll.
     most: usize,
-    /// The rows of the options: the first one, and how many there are.
+    /// The rows of the options: the first one, and how many can be seen.
     options: (usize, usize),
 }
 
-/// The details of a request as text.
-fn details(ask: &Ask) -> String {
+/// The details of a request as text, and the style from a byte on.
+fn details(ask: &Ask) -> (String, Marks) {
     let details = &ask.ask.details;
+    let mut marks = Marks::default();
     let mut out = String::new();
+    let mut add = |line: &str, style| {
+        marks.style(out.len(), style);
+        out.push_str(SafeText::exact(line).as_str());
+        out.push('\n');
+    };
     for (name, value) in details.input.iter().flatten() {
-        out.push_str(&format!("{name}: {value}\n"));
+        add(&format!("{name}: {value}"), Style::PLAIN);
     }
+    let contents = details.content.iter().flatten();
+    let diffs = contents.clone().filter_map(|content| match content {
+        ToolContent::Diff(diff) => Some(diff),
+        ToolContent::Text(_) => None,
+    });
+    let diffs: Vec<_> = details.edits.iter().flatten().chain(diffs).collect();
     for location in details.locations.iter().flatten() {
-        out.push_str(&format!("path: {}\n", location.path));
+        if diffs.iter().all(|diff| diff.path != location.path) {
+            add(&format!("path: {}", location.path), Style::PLAIN);
+        }
+    }
+    for content in contents {
+        if let ToolContent::Text(text) = content {
+            add(text, Style::PLAIN);
+        }
+    }
+    for diff in diffs {
+        add(&format!("path: {}", diff.path), Style::PLAIN);
+        for line in diff::lines(diff, 1) {
+            add(&line.text, diff_style(line.mark));
+        }
     }
     if out.is_empty() {
         out.push_str("The agent gave no details.\n");
     }
-    SafeText::exact(&out).as_str().to_string()
+    (out, marks)
 }
 
 impl Panel {
@@ -78,13 +106,17 @@ impl Panel {
             },
         )];
 
-        let text = details(ask);
+        let (text, marks) = details(ask);
         let mut wrapped: Vec<Row> = Vec::new();
         text::wrap(
             &text,
             0,
-            width.saturating_sub(2),
-            Wrap::Anywhere,
+            Layout {
+                width: width.saturating_sub(2),
+                wrap: Wrap::Anywhere,
+                hidden: &[],
+                margins: &[],
+            },
             &mut wrapped,
         );
         let options = ask.ask.options.len();
@@ -93,8 +125,9 @@ impl Panel {
         self.most = wrapped.len().saturating_sub(room);
         self.scroll = self.scroll.min(self.most);
         for part in wrapped.iter().skip(self.scroll).take(room) {
+            let style = marks.style_at(part.start);
             let part = text.get(part.start..part.end).unwrap_or_default();
-            rows.push(row(&format!("  {part}"), Style::PLAIN));
+            rows.push(row(&format!("  {part}"), style));
         }
         if self.most > 0 {
             let last = self.scroll + room;
@@ -111,7 +144,19 @@ impl Panel {
             rows.push(row(&format!("  {}. {name}", index + 1), Style::PLAIN));
         }
         rows.truncate(height.max(1));
+        self.options.1 = rows.len().saturating_sub(self.options.0);
         rows
+    }
+
+    /// The rows it needs to show something of everything.
+    pub fn least(ask: &Ask) -> usize {
+        // The title, details and how to scroll them.
+        ask.ask.options.len() + 3
+    }
+
+    /// Whether the option is on the screen. Others cannot be chosen.
+    pub fn shows(&self, option: usize) -> bool {
+        option < self.options.1
     }
 
     /// Scroll the details, down if positive.
@@ -142,7 +187,7 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{PermissionAsk, PermissionKind, PermissionOption, ToolId, ToolPatch};
+    use crate::model::{Diff, PermissionAsk, PermissionKind, PermissionOption, ToolId, ToolPatch};
 
     const LOOK: Look = Look {
         color: false,
@@ -186,6 +231,34 @@ mod tests {
         panel.draw(&two, 1, start + TOO_SOON, (40, 9), LOOK);
         assert!(!panel.may_answer(&two, start + TOO_SOON));
         assert!(panel.may_answer(&two, start + TOO_SOON * 2));
+    }
+
+    #[test]
+    fn what_cannot_be_seen_cannot_be_chosen() {
+        let ask = ask(1, "ls");
+        let mut panel = Panel::default();
+        panel.draw(&ask, 1, Instant::now(), (30, 3), LOOK);
+        assert!(panel.shows(0) && !panel.shows(1));
+        panel.draw(&ask, 1, Instant::now(), (30, 2), LOOK);
+        assert!(!panel.shows(0));
+        panel.draw(&ask, 1, Instant::now(), (30, Panel::least(&ask)), LOOK);
+        assert!(panel.shows(1));
+    }
+
+    #[test]
+    fn a_change_is_shown_as_one() {
+        let mut ask = ask(1, "");
+        ask.ask.details.input = Some(vec![]);
+        ask.ask.details.edits = Some(vec![Diff {
+            path: "a\u{202e}".into(),
+            old: Some("x\ny\n".into()),
+            new: "x\nz\u{200b}\n".into(),
+            is_part: true,
+        }]);
+        let rows = Panel::default().draw(&ask, 1, Instant::now(), (40, 20), LOOK);
+        let expected = ["  path: a\u{fffd}", "    x", "  - y", "  + z\u{fffd}"];
+        let shown: Vec<&str> = rows.iter().map(|r| r.trim_end_matches("\x1b[K")).collect();
+        assert_eq!(shown[1..5], expected);
     }
 
     /// Requirement S3.

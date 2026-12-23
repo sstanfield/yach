@@ -2,9 +2,10 @@
 
 use std::fmt::Write as _;
 
-use crate::model::ToolContent;
 use crate::model::state::{Block, Kind, State, Tool, ToolState};
+use crate::model::{Diff, ToolContent};
 use crate::model::{PlanEntry, PlanState};
+use crate::ui::diff;
 use crate::ui::sanitize::SafeText;
 
 /// The whole transcript, nothing folded. The text is as safe as on the screen.
@@ -82,24 +83,27 @@ fn write_tool(out: &mut String, tool: &Tool, live: &str) {
         let _ = writeln!(out, "{}:\n", SafeText::one_line(name));
         exact(out, "", value);
     }
+    for edit in &tool.edits {
+        write_diff(out, edit);
+    }
     for content in &tool.content {
         match content {
             ToolContent::Text(text) => exact(out, "", text),
-            ToolContent::Diff { path, old, new } => {
-                let mut diff = format!("+++ {path}\n");
-                for line in old.iter().flat_map(|old| old.lines()) {
-                    let _ = writeln!(diff, "-{line}");
-                }
-                for line in new.lines() {
-                    let _ = writeln!(diff, "+{line}");
-                }
-                exact(out, "diff", &diff);
-            }
+            ToolContent::Diff(diff) => write_diff(out, diff),
         }
     }
     if !live.is_empty() {
         exact(out, "", live);
     }
+}
+
+fn write_diff(out: &mut String, diff: &Diff) {
+    let mut text = format!("+++ {}\n", diff.path);
+    for line in diff::lines(diff, 1) {
+        text.push_str(&line.text);
+        text.push('\n');
+    }
+    exact(out, "diff", &text);
 }
 
 /// A code block with everything visible.
@@ -259,11 +263,12 @@ mod tests {
                     input: Some(vec![(evil.into(), evil.into())]),
                     content: Some(vec![
                         ToolContent::Text(evil.into()),
-                        ToolContent::Diff {
+                        ToolContent::Diff(Diff {
                             path: evil.into(),
                             old: Some(evil.into()),
-                            new: evil.into(),
-                        },
+                            new: format!("{evil} x"),
+                            is_part: false,
+                        }),
                     ]),
                     live_output: Some(evil.into()),
                     ..ToolPatch::default()

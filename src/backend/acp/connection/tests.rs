@@ -159,7 +159,12 @@ fn tell(story: &mut String, speaker: &mut Option<(Role, bool)>, event: AgentEven
             let kinds: Vec<_> = ask.options.iter().map(|o| o.kind).collect();
             use PermissionKind::{AllowAlways, AllowOnce, RejectAlways, RejectOnce};
             assert_eq!(kinds, [AllowAlways, AllowOnce, RejectOnce, RejectAlways]);
-            format!("ask {:?}", ask.details.input.unwrap())
+            let edits = ask.details.edits.unwrap();
+            let edits = edits
+                .iter()
+                .map(|e| format!("edit {:?} {:?} {:?}\n", e.path, e.old, e.new));
+            let edits: String = edits.collect();
+            format!("{edits}ask {:?}", ask.details.input.unwrap())
         }
         AgentEvent::Turn {
             state: TurnState::Idle(reason),
@@ -193,7 +198,8 @@ fn a_session_with_goose() {
         "idle Done",
         r#"ask [("command", "echo rejected")]"#,
         "idle Done",
-        r#"ask [("after", "BETA"), ("before", "beta"), ("path", "notes.txt")]"#,
+        r#"edit "notes.txt" Some("beta") "BETA""#,
+        "ask []",
         "Agent: done",
         "idle Done",
         r#"ask [("command", "echo one")]"#,

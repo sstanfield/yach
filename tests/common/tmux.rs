@@ -38,6 +38,8 @@ impl Tmux {
             "-e",
             &format!("XDG_STATE_HOME={}", tmux.state.display()),
             "-e",
+            &format!("XDG_CONFIG_HOME={}/config", tmux.state.display()),
+            "-e",
             "LC_ALL=en_US.UTF-8",
             "-e",
             "NO_COLOR=",

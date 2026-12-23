@@ -5,6 +5,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 
+/// Return from a test that needs tmux if the user does not want those.
+#[allow(unused_macros, reason = "as above")]
+macro_rules! skip_without_tmux {
+    () => {
+        if std::env::var_os("YACH_NO_TMUX").is_some() {
+            eprintln!("skipped, YACH_NO_TMUX is set: {}", module_path!());
+            return;
+        }
+    };
+}
+
 pub mod tmux;
 
 /// The path of an example, built from the source as it is now. `cargo test --test x`

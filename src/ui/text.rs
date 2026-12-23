@@ -69,6 +69,57 @@ fn cluster_len(text: &str) -> usize {
 pub struct Row {
     pub start: usize,
     pub end: usize,
+    /// Empty columns before it, or those of a label.
+    pub indent: usize,
+}
+
+/// Columns left of a line that are not part of the text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Margin {
+    /// Where the line starts, in bytes.
+    pub line: usize,
+    /// For the first row of the line.
+    pub first: usize,
+    /// For the other rows.
+    pub rest: usize,
+    /// Shown in the first row.
+    pub label: String,
+}
+
+/// How to wrap a text. Lists are in the order of the text.
+#[derive(Debug, Clone, Copy)]
+pub struct Layout<'a> {
+    pub width: usize,
+    pub wrap: Wrap,
+    /// Bytes that are not shown, from the first to the one after the last.
+    pub hidden: &'a [(usize, usize)],
+    pub margins: &'a [Margin],
+}
+
+/// The clusters of a row with their width on the screen: nothing for hidden ones.
+/// Offset is where the row starts in the text.
+pub fn shown<'a>(
+    row: &'a str,
+    offset: usize,
+    hidden: &'a [(usize, usize)],
+) -> impl Iterator<Item = Cluster<'a>> {
+    let mut hidden = hidden
+        .get(hidden.partition_point(|(_, end)| *end <= offset)..)
+        .unwrap_or_default();
+    clusters(row).map(move |cluster| {
+        let at = offset + cluster.at;
+        while let Some((_, rest)) = hidden.split_first().filter(|((_, end), _)| *end <= at) {
+            hidden = rest;
+        }
+        // A mark with something on top is not only a mark.
+        let is_hidden = hidden
+            .first()
+            .is_some_and(|(start, end)| *start <= at && at + cluster.text.len() <= *end);
+        Cluster {
+            width: if is_hidden { 0 } else { cluster.width },
+            ..cluster
+        }
+    })
 }
 
 /// Where rows may end.
@@ -81,39 +132,69 @@ pub enum Wrap {
 
 /// Add the rows for the lines of text from the byte from on, which is the start of
 /// a line. A newline at the very end does not start another row.
-pub fn wrap(text: &str, from: usize, width: usize, wrap: Wrap, rows: &mut Vec<Row>) {
-    let width = width.max(1);
+pub fn wrap(text: &str, from: usize, layout: Layout<'_>, rows: &mut Vec<Row>) {
+    let layout = Layout {
+        width: layout.width.max(1),
+        ..layout
+    };
+    let mut margins = layout
+        .margins
+        .iter()
+        .skip_while(|m| m.line < from)
+        .peekable();
     let mut start = from;
     while let Some(rest) = text.get(start..).filter(|rest| !rest.is_empty()) {
         let len = rest.find('\n').unwrap_or(rest.len());
-        wrap_line(rest.get(..len).unwrap_or(rest), start, width, wrap, rows);
+        let margin = margins.next_if(|m| m.line == start);
+        // Some of the text always fits.
+        let indent = |of: fn(&Margin) -> usize| margin.map_or(0, of).min(layout.width / 2);
+        let indents = (indent(|m| m.first), indent(|m| m.rest));
+        wrap_line(
+            rest.get(..len).unwrap_or(rest),
+            start,
+            layout,
+            indents,
+            rows,
+        );
         start += len + 1;
     }
 }
 
-fn wrap_line(line: &str, offset: usize, width: usize, wrap: Wrap, rows: &mut Vec<Row>) {
+fn wrap_line(
+    line: &str,
+    offset: usize,
+    Layout {
+        width,
+        wrap,
+        hidden,
+        ..
+    }: Layout<'_>,
+    (first, rest): (usize, usize),
+    rows: &mut Vec<Row>,
+) {
     // Most lines fit.
-    if line.len() <= width && line.is_ascii() && !line.contains('\t') {
+    if first + line.len() <= width && line.is_ascii() && !line.contains('\t') {
         rows.push(Row {
             start: offset,
             end: offset + line.len(),
+            indent: first,
         });
         return;
     }
     // Tabs count from the start of the line, so all is measured once.
-    let (mut start, mut column) = (0, 0);
+    let (mut start, mut column, mut indent) = (0, 0, first);
     // The place after the last space of this row, and the columns up to there.
     let mut space: Option<(usize, usize)> = None;
-    for cluster in clusters(line) {
+    for cluster in shown(line, offset, hidden) {
         let end = cluster.at + cluster.text.len();
-        if wrap == Wrap::Words && cluster.text == " " && column >= width {
+        if wrap == Wrap::Words && cluster.text == " " && indent + column >= width {
             // A space at the edge is not seen.
             column += 1;
             space = Some((end, column));
             continue;
         }
         // Again when what moved to the next row fills that one too.
-        while column + cluster.width > width && cluster.at > start {
+        while indent + column + cluster.width > width && cluster.at > start {
             let (at, used) = match space.take() {
                 Some(space) if wrap == Wrap::Words => space,
                 _ => (cluster.at, column),
@@ -121,9 +202,11 @@ fn wrap_line(line: &str, offset: usize, width: usize, wrap: Wrap, rows: &mut Vec
             rows.push(Row {
                 start: offset + start,
                 end: offset + at,
+                indent,
             });
             start = at;
             column -= used;
+            indent = rest;
         }
         column += cluster.width;
         if cluster.text == " " {
@@ -134,6 +217,7 @@ fn wrap_line(line: &str, offset: usize, width: usize, wrap: Wrap, rows: &mut Vec
         rows.push(Row {
             start: offset + start,
             end: offset + line.len(),
+            indent,
         });
     }
 }
@@ -142,9 +226,43 @@ fn wrap_line(line: &str, offset: usize, width: usize, wrap: Wrap, rows: &mut Vec
 mod tests {
     use super::*;
 
+    fn layout(width: usize, wrap: Wrap) -> Layout<'static> {
+        Layout {
+            width,
+            wrap,
+            hidden: &[],
+            margins: &[],
+        }
+    }
+
+    #[test]
+    fn margins_and_hidden_marks() {
+        let text = "x\n- **ab** cd ef";
+        let margin = Margin {
+            line: 2,
+            rest: 2,
+            ..Margin::default()
+        };
+        let layout = Layout {
+            hidden: &[(4, 6), (8, 10)],
+            margins: &[margin],
+            ..layout(7, Wrap::Words)
+        };
+        let mut found = Vec::new();
+        wrap(text, 0, layout, &mut found);
+        let found: Vec<_> = found
+            .iter()
+            .map(|r| (r.indent, &text[r.start..r.end]))
+            .collect();
+        assert_eq!(found, [(0, "x"), (0, "- **ab** cd "), (2, "ef")]);
+        // A star with a mark on it is shown.
+        let widths = shown("*\u{301}*a", 0, &[(0, 1), (3, 4)]).map(|c| c.width);
+        assert!(widths.eq([1, 0, 1]));
+    }
+
     fn rows(text: &str, width: usize, how: Wrap) -> Vec<&str> {
         let mut rows = Vec::new();
-        wrap(text, 0, width, how, &mut rows);
+        wrap(text, 0, layout(width, how), &mut rows);
         rows.iter().map(|r| &text[r.start..r.end]).collect()
     }
 
@@ -201,7 +319,7 @@ mod tests {
             let width = 1 + (seed >> 40) % 12;
             for how in [Wrap::Words, Wrap::Anywhere] {
                 let mut found = Vec::new();
-                wrap(&text, 0, width, how, &mut found);
+                wrap(&text, 0, layout(width, how), &mut found);
                 let mut at = 0;
                 for row in &found {
                     assert!(row.start == at || text.as_bytes()[at] == b'\n', "{text:?}");

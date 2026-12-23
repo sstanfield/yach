@@ -195,7 +195,7 @@ impl Player {
                     (self.sink)(AgentEvent::Permission {
                         session: session.clone(),
                         request,
-                        ask,
+                        ask: ask.into(),
                     });
                     None
                 }

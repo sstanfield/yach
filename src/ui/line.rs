@@ -9,6 +9,7 @@ pub struct Style {
     pub color: Option<Color>,
     pub bold: bool,
     pub dim: bool,
+    pub italic: bool,
     pub reverse: bool,
 }
 
@@ -25,6 +26,7 @@ impl Style {
         color: None,
         bold: false,
         dim: false,
+        italic: false,
         reverse: false,
     };
     pub const BOLD: Self = Self {
@@ -33,6 +35,10 @@ impl Style {
     };
     pub const DIM: Self = Self {
         dim: true,
+        ..Self::PLAIN
+    };
+    pub const ITALIC: Self = Self {
+        italic: true,
         ..Self::PLAIN
     };
     pub const REVERSE: Self = Self {
@@ -44,6 +50,17 @@ impl Style {
         Self {
             color: Some(color),
             ..Self::PLAIN
+        }
+    }
+
+    /// Both together. The color of the other one wins.
+    pub fn and(self, other: Self) -> Self {
+        Self {
+            color: other.color.or(self.color),
+            bold: self.bold || other.bold,
+            dim: self.dim || other.dim,
+            italic: self.italic || other.italic,
+            reverse: self.reverse || other.reverse,
         }
     }
 
@@ -144,7 +161,12 @@ impl Line {
             return;
         }
         self.out.push_str("\x1b[0");
-        for (on, code) in [(style.bold, 1), (style.dim, 2), (style.reverse, 7)] {
+        for (on, code) in [
+            (style.bold, 1),
+            (style.dim, 2),
+            (style.italic, 3),
+            (style.reverse, 7),
+        ] {
             if on {
                 // Writing to a String does not fail.
                 let _ = write!(self.out, ";{code}");
