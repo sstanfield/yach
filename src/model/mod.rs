@@ -3,6 +3,8 @@
 
 use std::path::PathBuf;
 
+pub mod state;
+
 /// The agent's id of a session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionId(pub String);
