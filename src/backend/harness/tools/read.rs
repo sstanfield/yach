@@ -62,13 +62,15 @@ impl Tool for Read {
             input.extend(lines(name).map(|value| (name.to_string(), value.to_string())));
         }
         Intent {
-            title: shown.clone(),
             locations: vec![Location {
-                path: shown,
+                path: shown.clone(),
                 line: lines("offset").map(|line| line as u64),
             }],
             input,
-            ..Intent::default()
+            ..Intent::new(
+                shown,
+                Need::ReadOutside("nobody has looked where it is".into()),
+            )
         }
     }
 

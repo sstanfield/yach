@@ -6,12 +6,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 
 use super::places;
 use super::tools::Place;
 use crate::model::{Choice, SessionOption};
+use crate::process::one_start;
 
 /// A part of a command that the user wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,13 +170,15 @@ pub fn hint(state: State, output: &str) -> Option<&'static str> {
         "Operation not permitted",
         "Read-only file system",
         "Permission denied",
+        // Linux says "Device or resource busy" then.
+        "could not write config file",
     ]);
     let network = has(&["resolve host", "Network is unreachable", "name resolution"]);
     match state {
         State::Off => None,
         _ if files => Some(
             "commands run in a sandbox: they can change files only in the project, $TMPDIR and \
-             caches. If this needs more, tell the user",
+             caches, and not .git/config and .git/hooks. If this needs more, tell the user",
         ),
         State::Offline if network => {
             Some("commands run in a sandbox without network. If this needs it, tell the user")
@@ -192,7 +195,8 @@ struct Access {
     temp: Option<PathBuf>,
     /// Can be made again. Not all of them have to be there.
     caches: Vec<PathBuf>,
-    /// In the others, but not to change: git runs what is in there, outside of the sandbox.
+    /// In the others, but not to change: git runs what is in there or named there, and later
+    /// that is outside of the sandbox.
     fixed: Vec<PathBuf>,
 }
 
@@ -200,7 +204,9 @@ impl Access {
     fn of(place: &Place) -> Self {
         let mut work: Vec<PathBuf> = place.projects().map(Path::to_path_buf).collect();
         let git: Vec<_> = work.iter().flat_map(|dir| git_directories(dir)).collect();
-        let fixed = git.iter().map(|dir| dir.join("hooks")).collect();
+        let names = ["hooks", "config", "config.worktree"];
+        let fixed = git.iter().flat_map(|dir| names.map(|name| dir.join(name)));
+        let fixed = fixed.collect();
         for dir in git {
             if !work.iter().any(|known| dir.starts_with(known)) {
                 work.push(dir);
@@ -277,12 +283,17 @@ fn own(words: &[Word], access: &Access) -> Vec<String> {
 )]
 fn try_it(command: &[String], missing: &str) -> Result<(), String> {
     let (program, args) = command.split_first().ok_or("there is no program")?;
-    let run = Command::new(program)
-        .args(args)
+    let mut run = Command::new(program);
+    run.args(args)
         .stdin(Stdio::null())
-        .current_dir("/")
-        .output();
-    match run {
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .current_dir("/");
+    let child = {
+        let _one = one_start();
+        run.spawn()
+    };
+    match child.and_then(Child::wait_with_output) {
         Ok(output) if output.status.success() => Ok(()),
         Ok(output) => {
             let said = String::from_utf8_lossy(&output.stderr);
@@ -482,6 +493,9 @@ mod tests {
             format!("rm -rf {other}"),
             format!("ln -s {other} l; echo a > l/h"),
             "echo a > .git/hooks/pre-commit".into(),
+            "echo a >> .git/config".into(),
+            "git config core.fsmonitor ./f".into(),
+            "git config --worktree core.fsmonitor ./f".into(),
             "echo a > ~/.yach-test-no".into(),
             "echo a > /tmp/yach-test-no".into(),
         ] {
@@ -491,6 +505,11 @@ mod tests {
                 "{command}: {text}"
             );
         }
+        let config = fs::read_to_string(p.place.cwd.join(".git/config")).unwrap();
+        assert!(!config.contains("fsmonitor"), "{config}");
+        // What git does each day still works.
+        let daily = format!("git switch -qc b && {git} commit -q --allow-empty -m y && git gc -q");
+        assert_eq!(sh(&p.place, &daily).trim(), "[no output]");
         let left: Vec<_> = fs::read_dir(p.base.join("other")).unwrap().collect();
         assert_eq!(left.len(), 1);
         assert_eq!(fs::read(p.base.join("other/f")).unwrap(), b"text");

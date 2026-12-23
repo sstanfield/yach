@@ -74,18 +74,20 @@ impl Tool for Write {
     fn view(&self, args: &Value, place: &Place) -> Intent {
         let path = files::as_given(text_of(args, "path"), place);
         Intent {
-            title: path.clone(),
             locations: vec![Location {
                 path: path.clone(),
                 line: None,
             }],
             edits: vec![Diff {
-                path,
+                path: path.clone(),
                 old: None,
                 new: text_of(args, "content").into(),
                 is_part: false,
             }],
-            ..Intent::default()
+            ..Intent::new(
+                path,
+                Need::WriteOutside("nobody has looked where it is".into()),
+            )
         }
     }
 

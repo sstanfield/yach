@@ -203,9 +203,8 @@ mod tests {
 
     fn intent(need: Need, exact: &str) -> Intent {
         Intent {
-            need,
             exact: exact.into(),
-            ..Intent::default()
+            ..Intent::new(String::new(), need)
         }
     }
 

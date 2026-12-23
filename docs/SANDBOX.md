@@ -7,7 +7,7 @@ There are two different things here:
 
 - **Built-in tools** (`read`, `write`, `edit`) run inside of yach. yach checks each path
   itself. Sections 1 and 2 are about them.
-- **`shell`** can do whatever you can do. No rule for paths in this document holds for it: in
+- **`shell`** can do whatever you can do, except for the sandbox. No rule for paths in this document holds for it: in
   `auto`, `cat ~/.ssh/id_ed25519` runs. What limits it is a sandbox around it, section 5.
 
 ## 1. Built-in tools
@@ -223,7 +223,7 @@ configuration gets no command without it.
 |---|---|---|---|
 | change the projects, and the git repositories that they are in | yes | yes | yes |
 | change `$TMPDIR` and caches | yes | yes | yes |
-| change `.git/hooks`: git runs them later, outside | no | no | yes |
+| change `.git/hooks` and `.git/config`: git runs what is there later, outside | no | no | yes |
 | change anything else, also `/tmp` | no | no | yes |
 | use the network | yes | no | yes |
 | read any file, secrets too | **yes** | **yes** | yes |
@@ -235,11 +235,18 @@ configuration gets no command without it.
   `$XDG_CACHE_HOME` (`~/.cache`), `$GOMODCACHE` (`~/go/pkg`), `~/.npm` and `~/Library/Caches`. Not
   `~/.cargo/bin`: what is in there runs later. So `cargo install` fails.
 - Started in the home directory or above it, commands can change only `$TMPDIR` and caches.
+- **`.git/config` cannot be changed** (decided, to try it). With `core.fsmonitor` or
+  `core.hooksPath` in it git starts a program. `commit`, `switch`, `fetch`, `gc` and `push` work.
+  `git config` and `git remote add` fail. `git push -u` pushes and `git switch` switches, but
+  which branch it belongs to is not saved, and git says so. For those: `/sandbox off`, or do it
+  yourself.
 - If a command fails and it looks like the sandbox, the model is told what the limits are.
 - With it, commands do not see the tmux of the user. They could start programs in there.
 
 Known limits:
 
+- Only the repository of a project itself has its hooks and `config` protected. Submodules, and
+  repositories that commands make or that are further down, do not.
 - **Reading secrets.** To hide `~/.ssh` would break `git push`. Open: a list of places to hide.
 - **Unix sockets are a way out.** With the socket of docker a command can start programs outside.
 - **`/tmp` cannot be changed.** An empty one for each command was tried on Linux: what a command
@@ -267,7 +274,7 @@ it does not start, the command fails.
 ### How it was checked
 
 A test in `sandbox.rs` runs commands in the real one, on macOS and on Linux, and in CI on both:
-writing inside and outside of the project, through a link, to a hook and to `/tmp`, reading
+writing inside and outside of the project, through a link, to a hook, to `.git/config` and to `/tmp`, reading
 outside, git, the network with and without, exit codes, and that nothing stays behind after a
 limit. By hand on 2026-12-23, macOS 15: a local model ran `cargo test` of yach in it, with all
 tests and without a question, and could not write to the home directory.

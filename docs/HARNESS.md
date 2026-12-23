@@ -140,6 +140,11 @@ harnesses (`bash`, `read_file`, `str_replace`) are mapped.
 
 Rules:
 
+- **Which paths a tool uses is known before it runs.** They are arguments of their own, and yach
+  resolves and checks them, also on a system without a sandbox. That holds for the built-in
+  tools. For commands from the configuration only arguments declared as paths can be checked, and
+  the program can still do anything: they need the sandbox. For MCP servers nothing can be
+  checked: a local one can run in the sandbox, for one elsewhere there is only the question.
 - **read** puts the number and a tab before each line. `edit` accepts a text that was copied
   with them.
 - **read:** at most 2,000 lines or 50 KiB, the note gives the next `offset`. One line that
@@ -186,6 +191,21 @@ In the order of what they give for the work, by my judgement:
 | 7 | `ask` | A question with choices. Needs a new event and a new dialog: **the first change in `ui`**. | medium |
 | 8 | Images in `read` | Screenshots, for models that can see. Base64 by hand is short. | small |
 | 9 | `agent` | A subagent with an empty context, for searches. Read-only at first. The local server may do one request at a time, so it saves context and not time. | medium |
+
+**Rules for `grep` and `find`**, since they walk through directories and start other programs:
+
+- The directory where it starts is checked as in `read`, with the same question and answers.
+- Links are not followed: they can lead out of what was allowed.
+- `.env` and its kind are left out, and `.git` too. The result says how many were left out.
+  `read` still asks for one of them.
+- No shell. The pattern goes in as `-e PATTERN`, and paths after `--`. Otherwise a pattern such as
+  `--pre=CMD` makes `rg` start a program.
+- Nothing from settings that could start a program: `rg --no-config`,
+  `git -c core.fsmonitor=false`.
+- They run in the sandbox too when there is one. It is the second wall, not the first: it does
+  not limit reading.
+- A test with a link that leads out, a `.env`, and patterns and names that start with `-`, for
+  each of the programs that can be used.
 
 ### Layer 3: probably not
 
@@ -456,6 +476,8 @@ pub trait Tool: Send + Sync {
 }
 ```
 
+- What a call needs has no default, so a tool that does not say it does not compile. (It was
+  "nothing" at first: a check that was forgotten would have been a yes.)
 - `plan` is called right before a call runs, since the calls before it may have changed things.
 - `Intent` has the title, places, diffs, what it needs (nothing, run, write, read or write outside),
   and the file without links: what was allowed is what is opened. **Only the loop decides about permission**, never the tool.

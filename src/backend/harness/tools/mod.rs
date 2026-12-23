@@ -84,9 +84,9 @@ pub struct Spec {
 }
 
 /// Why something has to be allowed.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// There is no default on purpose: a tool that forgets it must not run unasked.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Need {
-    #[default]
     Nothing,
     Run,
     /// And what is wrong with the path.
@@ -97,7 +97,7 @@ pub enum Need {
 }
 
 /// What a call would do.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Intent {
     pub title: String,
     pub need: Need,
@@ -112,6 +112,21 @@ pub struct Intent {
     pub path: PathBuf,
     /// The directory that the user can open instead of only this file.
     pub dir: Option<PathBuf>,
+}
+
+impl Intent {
+    pub fn new(title: String, need: Need) -> Self {
+        Self {
+            title,
+            need,
+            exact: String::new(),
+            locations: Vec::new(),
+            input: Vec::new(),
+            edits: Vec::new(),
+            path: PathBuf::new(),
+            dir: None,
+        }
+    }
 }
 
 /// A tool at work.
@@ -147,7 +162,8 @@ pub struct ToolError(pub String);
 pub trait Tool: Send + Sync {
     fn spec(&self) -> &Spec;
 
-    /// How to show a call without a look at the files: also one that is long gone.
+    /// How to show a call without a look at the files: also one that is long gone. Nothing is
+    /// known about its place then, so what it needs is the most that it could.
     fn view(&self, args: &Value, place: &Place) -> Intent;
 
     /// What it would do as things are now. Changes nothing.

@@ -99,9 +99,8 @@ impl Tool for Shell {
             input.push(("timeout".into(), format!("{seconds} s")));
         }
         Intent {
-            title: command.into(),
             input,
-            ..Intent::default()
+            ..Intent::new(command.into(), Need::Run)
         }
     }
 
@@ -115,7 +114,6 @@ impl Tool for Shell {
         }
         timeout(args)?;
         Ok(Intent {
-            need: Need::Run,
             exact: command.into(),
             ..self.view(args, place)
         })
