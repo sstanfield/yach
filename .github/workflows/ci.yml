@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# macOS machines are scarce: a newer push replaces the run of an older one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
