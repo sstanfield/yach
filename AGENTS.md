@@ -23,7 +23,8 @@ changing structure or behavior; it has the requirements and their ids.
 
 Approved: `sl-liner`, `sl-console`, `serde_json`, `unicode-width`, `libc`.
 
-Do not add another, dev-dependencies included, without the owner's approval. To
+Add an approved one to `Cargo.toml` when something first uses it. Do not add
+another, dev-dependencies included, without the owner's approval. To
 propose one, give:
 
 1. what it does that we need, and roughly how much code it would take to write;
@@ -70,8 +71,6 @@ existing output and key handling must stay the same.
 
 ## Commands
 
-These work once milestone 0 is in place:
-
 ```
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
@@ -80,7 +79,8 @@ cargo +1.97 check --all-targets
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
 
-`cargo test` needs tmux.
+CI runs the same on macOS and Linux, with `RUSTFLAGS="-D warnings"`. `cargo test`
+will need tmux once there are screen tests.
 
 ## Definition of done
 

@@ -1,6 +1,6 @@
 # yach design
 
-Status: ready to start, 2026-12-22. No code exists yet.
+Status: milestone 0 in progress, 2026-12-22.
 
 yach is a terminal interface for coding agents, written in Rust (MIT license). The first
 version drives an external agent (goose) over the
@@ -63,7 +63,8 @@ terminal. Every other thread moves bytes or events and holds no shared state.
 
 ```
 src/
-  main.rs          arguments, wiring, exit codes
+  main.rs          wiring, exit codes
+  cli.rs           command line arguments
   lib.rs
   app.rs           event loop; applies events to state
   model/           session state, transcript, commands and events (no I/O)
@@ -88,6 +89,7 @@ Allowed imports, checked by `tests/architecture.rs`:
 | `backend/*` | `model`, `rpc`, `process` |
 | `ui` | `model` |
 | `app`, `main` | everything |
+| `cli`, `config`, `log`, `sys` | nothing else in the crate |
 
 `serde_json` types stay inside `rpc`, `backend`, `config` and `log`.
 sl-liner and sl-console types stay inside `ui`.
@@ -500,8 +502,12 @@ Repository, package, lints and CI on macOS and Linux.
 - [x] sl-liner has what yach needs (pull request 25, `9c6002f`).
 - [x] sl-console has what yach needs (pull request 7, `9812b36`).
 - [ ] fmt, clippy with warnings denied, tests and docs run in CI on 1.97 and
-      stable.
-- [ ] X1, X3, X4 and X5 are enforced.
+      stable. (The workflow is written but has not run, that needs a GitHub
+      repository. By hand on macOS its steps pass on stable, and on 1.97 except
+      clippy, which was not installed there.)
+- [x] X1, X3 and X5 are enforced by `cargo test`, and were seen to fail when
+      broken.
+- [ ] X4 is enforced by CI.
 
 ### 1. ACP without a UI
 
