@@ -3,6 +3,7 @@
 use std::io::{self, PipeReader};
 use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,16 @@ const POLL: Duration = Duration::from_millis(10);
 
 /// How long to wait for processes to go after `SIGKILL`.
 const KILL_WAIT: Duration = Duration::from_secs(1);
+
+/// Hold this while a program with pipes starts.
+///
+/// macOS cannot make a pipe that other programs do not get: it is made first, and closed
+/// for them after that. One that starts in between holds the pipe for as long as it runs.
+/// Then nobody sees that the pipe has ended, and a start can wait for that too.
+pub fn one_start() -> MutexGuard<'static, ()> {
+    static STARTING: Mutex<()> = Mutex::new(());
+    STARTING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A child process in a session of its own.
 #[derive(Debug)]
@@ -45,7 +56,10 @@ impl Process {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         sys::new_session(&mut command);
-        let mut child = command.spawn()?;
+        let mut child = {
+            let _one = one_start();
+            command.spawn()?
+        };
         match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {
             (Some(stdin), Some(stdout), Some(stderr)) => Ok((
                 Self { child },
@@ -74,6 +88,7 @@ impl Process {
                 "the command is empty",
             ));
         };
+        let _one = one_start();
         let (reader, writer) = io::pipe()?;
         let mut command = Command::new(program);
         command
@@ -227,5 +242,40 @@ mod tests {
         };
         assert_eq!(start(&["/no/such/program"]), io::ErrorKind::NotFound);
         assert_eq!(start(&[]), io::ErrorKind::InvalidInput);
+    }
+
+    /// Programs that start at the same moment do not get each other's pipes. macOS cannot
+    /// make a pipe that is closed for others from the start.
+    #[test]
+    fn pipes_are_not_shared() {
+        use std::io::{Read as _, Write as _};
+        let one = || {
+            let (process, mut pipes) = sh("exec 0<&-; echo ok; exec sleep 20");
+            pipes.stdout.read_exact(&mut [0; 3]).unwrap();
+            (process, pipes)
+        };
+        let begin = Instant::now();
+        let start = || (0..12).map(|_| one()).collect::<Vec<_>>();
+        let all: Vec<_> = thread::scope(|scope| {
+            let threads: Vec<_> = (0..8).map(|_| scope.spawn(start)).collect();
+            threads
+                .into_iter()
+                .flat_map(|t| t.join().unwrap())
+                .collect()
+        });
+        // One that waits for another waits until that ends.
+        assert!(begin.elapsed() < Duration::from_secs(15));
+        let mut shared = 0;
+        for (_, pipes) in &all {
+            // Nobody else reads what the process has closed.
+            let mut stdin = &pipes.stdin;
+            shared += usize::from(stdin.write(b"x").is_ok());
+        }
+        for (process, _) in all {
+            process
+                .stop(Duration::ZERO, Duration::from_secs(1))
+                .unwrap();
+        }
+        assert_eq!(shared, 0);
     }
 }
