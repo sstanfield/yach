@@ -1,0 +1,351 @@
+use super::*;
+use crate::model::{AgentEvent, MessageId, Role, SessionId, ToolId, ToolPatch, ToolStatus};
+
+const LOOK: Look = Look {
+    color: false,
+    unicode: true,
+};
+
+struct Test {
+    state: State,
+    view: Transcript,
+    now: Instant,
+}
+
+/// What a person sees: without escape sequences and spaces at the end.
+fn plain(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some((text, after)) = rest.split_once("\x1b[") {
+        out.push_str(text);
+        let end = after.find(|c: char| c.is_ascii_alphabetic()).unwrap();
+        // The button is written over the row.
+        if after[end..].starts_with('G') {
+            let column: usize = after[..end].parse().unwrap();
+            let width: usize = text::clusters(&out).map(|c| c.width).sum();
+            out = if width < column {
+                format!("{out:<w$}", w = column - 1)
+            } else {
+                out.chars().take(column - 1).collect()
+            };
+        }
+        rest = &after[end + 1..];
+    }
+    (out + rest).trim_end().to_string()
+}
+
+impl Test {
+    fn new(width: usize, height: usize) -> Self {
+        let mut view = Transcript::new(LOOK);
+        view.resize(width, height);
+        Self {
+            state: State::new("/".into()),
+            view,
+            now: Instant::now(),
+        }
+    }
+
+    fn say(&mut self, message: &str, text: &str) {
+        let event = AgentEvent::Text {
+            session: SessionId("s".into()),
+            role: Role::Agent,
+            message: Some(MessageId(message.into())),
+            text: text.into(),
+        };
+        self.state.apply(event, self.now);
+    }
+
+    fn tool(&mut self, id: &str, status: ToolStatus, output: &str) {
+        let event = AgentEvent::Tool {
+            session: SessionId("s".into()),
+            id: ToolId(id.into()),
+            patch: ToolPatch {
+                title: Some(format!("run {id}")),
+                status: Some(status),
+                content: Some(vec![ToolContent::Text(output.into())]),
+                ..ToolPatch::default()
+            },
+        };
+        self.state.apply(event, self.now);
+    }
+
+    fn rows(&mut self) -> Vec<String> {
+        let rows = self.view.draw(&self.state, self.now, None);
+        assert_eq!(rows.len(), self.view.height);
+        rows.iter().map(|row| plain(row)).collect()
+    }
+
+    /// Drag from one column and row to another, and return the text.
+    fn drag(&mut self, from: (usize, usize), to: (usize, usize)) -> String {
+        self.rows();
+        self.view
+            .select(&self.state, from.0, from.1, Unit::Character);
+        self.view.select_to(&self.state, to.0, to.1);
+        self.view.selected_text(&self.state).unwrap_or_default()
+    }
+}
+
+fn numbers(from: usize, to: usize) -> String {
+    (from..to).map(|n| format!("{n}\n")).collect()
+}
+
+#[test]
+fn follows_the_end() {
+    let mut t = Test::new(20, 4);
+    t.say("1", "a\nb\n");
+    assert_eq!(t.rows(), ["  a", "  b", "", ""]);
+    t.say("1", &numbers(0, 10));
+    assert_eq!(t.rows(), ["  6", "  7", "  8", "  9"]);
+    t.say("2", "x");
+    assert_eq!(t.rows(), ["  8", "  9", "", "  x"]);
+}
+
+/// Requirement T8.
+#[test]
+fn new_text_does_not_move_the_view() {
+    let mut t = Test::new(30, 4);
+    t.say("1", &numbers(0, 20));
+    t.tool("t", ToolStatus::Running, "");
+    t.rows();
+    t.view.scroll(&t.state, -10);
+    let before = t.rows();
+    assert_eq!(before[0], "  8");
+    assert!(before[3].ends_with("↓ more"), "{before:?}");
+    t.tool("t", ToolStatus::Failed, "1\n2\n");
+    t.say("2", "more\nand more\n");
+    t.view.toggle(&t.state, 1);
+    let after = t.rows();
+    assert_eq!(after[..3], before[..3]);
+    assert!(after[3].ends_with("new lines"), "{after:?}");
+    // Down again, one row after the other, up to the end and not further.
+    t.view.scroll(&t.state, 1);
+    assert_eq!(t.rows()[0], "  9");
+    t.view.scroll(&t.state, 100);
+    assert!(t.view.is_at_end());
+    assert_eq!(t.rows()[3], "  and more");
+    t.say("2", "last");
+    assert_eq!(t.rows()[3], "  last");
+    t.view.scroll(&t.state, -1000);
+    assert_eq!(t.rows()[0], "  0");
+}
+
+#[test]
+fn scrolling_visits_every_row_once() {
+    let mut t = Test::new(12, 5);
+    for block in 0..6 {
+        t.say(
+            &block.to_string(),
+            &format!("{block} some text that wraps\n{block} b"),
+        );
+        t.tool(&block.to_string(), ToolStatus::Completed, "x\ny");
+    }
+    t.view.toggle(&t.state, 3);
+    // All rows from the end to the start.
+    t.view.resize(12, 1000);
+    let all = t.rows();
+    let end = all.iter().rposition(|row| !row.is_empty()).unwrap();
+    t.view.resize(12, 5);
+    t.view.show_end();
+    for step in 0..=end - 4 {
+        let mut expected = all[end - 4 - step..=end - step].to_vec();
+        let rows = t.rows();
+        // The button covers a part of the last row.
+        assert_eq!(rows[..4], expected[..4], "{step}");
+        if step == 0 {
+            assert_eq!(rows[4], expected.remove(4));
+        }
+        t.view.scroll(&t.state, -1);
+    }
+    t.view.scroll(&t.state, isize::MAX / 2);
+    assert!(t.view.is_at_end());
+}
+
+/// Requirement T9.
+#[test]
+fn folding_keeps_the_line_in_place() {
+    let mut t = Test::new(30, 6);
+    t.say("1", &numbers(0, 5));
+    t.tool("a", ToolStatus::Completed, &numbers(100, 120));
+    t.say("2", "after");
+    let rows = t.rows();
+    assert_eq!(rows[3], "▸ run a                  ✓ +20");
+    assert_eq!(t.view.hit(&t.state, 0, 3), Hit::Header(1));
+    let blocks = t.state.blocks.clone();
+    t.view.toggle(&t.state, 1);
+    let rows = t.rows();
+    assert_eq!(rows[3..5], ["▾ run a                      ✓", "  100"]);
+    assert!(!t.view.is_at_end());
+    t.view.toggle(&t.state, 1);
+    assert_eq!(t.rows()[3], "▸ run a                  ✓ +20");
+    assert_eq!(t.state.blocks, blocks, "only the view changed");
+    // The end is there again: it follows.
+    t.say("2", &format!("\n{}", numbers(0, 9)));
+    assert_eq!(t.rows()[5], "  8");
+    // Folding far down in an open block.
+    t.view.toggle(&t.state, 1);
+    t.view.scroll(&t.state, -15);
+    let first = t.rows()[0].clone();
+    assert!(first.starts_with("  1"), "{first}");
+    t.view.toggle(&t.state, 1);
+    assert!(t.rows()[0].starts_with("▸ run a"));
+}
+
+#[test]
+fn failed_tools_are_open_and_a_choice_stays() {
+    let mut t = Test::new(30, 6);
+    t.tool("a", ToolStatus::Running, "x");
+    assert!(t.view.is_folded(&t.state, 0));
+    t.tool("a", ToolStatus::Failed, "x");
+    assert!(!t.view.is_folded(&t.state, 0));
+    t.view.toggle(&t.state, 0);
+    t.tool("a", ToolStatus::Failed, "y");
+    t.view.resize(10, 5);
+    assert!(t.view.is_folded(&t.state, 0));
+}
+
+#[test]
+fn resizing_keeps_the_place() {
+    let mut t = Test::new(40, 5);
+    let line = |n| format!("{n:03} some words to wrap in a small window\n");
+    t.say("1", &(0..50).map(line).collect::<String>());
+    t.rows();
+    t.view.scroll(&t.state, -20);
+    let first = t.rows()[0].clone();
+    for width in [17, 9, 33, 40] {
+        t.view.resize(width, 5);
+        let row = t.rows()[0].clone();
+        assert!(row.contains(&first.trim()[..3]), "{width}: {row}");
+    }
+    assert_eq!(t.rows()[0], first);
+}
+
+/// Requirement M1.
+#[test]
+fn selected_text_is_the_source() {
+    let mut t = Test::new(12, 8);
+    let text = "hello big wide 漢字 world\n\ttab e\u{301}nd";
+    t.say("1", text);
+    let rows = t.rows();
+    assert_eq!(rows[..3], ["  hello big", "  wide 漢字", "  world"]);
+    assert_eq!(t.drag((0, 0), (11, 7)), text);
+    // Backwards is the same. Half of a wide character is all of it.
+    assert_eq!(t.drag((8, 1), (8, 0)), "big wide 漢");
+    assert_eq!(t.drag((8, 0), (7, 1)), "big wide 漢");
+    assert_eq!(t.drag((2, 0), (2, 0)), "h");
+    // It is shown.
+    let shown = t.view.draw(&t.state, t.now, None);
+    assert!(shown[0].contains("\x1b[0;7mh\x1b[0mello"), "{shown:?}");
+}
+
+#[test]
+fn selecting_over_blocks() {
+    let mut t = Test::new(30, 12);
+    t.say("1", "first\n");
+    t.tool("a", ToolStatus::Completed, "hidden");
+    t.tool("b", ToolStatus::Failed, "shown\n");
+    t.say("2", "last");
+    let rows = t.rows();
+    assert_eq!(
+        rows[..8],
+        [
+            "  first",
+            "",
+            "▸ run a                   ✓ +1",
+            "",
+            "▾ run b                      ✗",
+            "  shown",
+            "",
+            "  last"
+        ]
+    );
+    let all = "first\n\nrun a\n\nrun b\nshown\n\nlast";
+    assert_eq!(t.drag((0, 0), (29, 11)), all);
+    assert_eq!(t.drag((4, 0), (4, 4)), "rst\n\nrun a\n\nrun");
+    assert_eq!(t.drag((0, 5), (29, 5)), "shown");
+    assert_eq!(t.drag((29, 6), (3, 7)), "la");
+}
+
+#[test]
+fn words_and_lines() {
+    let mut t = Test::new(12, 6);
+    t.say("1", "see ./src/main.rs, ok?\nnext");
+    t.rows();
+    let mut select = |x, y, unit| {
+        t.view.select(&t.state, x, y, unit);
+        t.view.selected_text(&t.state).unwrap()
+    };
+    // The path is on two rows.
+    assert_eq!(select(3, 1, Unit::Word), "./src/main.rs");
+    assert_eq!(select(3, 0, Unit::Word), "see");
+    assert_eq!(select(2, 2, Unit::Line), "see ./src/main.rs, ok?");
+    t.view.select(&t.state, 3, 0, Unit::Word);
+    t.view.select_to(&t.state, 3, 1);
+    let words = t.view.selected_text(&t.state).unwrap();
+    assert_eq!(words, "see ./src/main.rs");
+}
+
+#[test]
+fn a_selection_stays_while_text_arrives() {
+    let mut t = Test::new(20, 4);
+    t.say("1", &numbers(0, 3));
+    t.view.set_hold(&t.state, true);
+    assert_eq!(t.drag((0, 1), (9, 1)), "1");
+    t.say("1", &numbers(3, 30));
+    let held = t.rows();
+    assert_eq!(held[0], "  0", "not while the button is down");
+    t.view.set_hold(&t.state, false);
+    t.rows();
+    assert_eq!(t.view.selected_text(&t.state).unwrap(), "1");
+    // Its text is replaced: nothing to copy.
+    t.tool("a", ToolStatus::Failed, "one");
+    t.view.show_end();
+    t.drag((0, 3), (9, 3));
+    assert!(t.view.has_selection());
+    t.tool("a", ToolStatus::Failed, "two");
+    assert_eq!(t.view.selected_text(&t.state), None);
+}
+
+/// Many changes at random: never a panic, and always the same as a new view.
+#[test]
+fn growing_is_the_same_as_new() {
+    let mut seed = 3_u64;
+    let mut next = |limit: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % limit
+    };
+    let mut t = Test::new(20, 7);
+    for _ in 0..4000 {
+        let id = (next(3)).to_string();
+        let piece =
+            ["a", " word", "\n", "漢", "\n\n", "\t", "e\u{301}", "\u{1b}"][next(8) as usize];
+        match next(9) {
+            0 => t.tool(&id, ToolStatus::Completed, &piece.repeat(5)),
+            1 => t.tool(&id, ToolStatus::Failed, piece),
+            2 => {
+                let size = (3 + next(30) as usize, 1 + next(9) as usize);
+                t.view.resize(size.0, size.1);
+            }
+            3 => t.view.scroll(&t.state, next(20) as isize - 12),
+            4 if !t.state.blocks.is_empty() => {
+                let block = next(t.state.blocks.len() as u64) as usize;
+                t.view.toggle(&t.state, block);
+            }
+            5 => {
+                let at = |n: u64| (n % 31, n % 11);
+                let ((a, b), (c, d)) = (at(next(1000)), at(next(1000)));
+                t.drag((a as usize, b as usize), (c as usize, d as usize));
+            }
+            _ => t.say(&id, piece),
+        }
+        let rows = t.rows();
+        let mut new = Transcript::new(LOOK);
+        new.resize(t.view.width, t.view.height);
+        new.folds = t.view.folds.clone();
+        new.anchor = t.view.anchor;
+        new.end_seen = t.view.end_seen;
+        new.lines_seen = t.view.lines_seen;
+        let fresh = new.draw(&t.state, t.now, None);
+        let fresh: Vec<_> = fresh.iter().map(|row| plain(row)).collect();
+        assert_eq!(rows, fresh);
+    }
+}

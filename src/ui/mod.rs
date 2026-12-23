@@ -1,3 +1,679 @@
-//! What is on the screen. Knows only the model, never which agent is running.
+//! What is on the screen, and what keys and the mouse do. Knows only the model,
+//! never which agent is running.
 
+use std::io;
+use std::time::{Duration, Instant};
+
+use sl_console::event::{Event, Key, KeyCode, KeyMod, MouseButton, MouseEvent};
+
+use crate::model::PermissionAnswer;
+use crate::model::state::{Activity, State};
+
+pub mod clipboard;
+pub mod editor;
+mod line;
+mod permission;
 pub mod sanitize;
+mod status;
+pub mod terminal;
+mod text;
+mod transcript;
+
+use editor::{Drawing, EditorBox};
+use line::{Line, Look, Style};
+use permission::Panel;
+use terminal::{Input, Item};
+use transcript::{Hit, Transcript, Unit};
+
+/// The smallest window that shows more than a message.
+const MIN_SIZE: (usize, usize) = (20, 5);
+
+/// Rows of the transcript that stay when the prompt is long.
+const MIN_TRANSCRIPT: usize = 3;
+
+/// How long a message is shown.
+const MESSAGE_TIME: Duration = Duration::from_secs(3);
+
+/// Clicks this close together are one double click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// How fast the view moves when text is selected past its edge.
+const DRAG_SCROLL: Duration = Duration::from_millis(40);
+
+/// Rows for a notch of the wheel.
+const WHEEL: isize = 3;
+
+const BROWSE_HINT: &str = "Up/Down block, Enter fold, y copy, v select, Esc back";
+const CARET_HINT: &str = "arrows move, Space marks the start, Enter copies, Esc back";
+
+/// A time for people. Tenths only for what does not change any more.
+fn duration(time: Duration, tenths: bool) -> String {
+    let seconds = time.as_secs();
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, s) if tenths && s < 10 => format!("{:.1}s", time.as_secs_f64()),
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m{s:02}s"),
+        (h, m, _) => format!("{h}h{m:02}m"),
+    }
+}
+
+/// What the user wants, for the event loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// The prompt is complete.
+    Submit(String),
+    /// Delete the text in the editor.
+    ClearPrompt,
+    /// Stop the turn.
+    Cancel,
+    Answer(PermissionAnswer),
+    Copy(String),
+    /// Turn the mouse on or off.
+    ToggleMouse,
+    /// The terminal has the kitty keyboard protocol.
+    UseKitty,
+    /// Draw everything again.
+    Redraw,
+    Quit,
+}
+
+/// A mouse button that is down.
+#[derive(Debug)]
+struct Press {
+    /// Where it was pressed.
+    from: (usize, usize),
+    /// Where it is now.
+    at: (usize, usize),
+    moved: bool,
+    unit: Unit,
+    /// Rows to scroll while it is past an edge.
+    scroll: isize,
+}
+
+/// The mode to walk through the transcript with the keyboard.
+#[derive(Debug)]
+struct Browse {
+    block: usize,
+    /// The cursor to select text, in columns and rows of the view.
+    caret: Option<(usize, usize)>,
+    marking: bool,
+}
+
+pub struct Ui {
+    look: Look,
+    size: (usize, usize),
+    view: Transcript,
+    panel: Panel,
+    browse: Option<Browse>,
+    mouse: bool,
+    press: Option<Press>,
+    /// The last click: when, where and how many.
+    clicks: Option<(Instant, (usize, usize), usize)>,
+    message: Option<(String, Instant)>,
+    /// Ctrl-C was pressed at this time, once more quits.
+    quitting: Option<Instant>,
+    /// The bytes of a paste that has not ended.
+    paste: Option<Vec<u8>>,
+    /// The terminal marks pasted text.
+    marks_paste: bool,
+    /// The first row of the editor or the panel.
+    input_row: usize,
+    /// How many rows the editor may not use.
+    reserved: usize,
+    /// The rows as they are on the screen, empty when that is not known.
+    shown: Vec<String>,
+    shown_editor: (usize, String),
+    shown_cursor: Option<(usize, usize)>,
+}
+
+impl Ui {
+    pub fn new(look: Look) -> Self {
+        Self {
+            look,
+            size: (0, 0),
+            view: Transcript::new(look),
+            panel: Panel::default(),
+            browse: None,
+            mouse: true,
+            press: None,
+            clicks: None,
+            message: None,
+            quitting: None,
+            paste: None,
+            marks_paste: false,
+            input_row: 0,
+            reserved: 0,
+            shown: Vec::new(),
+            shown_editor: (0, String::new()),
+            shown_cursor: None,
+        }
+    }
+
+    pub fn say(&mut self, message: impl Into<String>, now: Instant) {
+        self.message = Some((message.into(), now));
+    }
+
+    pub fn set_mouse(&mut self, on: bool) {
+        self.mouse = on;
+        self.press = None;
+    }
+
+    /// Nothing on the screen can be trusted.
+    pub fn redraw(&mut self) {
+        self.shown.clear();
+    }
+
+    /// When to draw again without an event.
+    pub fn next_tick(&self, state: &State, now: Instant) -> Option<Duration> {
+        let message = self.message.as_ref().map(|(_, since)| {
+            // A little later, so that it is over then.
+            (*since + MESSAGE_TIME + Duration::from_millis(1)).saturating_duration_since(now)
+        });
+        let clock = state.turn.is_some().then_some(Duration::from_secs(1));
+        let scroll = self.press.as_ref().filter(|press| press.scroll != 0);
+        let scroll = scroll.map(|_| DRAG_SCROLL);
+        [message, clock, scroll].into_iter().flatten().min()
+    }
+
+    // ----- drawing -----
+
+    /// The bytes that bring the screen up to date. Empty if it is.
+    pub fn frame(
+        &mut self,
+        size: (usize, usize),
+        state: &State,
+        editor: &mut EditorBox<'_>,
+        now: Instant,
+    ) -> io::Result<String> {
+        let mut out = String::new();
+        if self.size != size {
+            self.size = size;
+            self.redraw();
+            // The place of the pointer means something else now.
+            self.press = None;
+            self.view.set_hold(state, false);
+        }
+        let (width, height) = size;
+        if self.shown.len() != height {
+            self.shown = vec![String::new(); height];
+            self.shown_editor = (0, String::new());
+            self.shown_cursor = None;
+            out.push_str("\x1b[0m\x1b[2J");
+        }
+        if width < MIN_SIZE.0 || height < MIN_SIZE.1 {
+            let mut rows = vec![Line::new(width, self.look).finish(); height];
+            if let Some(first) = rows.first_mut() {
+                let mut line = Line::new(width, self.look);
+                line.text("window too small", Style::BOLD);
+                *first = line.finish();
+            }
+            self.put_rows(&mut out, 0, rows);
+            return Ok(frame(out, None));
+        }
+
+        // The transcript keeps some rows, the rest is for the editor or panel.
+        let most = height - 1 - MIN_TRANSCRIPT;
+        self.reserved = height - most;
+        let ask = state.asks.front();
+        let (panel, drawing) = match ask {
+            Some(ask) => {
+                let waiting = state.asks.len();
+                let size = (width, most);
+                let rows = self.panel.draw(ask, waiting, now, size, self.look);
+                (rows, None)
+            }
+            None => (Vec::new(), Some(editor.draw(self.reserved)?)),
+        };
+        let input_rows = drawing.as_ref().map_or(panel.len(), |d| d.rows).min(most);
+        self.input_row = height - 1 - input_rows;
+        self.view.resize(width, self.input_row);
+
+        let chosen = self.browse.as_ref().map(|browse| browse.block);
+        if let Some(press) = self.press.as_ref().filter(|press| press.scroll != 0) {
+            let (rows, at) = (press.scroll, press.at);
+            self.view.scroll(state, rows);
+            self.view.set_hold(state, true);
+            // The points are those of the rows that are shown.
+            self.view.draw(state, now, chosen);
+            self.view.select_to(state, at.0, at.1);
+        }
+        let rows = self.view.draw(state, now, chosen);
+        self.view.tidy();
+        self.put_rows(&mut out, 0, rows);
+
+        let cursor = match &drawing {
+            Some(drawing) => {
+                self.put_editor(&mut out, drawing);
+                Some((
+                    self.input_row + drawing.cursor_row,
+                    drawing.cursor_column.min(width - 1),
+                ))
+            }
+            None => {
+                self.put_rows(&mut out, self.input_row, panel);
+                None
+            }
+        };
+        let cursor = match &self.browse {
+            Some(browse) => browse.caret.map(|(x, y)| (y, x)),
+            None => cursor,
+        };
+
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|(_, since)| now.saturating_duration_since(*since) > MESSAGE_TIME)
+        {
+            self.message = None;
+        }
+        let hint = self.browse.as_ref().map(|browse| match browse.caret {
+            Some(_) => CARET_HINT,
+            None => BROWSE_HINT,
+        });
+        let message = self.message.as_ref().map(|(text, _)| text.as_str());
+        let status = status::draw(state, now, message.or(hint), self.mouse, width, self.look);
+        self.put_rows(&mut out, height - 1, vec![status]);
+
+        if out.is_empty() && cursor == self.shown_cursor {
+            return Ok(out);
+        }
+        self.shown_cursor = cursor;
+        Ok(frame(out, cursor))
+    }
+
+    /// Write the rows that changed, from this one on.
+    fn put_rows(&mut self, out: &mut String, first: usize, rows: Vec<String>) {
+        for (y, row) in rows.into_iter().enumerate() {
+            let y = first + y;
+            if let Some(shown) = self.shown.get_mut(y)
+                && *shown != row
+            {
+                out.push_str(&format!("\x1b[{};1H{row}", y + 1));
+                *shown = row;
+            }
+        }
+    }
+
+    fn put_editor(&mut self, out: &mut String, drawing: &Drawing) {
+        let rows = self.input_row..self.input_row + drawing.rows;
+        // Rows of the editor are marked with something no other row has.
+        const EDITOR: &str = "\0";
+        let is_there = |shown: &[String]| {
+            let mut all = shown.get(rows.clone()).into_iter().flatten();
+            all.all(|row| row == EDITOR)
+        };
+        let same = self.shown_editor.0 == self.input_row
+            && self.shown_editor.1 == drawing.text
+            && is_there(&self.shown);
+        if same {
+            return;
+        }
+        // It wraps by itself, and clears everything below it.
+        out.push_str(&format!(
+            "\x1b[{};1H\x1b[?7h{}\x1b[0m\x1b[?7l",
+            self.input_row + 1,
+            drawing.text
+        ));
+        self.shown_editor = (self.input_row, drawing.text.clone());
+        for (y, shown) in self.shown.iter_mut().enumerate().skip(self.input_row) {
+            let of_editor = rows.contains(&y);
+            *shown = if of_editor { EDITOR } else { "" }.to_string();
+        }
+    }
+
+    // ----- input -----
+
+    /// Handle input. Calls act for everything that the event loop has to do; the
+    /// editor may be another one after that.
+    pub fn input(input: Input) -> impl Iterator<Item = (One, bool)> {
+        let mut items = input.0.into_iter().peekable();
+        std::iter::from_fn(move || {
+            let item = items.next()?;
+            let more = matches!(items.peek(), Some(next) if matches!(next.event, Event::Key(_)));
+            Some((One(item), more))
+        })
+    }
+
+    /// Handle one event. More is true if keys came together with it.
+    pub fn event(
+        &mut self,
+        One(item): One,
+        more: bool,
+        state: &State,
+        editor: &mut EditorBox<'_>,
+        now: Instant,
+    ) -> io::Result<Option<Action>> {
+        let Item { event, raw } = item;
+        if let Some(paste) = &mut self.paste {
+            if event != Event::PasteEnd {
+                paste.extend(&raw);
+                return Ok(None);
+            }
+            let paste = self.paste.take().unwrap_or_default();
+            if state.asks.is_empty() && self.browse.is_none() {
+                editor.paste(&pasted(&paste))?;
+            }
+            return Ok(None);
+        }
+        Ok(match event {
+            Event::Key(key) => {
+                let key = terminal::normal_key(key, &raw);
+                self.key(key, more, state, editor, now)?
+            }
+            Event::Mouse(mouse) => self.mouse(mouse, state, editor, now)?,
+            Event::PasteStart => {
+                self.marks_paste = true;
+                self.paste = Some(Vec::new());
+                None
+            }
+            Event::Unsupported(raw) if terminal::is_kitty_answer(&raw) => Some(Action::UseKitty),
+            Event::PasteEnd | Event::Unsupported(_) => None,
+        })
+    }
+
+    fn key(
+        &mut self,
+        key: Key,
+        more: bool,
+        state: &State,
+        editor: &mut EditorBox<'_>,
+        now: Instant,
+    ) -> io::Result<Option<Action>> {
+        const CTRL: Option<KeyMod> = Some(KeyMod::Ctrl);
+        match (key.code, key.mods) {
+            (KeyCode::Char('c'), CTRL) => return Ok(self.interrupt(state, editor, now)),
+            (KeyCode::Char('l'), CTRL) => return Ok(Some(Action::Redraw)),
+            (KeyCode::F(2), None) => return Ok(Some(Action::ToggleMouse)),
+            (KeyCode::Char('o'), CTRL) => {
+                self.browse = match self.browse {
+                    Some(_) => None,
+                    None => self.start_browse(state),
+                };
+                self.view.clear_selection();
+                return Ok(None);
+            }
+            (KeyCode::PageUp, _) => self.view.scroll(state, -self.view.page()),
+            (KeyCode::PageDown, _) => self.view.scroll(state, self.view.page()),
+            (KeyCode::Home, CTRL) => self.view.show_start(state),
+            (KeyCode::End, CTRL) => self.view.show_end(),
+            _ if self.browse.is_some() => return Ok(self.browse_key(key, state, now)),
+            _ if !state.asks.is_empty() => return Ok(self.panel_key(key, state, now)),
+            (KeyCode::Char('d'), CTRL) if editor.is_empty() => return Ok(Some(Action::Quit)),
+            // Without marks for a paste, keys that come right after are one.
+            (KeyCode::Char('\n'), None) if more && !self.marks_paste => editor.paste("\n")?,
+            (KeyCode::Char('\n'), None) if editor.text().trim().is_empty() => {}
+            _ => {
+                if editor.key(key)? {
+                    self.view.show_end();
+                    return Ok(Some(Action::Submit(editor.text())));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Ctrl-C: the first of these that makes sense.
+    fn interrupt(&mut self, state: &State, editor: &EditorBox<'_>, now: Instant) -> Option<Action> {
+        if matches!(
+            state.activity(),
+            Activity::Working | Activity::NeedsApproval
+        ) {
+            return Some(Action::Cancel);
+        }
+        if self.browse.take().is_some() {
+            return None;
+        }
+        if !editor.is_empty() {
+            return Some(Action::ClearPrompt);
+        }
+        let again = self
+            .quitting
+            .is_some_and(|since| now.saturating_duration_since(since) < MESSAGE_TIME);
+        if again {
+            return Some(Action::Quit);
+        }
+        self.quitting = Some(now);
+        self.say("press Ctrl-C again to quit", now);
+        None
+    }
+
+    fn panel_key(&mut self, key: Key, state: &State, now: Instant) -> Option<Action> {
+        match (key.code, key.mods) {
+            (KeyCode::Up, None) => self.panel.scroll(-1),
+            (KeyCode::Down, None) => self.panel.scroll(1),
+            (KeyCode::Char(c), None) => {
+                let number = usize::try_from(c.to_digit(10)?).ok()?;
+                return self.choose(number.checked_sub(1)?, state, now);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Answer the oldest permission request with one of its options.
+    fn choose(&mut self, option: usize, state: &State, now: Instant) -> Option<Action> {
+        let ask = state.asks.front()?;
+        let option = ask.ask.options.get(option)?;
+        if !self.panel.may_answer(ask, now) {
+            return None;
+        }
+        let answer = PermissionAnswer::Option(option.id.clone());
+        Some(Action::Answer(answer))
+    }
+
+    fn start_browse(&self, state: &State) -> Option<Browse> {
+        Some(Browse {
+            block: state.blocks.len().checked_sub(1)?,
+            caret: None,
+            marking: false,
+        })
+    }
+
+    fn browse_key(&mut self, key: Key, state: &State, now: Instant) -> Option<Action> {
+        let browse = self.browse.as_mut()?;
+        let last = state.blocks.len().saturating_sub(1);
+        if key.mods.is_some() {
+            return None;
+        }
+        if let Some((x, y)) = &mut browse.caret {
+            let bottom = self.input_row.saturating_sub(1);
+            match key.code {
+                KeyCode::Left => *x = x.saturating_sub(1),
+                KeyCode::Right => *x = (*x + 1).min(self.size.0 - 1),
+                KeyCode::Home => *x = 0,
+                KeyCode::End => *x = self.size.0 - 1,
+                KeyCode::Up if *y == 0 => self.view.scroll(state, -1),
+                KeyCode::Up => *y -= 1,
+                KeyCode::Down if *y >= bottom => self.view.scroll(state, 1),
+                KeyCode::Down => *y += 1,
+                KeyCode::Char(' ' | 'v') => {
+                    browse.marking = true;
+                    self.view.select(state, *x, *y, Unit::Character);
+                }
+                KeyCode::Char('\n' | 'y') => {
+                    let text = self.view.selected_text(state);
+                    if text.is_some() {
+                        self.browse = None;
+                    } else {
+                        self.say("nothing is selected, Space marks the start", now);
+                    }
+                    return text.map(Action::Copy);
+                }
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    browse.caret = None;
+                    browse.marking = false;
+                    self.view.clear_selection();
+                    return None;
+                }
+                _ => {}
+            }
+            if browse.marking
+                && let Some((x, y)) = browse.caret
+            {
+                // After scrolling other rows are there.
+                self.view.draw(state, now, Some(browse.block));
+                self.view.select_to(state, x, y);
+            }
+            return None;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => browse.block = browse.block.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => browse.block = (browse.block + 1).min(last),
+            KeyCode::Home | KeyCode::Char('g') => browse.block = 0,
+            KeyCode::End | KeyCode::Char('G') => browse.block = last,
+            KeyCode::Char('\n' | ' ') => {
+                self.view.toggle(state, browse.block);
+                return None;
+            }
+            KeyCode::Char('y') => {
+                let text = self.view.block_text(state, browse.block);
+                self.browse = None;
+                return text.map(Action::Copy);
+            }
+            KeyCode::Char('v') => {
+                let row = self.view.row_on_screen(browse.block).unwrap_or(0);
+                browse.caret = Some((2, row));
+                return None;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.browse = None;
+                return None;
+            }
+            _ => return None,
+        }
+        let block = browse.block;
+        self.view.reveal(state, block);
+        None
+    }
+
+    fn mouse(
+        &mut self,
+        event: MouseEvent,
+        state: &State,
+        editor: &mut EditorBox<'_>,
+        now: Instant,
+    ) -> io::Result<Option<Action>> {
+        // They count from 1.
+        let cell = |x: u16, y: u16| {
+            (
+                usize::from(x).saturating_sub(1),
+                usize::from(y).saturating_sub(1),
+            )
+        };
+        let on_panel = |y: usize| !state.asks.is_empty() && y >= self.input_row;
+        match event {
+            MouseEvent::Press(button @ (MouseButton::WheelUp | MouseButton::WheelDown), x, y) => {
+                let up = button == MouseButton::WheelUp;
+                let rows = if up { -WHEEL } else { WHEEL };
+                if on_panel(cell(x, y).1) {
+                    self.panel.scroll(rows);
+                } else {
+                    self.view.scroll(state, rows);
+                }
+            }
+            MouseEvent::Press(MouseButton::Left, x, y) => {
+                let (x, y) = cell(x, y);
+                if on_panel(y) {
+                    let option = self.panel.option_at(y - self.input_row);
+                    return Ok(option.and_then(|option| self.choose(option, state, now)));
+                }
+                if y >= self.input_row {
+                    if y + 1 < self.size.1 {
+                        editor.click(self.reserved, y - self.input_row, x)?;
+                    }
+                    return Ok(None);
+                }
+                self.press_text(state, (x, y), now);
+            }
+            MouseEvent::Hold(x, y) => {
+                let at = cell(x, y);
+                let bottom = self.input_row;
+                if let Some(press) = &mut self.press
+                    && (press.moved || press.from != at)
+                {
+                    if !press.moved && press.unit == Unit::Character {
+                        let (x, y) = press.from;
+                        self.view.select(state, x, y, Unit::Character);
+                    }
+                    press.moved = true;
+                    press.at = at;
+                    press.scroll = match at.1 {
+                        0 => -1,
+                        y if y >= bottom => 1,
+                        _ => 0,
+                    };
+                    self.view
+                        .select_to(state, at.0, at.1.min(bottom.saturating_sub(1)));
+                }
+            }
+            MouseEvent::Release(..) => return Ok(self.release(state)),
+            MouseEvent::Press(..) => {}
+        }
+        Ok(None)
+    }
+
+    fn press_text(&mut self, state: &State, at: (usize, usize), now: Instant) {
+        let count = match self.clicks {
+            Some((when, place, count))
+                if place == at && now.saturating_duration_since(when) < DOUBLE_CLICK =>
+            {
+                count % 3 + 1
+            }
+            _ => 1,
+        };
+        self.clicks = Some((now, at, count));
+        // Clicks on a header fold it, however fast.
+        let is_text = self.view.hit(state, at.0, at.1) == Hit::Text;
+        let unit = match count {
+            2 if is_text => Unit::Word,
+            3 if is_text => Unit::Line,
+            _ => Unit::Character,
+        };
+        self.view.set_hold(state, true);
+        if unit != Unit::Character {
+            self.view.select(state, at.0, at.1, unit);
+        }
+        self.press = Some(Press {
+            from: at,
+            at,
+            moved: false,
+            unit,
+            scroll: 0,
+        });
+    }
+
+    fn release(&mut self, state: &State) -> Option<Action> {
+        let press = self.press.take()?;
+        self.view.set_hold(state, false);
+        if press.moved || press.unit != Unit::Character {
+            return self.view.selected_text(state).map(Action::Copy);
+        }
+        self.view.clear_selection();
+        match self.view.hit(state, press.from.0, press.from.1) {
+            Hit::Header(block) => self.view.toggle(state, block),
+            Hit::ToEnd => self.view.show_end(),
+            Hit::Text => {}
+        }
+        None
+    }
+}
+
+/// One event of an [`Input`].
+pub struct One(Item);
+
+/// A complete frame: nothing is seen before it is all there.
+fn frame(rows: String, cursor: Option<(usize, usize)>) -> String {
+    let cursor = match cursor {
+        Some((row, column)) => format!("\x1b[{};{}H\x1b[?25h", row + 1, column + 1),
+        None => String::new(),
+    };
+    format!("\x1b[?2026h\x1b[?25l\x1b[?7l{rows}{cursor}\x1b[?2026l")
+}
+
+/// Pasted bytes as text for the prompt. Terminals send a carriage return for a new
+/// line.
+fn pasted(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    sanitize::SafeText::new(&text).as_str().to_string()
+}

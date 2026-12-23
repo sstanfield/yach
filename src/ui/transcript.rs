@@ -1,0 +1,949 @@
+//! The view of the transcript: wrapping, folding, scrolling and selecting.
+//!
+//! Only blocks that are or were on the screen are wrapped. The place of the view
+//! is a point in a block and not a number of rows, so nothing that happens
+//! elsewhere moves the text.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use super::line::{Color, Line, Look, Style};
+use super::sanitize::SafeText;
+use super::text::{self, Row, Wrap};
+use crate::model::state::{Block, Kind, Level, State, Tool, ToolState};
+use crate::model::{PlanState, ToolContent};
+
+/// Columns left of the text.
+const GUTTER: usize = 2;
+
+/// A place in what can be selected. The order is the order on the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Point {
+    pub block: usize,
+    /// In the body, not in the header.
+    body: bool,
+    /// The byte in the header or body.
+    at: usize,
+}
+
+/// A row of a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// The empty row above it.
+    Space,
+    Header,
+    /// The row of the body with this index.
+    Body(usize),
+}
+
+/// The first row of the view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    /// Show the end.
+    End,
+    /// This block, and the part of it. A body row is given by where it starts, that
+    /// is the same place after wrapping again.
+    At(usize, Place),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Space,
+    Header,
+    Body(usize),
+}
+
+/// What the mouse or the keyboard selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    Character,
+    Word,
+    Line,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Selection {
+    /// Where it began. Never moves.
+    origin: (Point, Point),
+    /// What is selected, end not included.
+    start: Point,
+    end: Point,
+    unit: Unit,
+    /// The revisions of the blocks it was made in: when one of them changes the
+    /// points have no meaning any more.
+    revisions: (u32, u32),
+}
+
+/// The text of a block, safe and wrapped.
+#[derive(Debug, Default)]
+struct Body {
+    revision: u32,
+    width: usize,
+    /// How much of the block's growing text is in it.
+    taken: usize,
+    text: String,
+    /// The style from a byte on.
+    styles: Vec<(usize, Style)>,
+    rows: Vec<Row>,
+    /// Newlines in the text.
+    lines: usize,
+}
+
+impl Body {
+    fn update(&mut self, block: &Block, width: usize, is_new: bool) {
+        let mut wrapped = self.last_line();
+        if is_new || self.revision != block.revision() || block.text().len() < self.taken {
+            self.text.clear();
+            self.styles.clear();
+            self.taken = 0;
+            self.lines = 0;
+            self.revision = block.revision();
+            compose(block, &mut self.text, &mut self.styles);
+            self.lines = newlines(&self.text);
+            wrapped = 0;
+        }
+        if self.width != width {
+            self.width = width;
+            wrapped = 0;
+        }
+        let new = block.text().get(self.taken..).unwrap_or_default();
+        if new.is_empty() && wrapped != 0 {
+            return;
+        }
+        let safe = if is_exact(&block.kind) {
+            SafeText::exact(new)
+        } else {
+            SafeText::new(new)
+        };
+        self.text.push_str(safe.as_str());
+        self.lines += newlines(safe.as_str());
+        self.taken = block.text().len();
+        // The last line may have grown, those before are done.
+        let done = self.rows.partition_point(|row| row.start < wrapped);
+        self.rows.truncate(if wrapped == 0 { 0 } else { done });
+        let how = if is_exact(&block.kind) {
+            Wrap::Anywhere
+        } else {
+            Wrap::Words
+        };
+        text::wrap(&self.text, wrapped, width, how, &mut self.rows);
+    }
+
+    /// Where the last line starts.
+    fn last_line(&self) -> usize {
+        self.text.rfind('\n').map_or(0, |at| at + 1)
+    }
+
+    fn row(&self, index: usize) -> &str {
+        let row = self.rows.get(index);
+        row.and_then(|row| self.text.get(row.start..row.end))
+            .unwrap_or_default()
+    }
+
+    /// The row with this byte.
+    fn row_at(&self, at: usize) -> usize {
+        let after = self.rows.partition_point(|row| row.start <= at);
+        after.saturating_sub(1)
+    }
+
+    fn style_at(&self, at: usize) -> Style {
+        let after = self.styles.partition_point(|(from, _)| *from <= at);
+        let style = after.checked_sub(1).and_then(|i| self.styles.get(i));
+        style.map_or(Style::PLAIN, |(_, style)| *style)
+    }
+}
+
+fn newlines(text: &str) -> usize {
+    text.bytes().filter(|b| *b == b'\n').count()
+}
+
+/// Whether the text is output and not prose.
+fn is_exact(kind: &Kind) -> bool {
+    matches!(kind, Kind::Tool(_))
+}
+
+/// Write the part of a block that does not grow.
+fn compose(block: &Block, text: &mut String, styles: &mut Vec<(usize, Style)>) {
+    let mut line = |content: &str, style: Style| {
+        styles.push((text.len(), style));
+        text.push_str(SafeText::exact(content).as_str());
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    };
+    match &block.kind {
+        Kind::Tool(tool) => {
+            for (name, value) in &tool.input {
+                line(&format!("{name}: {value}"), Style::DIM);
+            }
+            for content in &tool.content {
+                match content {
+                    ToolContent::Text(content) => line(content, Style::PLAIN),
+                    ToolContent::Diff { path, old, new } => {
+                        line(path, Style::BOLD);
+                        for old in old.iter().flat_map(|old| old.lines()) {
+                            line(&format!("- {old}"), Style::color(Color::Red));
+                        }
+                        for new in new.lines() {
+                            line(&format!("+ {new}"), Style::color(Color::Green));
+                        }
+                    }
+                }
+            }
+            line("", Style::PLAIN);
+            // Only the style of what follows was wanted.
+            if text.ends_with("\n\n") || text == "\n" {
+                text.pop();
+            }
+        }
+        Kind::Plan(entries) => {
+            for entry in entries {
+                let (mark, style) = match entry.state {
+                    PlanState::Pending => ("[ ]", Style::PLAIN),
+                    PlanState::Running => ("[>]", Style::BOLD),
+                    PlanState::Completed => ("[x]", Style::DIM),
+                };
+                let entry = SafeText::one_line(&entry.text);
+                line(&format!("{mark} {entry}"), style);
+            }
+        }
+        Kind::Prompt => styles.push((0, Style::BOLD)),
+        Kind::Thought => styles.push((0, Style::DIM)),
+        Kind::Notice(Level::Error) => styles.push((0, Style::color(Color::Red))),
+        Kind::Notice(Level::Info) => styles.push((0, Style::color(Color::Yellow))),
+        Kind::Answer => {}
+    }
+}
+
+/// The text of the header, for the kinds that have one.
+fn header(block: &Block) -> Option<String> {
+    match &block.kind {
+        Kind::Tool(tool) if tool.title.is_empty() => Some("tool".into()),
+        Kind::Tool(tool) => Some(SafeText::one_line(&tool.title).as_str().into()),
+        Kind::Thought => Some("thought".into()),
+        _ => None,
+    }
+}
+
+/// What a click hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    /// The first line of a block that can be folded.
+    Header(usize),
+    Text,
+    /// The button that jumps to the end.
+    ToEnd,
+}
+
+/// A block that shows how it is chosen, for the keyboard.
+pub type Chosen = Option<usize>;
+
+/// The part of the screen that shows the transcript.
+#[derive(Debug)]
+pub struct Transcript {
+    width: usize,
+    height: usize,
+    look: Look,
+    bodies: HashMap<usize, Body>,
+    /// Blocks that are folded or not because the user said so.
+    folds: HashMap<usize, bool>,
+    anchor: Anchor,
+    /// The end was on the screen: new text keeps it there.
+    end_seen: bool,
+    /// While selecting the text must not move.
+    hold: bool,
+    /// The count of lines when the user left the end.
+    lines_seen: u64,
+    selection: Option<Selection>,
+    /// The rows on the screen.
+    visible: Vec<(usize, Part)>,
+    /// Where the button to the end is: row, first column.
+    button: Option<(usize, usize)>,
+}
+
+impl Transcript {
+    pub fn new(look: Look) -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            look,
+            bodies: HashMap::new(),
+            folds: HashMap::new(),
+            anchor: Anchor::End,
+            end_seen: true,
+            hold: false,
+            lines_seen: 0,
+            selection: None,
+            visible: Vec::new(),
+            button: None,
+        }
+    }
+
+    // ----- blocks -----
+
+    pub fn is_folded(&self, state: &State, block: usize) -> bool {
+        let Some(content) = state.blocks.get(block) else {
+            return false;
+        };
+        let by_default = match &content.kind {
+            Kind::Thought => true,
+            Kind::Tool(tool) => tool.state != ToolState::Failed,
+            _ => return false,
+        };
+        self.folds.get(&block).copied().unwrap_or(by_default)
+    }
+
+    fn body(&mut self, state: &State, block: usize) -> Option<&Body> {
+        let content = state.blocks.get(block)?;
+        let width = self.width.saturating_sub(GUTTER).max(1);
+        let is_new = !self.bodies.contains_key(&block);
+        let body = self.bodies.entry(block).or_default();
+        body.update(content, width, is_new);
+        Some(body)
+    }
+
+    /// The rows of a block, with the space above it.
+    fn parts(&mut self, state: &State, block: usize) -> (bool, bool, usize) {
+        let Some(content) = state.blocks.get(block) else {
+            return (false, false, 0);
+        };
+        let is_tool = |b: &Block| matches!(b.kind, Kind::Tool(_) | Kind::Thought);
+        let above = block
+            .checked_sub(1)
+            .and_then(|above| state.blocks.get(above));
+        // Folded ones stay together.
+        let space = above.is_some_and(|above| {
+            let together = is_tool(above) && is_tool(content);
+            !together || !self.is_folded(state, block) || !self.is_folded(state, block - 1)
+        });
+        let header = header(content).is_some();
+        let body = if self.is_folded(state, block) {
+            0
+        } else {
+            self.body(state, block).map_or(0, |body| body.rows.len())
+        };
+        (space, header, body)
+    }
+
+    fn row_count(&mut self, state: &State, block: usize) -> usize {
+        let (space, header, body) = self.parts(state, block);
+        usize::from(space) + usize::from(header) + body
+    }
+
+    fn part(&mut self, state: &State, block: usize, mut row: usize) -> Part {
+        let (space, header, _) = self.parts(state, block);
+        for (there, part) in [(space, Part::Space), (header, Part::Header)] {
+            if there && row == 0 {
+                return part;
+            }
+            row -= usize::from(there);
+        }
+        Part::Body(row)
+    }
+
+    fn place(&mut self, state: &State, block: usize, row: usize) -> Place {
+        match self.part(state, block, row) {
+            Part::Space => Place::Space,
+            Part::Header => Place::Header,
+            Part::Body(index) => {
+                let body = self.body(state, block);
+                let start = body.and_then(|b| b.rows.get(index)).map_or(0, |r| r.start);
+                Place::Body(start)
+            }
+        }
+    }
+
+    /// The row of a place in its block now.
+    fn row_of(&mut self, state: &State, block: usize, place: Place) -> usize {
+        let (space, header, body) = self.parts(state, block);
+        let above = usize::from(space) + usize::from(header);
+        match place {
+            Place::Space => 0,
+            Place::Header => usize::from(space),
+            // It is folded now.
+            Place::Body(_) if body == 0 => above.saturating_sub(1),
+            Place::Body(at) => above + self.body(state, block).map_or(0, |b| b.row_at(at)),
+        }
+    }
+
+    // ----- scrolling -----
+
+    pub fn resize(&mut self, width: usize, height: usize) {
+        self.width = width;
+        self.height = height;
+    }
+
+    /// Block and row that are count rows above another one, or the first.
+    fn above(&mut self, state: &State, mut at: (usize, usize), mut count: usize) -> (usize, usize) {
+        while count > at.1 {
+            let Some(block) = at.0.checked_sub(1) else {
+                return (0, 0);
+            };
+            count -= at.1 + 1;
+            // A block can have no rows, then this goes on.
+            let rows = self.row_count(state, block);
+            if rows == 0 {
+                count += 1;
+                at = (block, 0);
+            } else {
+                at = (block, rows - 1);
+            }
+        }
+        (at.0, at.1 - count)
+    }
+
+    /// The first row when the end is shown.
+    fn top_at_end(&mut self, state: &State) -> (usize, usize) {
+        let end = (state.blocks.len(), 0);
+        self.above(state, end, self.height)
+    }
+
+    /// The first row of the view.
+    fn top(&mut self, state: &State) -> (usize, usize) {
+        match self.anchor {
+            Anchor::End => self.top_at_end(state),
+            Anchor::At(block, place) => (block, self.row_of(state, block, place)),
+        }
+    }
+
+    /// Whether the end is on the screen when this is the first row.
+    fn shows_end(&mut self, state: &State, top: (usize, usize)) -> bool {
+        let mut rows = self.row_count(state, top.0).saturating_sub(top.1);
+        for block in top.0 + 1..state.blocks.len() {
+            if rows > self.height {
+                return false;
+            }
+            rows += self.row_count(state, block);
+        }
+        rows <= self.height
+    }
+
+    fn anchor_at(&mut self, state: &State, (block, row): (usize, usize)) {
+        if self.anchor == Anchor::End {
+            self.lines_seen = state.lines;
+        }
+        let place = self.place(state, block, row);
+        self.anchor = Anchor::At(block, place);
+        self.end_seen = false;
+    }
+
+    /// Move the view by rows, down if positive.
+    pub fn scroll(&mut self, state: &State, rows: isize) {
+        let top = self.top(state);
+        if rows < 0 {
+            let new = self.above(state, top, rows.unsigned_abs());
+            if new != top {
+                self.anchor_at(state, new);
+            }
+            return;
+        }
+        let mut new = (top.0, top.1 + rows.unsigned_abs());
+        while new.0 < state.blocks.len() {
+            let count = self.row_count(state, new.0);
+            if new.1 < count {
+                break;
+            }
+            new = (new.0 + 1, new.1 - count);
+        }
+        if new >= self.top_at_end(state) {
+            self.show_end();
+        } else {
+            self.anchor_at(state, new);
+        }
+    }
+
+    /// Rows to scroll for a page.
+    pub fn page(&self) -> isize {
+        isize::try_from(self.height.saturating_sub(2).max(1)).unwrap_or(1)
+    }
+
+    pub fn show_start(&mut self, state: &State) {
+        if self.top(state) != (0, 0) {
+            self.anchor_at(state, (0, 0));
+        }
+    }
+
+    pub fn show_end(&mut self) {
+        self.anchor = Anchor::End;
+        self.end_seen = true;
+    }
+
+    /// Scroll so that the first row of a block is on the screen.
+    pub fn reveal(&mut self, state: &State, block: usize) {
+        let first = self.visible.iter().find(|(_, part)| *part != Part::Space);
+        let last = self.visible.last();
+        let is_first =
+            |(b, part): &(usize, Part)| *b == block && matches!(part, Part::Header | Part::Body(0));
+        if self.visible.iter().any(is_first) {
+            return;
+        }
+        let above = first.is_none_or(|(first, _)| block <= *first);
+        let below = last.is_some_and(|(last, _)| block > *last);
+        if above || !below {
+            self.anchor_at(state, (block, 0));
+        } else {
+            // Its first rows at the bottom.
+            let rows = self.row_count(state, block).min(self.height / 2 + 1);
+            let top = self.above(state, (block, rows), self.height);
+            self.anchor_at(state, top);
+            if self.shows_end(state, top) {
+                self.show_end();
+            }
+        }
+    }
+
+    /// The first row of a block on the screen.
+    pub fn row_on_screen(&self, block: usize) -> Option<usize> {
+        let is_it = |(b, part): &(usize, Part)| *b == block && *part != Part::Space;
+        self.visible.iter().position(is_it)
+    }
+
+    /// Whether anything is below the view.
+    #[cfg(test)]
+    pub fn is_at_end(&self) -> bool {
+        self.end_seen
+    }
+
+    /// Fold or unfold a block. Its first line stays where it is.
+    pub fn toggle(&mut self, state: &State, block: usize) {
+        if state.blocks.get(block).is_none_or(|b| header(b).is_none()) {
+            return;
+        }
+        let is_header = |v: &(usize, Part)| *v == (block, Part::Header);
+        let on_screen = self.visible.iter().position(is_header);
+        let folded = self.is_folded(state, block);
+        self.folds.insert(block, !folded);
+        let header = self.row_of(state, block, Place::Header);
+        if let Some(y) = on_screen {
+            let top = self.above(state, (block, header), y);
+            self.anchor_at(state, top);
+        }
+    }
+
+    // ----- drawing -----
+
+    /// The rows to show.
+    pub fn draw(&mut self, state: &State, now: Instant, chosen: Chosen) -> Vec<String> {
+        self.drop_stale_selection(state);
+        let mut top = self.top(state);
+        if self.anchor != Anchor::End {
+            let shows_end = self.shows_end(state, top);
+            if self.end_seen && !shows_end && !self.hold {
+                // It was there, and something came.
+                self.show_end();
+                top = self.top(state);
+            } else {
+                self.end_seen = shows_end;
+            }
+        }
+        self.visible.clear();
+        let mut lines = Vec::with_capacity(self.height);
+        let (mut block, mut row) = top;
+        while lines.len() < self.height && block < state.blocks.len() {
+            if row >= self.row_count(state, block) {
+                block += 1;
+                row = 0;
+                continue;
+            }
+            let part = self.part(state, block, row);
+            self.visible.push((block, part));
+            lines.push(self.draw_row(state, now, block, part, chosen == Some(block)));
+            row += 1;
+        }
+        lines.resize_with(self.height, || Line::new(self.width, self.look).finish());
+        self.draw_button(state, &mut lines);
+        lines
+    }
+
+    fn draw_button(&mut self, state: &State, lines: &mut [String]) {
+        self.button = None;
+        if self.end_seen {
+            return;
+        }
+        let new = state.lines.saturating_sub(self.lines_seen);
+        let arrow = self.look.symbol("↓", "v");
+        let text = match new {
+            0 => format!(" {arrow} more "),
+            1 => format!(" {arrow} 1 new line "),
+            _ => format!(" {arrow} {new} new lines "),
+        };
+        let width = text::clusters(&text).map(|c| c.width).sum::<usize>();
+        let (Some(last), Some(column)) = (lines.last_mut(), self.width.checked_sub(width)) else {
+            return;
+        };
+        let mut button = Line::new(width, self.look);
+        button.text(&text, Style::REVERSE);
+        // Columns count from 1.
+        last.push_str(&format!("\x1b[{}G{}", column + 1, button.finish()));
+        self.button = Some((self.height - 1, column));
+    }
+
+    fn draw_row(
+        &mut self,
+        state: &State,
+        now: Instant,
+        block: usize,
+        part: Part,
+        chosen: bool,
+    ) -> String {
+        let look = self.look;
+        let mut line = Line::new(self.width, look);
+        let Some(content) = state.blocks.get(block) else {
+            return line.finish();
+        };
+        if part == Part::Space {
+            return line.finish();
+        }
+        let folded = self.is_folded(state, block);
+        let is_first = matches!(part, Part::Header | Part::Body(0));
+        let mark = match (&content.kind, part) {
+            _ if chosen && !is_first => look.symbol("▎", "|"),
+            (Kind::Tool(_) | Kind::Thought, Part::Header) if folded => look.symbol("▸", "+"),
+            (Kind::Tool(_) | Kind::Thought, Part::Header) => look.symbol("▾", "-"),
+            (Kind::Prompt, Part::Body(0)) => look.symbol("❯", ">"),
+            (Kind::Notice(_), Part::Body(0)) => "!",
+            _ if chosen => look.symbol("▎", "|"),
+            _ => " ",
+        };
+        line.text(mark, Style::BOLD.reversed(chosen && is_first));
+        line.text(" ", Style::PLAIN);
+        let selected = self.selection.map(|s| (s.start, s.end));
+        let is_selected = |body: bool, at: usize| {
+            let point = Point { block, body, at };
+            selected.is_some_and(|(start, end)| start <= point && point < end)
+        };
+        match part {
+            Part::Space => {}
+            Part::Header => {
+                let title = header(content).unwrap_or_default();
+                let info = self.info(state, block, folded, now);
+                let info_width: usize = text::clusters(&info).map(|c| c.width).sum();
+                // The title is cut first, but some of it always stays.
+                let keep = line.left().saturating_sub(info_width + 1);
+                let has_info = keep >= 8;
+                let room = if has_info { keep } else { line.left() };
+                let style = match &content.kind {
+                    Kind::Tool(_) => Style::PLAIN,
+                    _ => Style::DIM,
+                };
+                let mut used = 0;
+                for cluster in text::clusters(&title) {
+                    if used + cluster.width > room {
+                        break;
+                    }
+                    used += cluster.width;
+                    let style = style.reversed(is_selected(false, cluster.at));
+                    line.cluster(cluster.text, cluster.width, style);
+                }
+                if has_info {
+                    line.spaces(room + 1 - used, Style::PLAIN);
+                    let color = match &content.kind {
+                        Kind::Tool(tool) => state_style(tool.state),
+                        _ => Style::DIM,
+                    };
+                    line.text(&info, color);
+                }
+            }
+            Part::Body(index) => {
+                let Some(body) = self.bodies.get(&block) else {
+                    return line.finish();
+                };
+                let start = body.rows.get(index).map_or(0, |row| row.start);
+                let row = body.row(index);
+                for cluster in text::clusters(row) {
+                    let at = start + cluster.at;
+                    let style = body.style_at(at).reversed(is_selected(true, at));
+                    if !line.cluster(cluster.text, cluster.width, style) {
+                        break;
+                    }
+                }
+                // Show that the end of the line is selected too.
+                if row.is_empty() && is_selected(true, start) {
+                    line.text(" ", Style::REVERSE);
+                }
+            }
+        }
+        line.finish()
+    }
+
+    /// State, time and hidden lines of a block.
+    fn info(&mut self, state: &State, block: usize, folded: bool, now: Instant) -> String {
+        let look = self.look;
+        let mut parts = Vec::new();
+        if let Some(Kind::Tool(tool)) = state.blocks.get(block).map(|b| &b.kind) {
+            parts.push(state_mark(tool, look).to_string());
+            let end = tool.ended.unwrap_or(now);
+            let time = end.saturating_duration_since(tool.started);
+            if tool.state != ToolState::Pending && time.as_millis() >= 100 {
+                parts.push(super::duration(time, tool.ended.is_some()));
+            }
+        }
+        if folded {
+            let hidden = self.body(state, block).map_or(0, |body| {
+                // The last line may have no newline.
+                body.lines + usize::from(!body.text.is_empty() && !body.text.ends_with('\n'))
+            });
+            if hidden > 0 {
+                parts.push(format!("+{hidden}"));
+            }
+        }
+        parts.join(" ")
+    }
+
+    // ----- the mouse -----
+
+    /// What is at a column and row of the view.
+    pub fn hit(&self, state: &State, x: usize, y: usize) -> Hit {
+        if self
+            .button
+            .is_some_and(|(row, column)| y == row && x >= column)
+        {
+            return Hit::ToEnd;
+        }
+        match self.visible.get(y) {
+            Some((block, Part::Header)) if state.blocks.get(*block).is_some() => {
+                Hit::Header(*block)
+            }
+            _ => Hit::Text,
+        }
+    }
+
+    /// The point at a column and row, and the one after it.
+    fn points(&self, state: &State, x: usize, y: usize) -> Option<(Point, Point)> {
+        let last = self.visible.len().checked_sub(1)?;
+        let (block, part) = *self.visible.get(y.min(last))?;
+        let below = y > last;
+        let x = if below {
+            usize::MAX
+        } else {
+            x.saturating_sub(GUTTER)
+        };
+        let same = |point| (point, point);
+        let title;
+        let (body, start, row) = match part {
+            Part::Space => {
+                let body = state.blocks.get(block).is_some_and(|b| header(b).is_none());
+                return Some(same(Point { block, body, at: 0 }));
+            }
+            Part::Header => {
+                title = header(state.blocks.get(block)?).unwrap_or_default();
+                (false, 0, title.as_str())
+            }
+            Part::Body(index) => {
+                let body = self.bodies.get(&block)?;
+                (true, body.rows.get(index)?.start, body.row(index))
+            }
+        };
+        let point = |at| Point { block, body, at };
+        let mut column = 0;
+        for cluster in text::clusters(row) {
+            column += cluster.width;
+            if x < column {
+                let at = start + cluster.at;
+                return Some((point(at), point(at + cluster.text.len())));
+            }
+        }
+        Some(same(point(start + row.len())))
+    }
+
+    /// The word or line around a point.
+    fn around(&self, state: &State, points: (Point, Point), unit: Unit) -> (Point, Point) {
+        let (point, after) = points;
+        let title;
+        let text = if point.body {
+            self.bodies.get(&point.block).map_or("", |b| &b.text)
+        } else {
+            title = state.blocks.get(point.block).and_then(header);
+            title.as_deref().unwrap_or_default()
+        };
+        let (Some(before), Some(rest)) = (text.get(..point.at), text.get(point.at..)) else {
+            return points;
+        };
+        let to = |at| Point { at, ..point };
+        match unit {
+            Unit::Character => points,
+            Unit::Line => {
+                let start = before.rfind('\n').map_or(0, |at| at + 1);
+                let len = rest.find('\n').unwrap_or(rest.len());
+                (to(start), to(point.at + len))
+            }
+            Unit::Word => {
+                // Paths and names of options are words too.
+                let is_word = |c: char| c.is_alphanumeric() || "_-./~\u{301}".contains(c);
+                if !rest.starts_with(is_word) {
+                    return points;
+                }
+                let start = before.trim_end_matches(is_word).len();
+                let end = text.len() - rest.trim_start_matches(is_word).len();
+                (to(start), to(end.max(after.at)))
+            }
+        }
+    }
+
+    /// Start to select at a column and row.
+    pub fn select(&mut self, state: &State, x: usize, y: usize, unit: Unit) {
+        self.selection = None;
+        let Some(points) = self.points(state, x, y) else {
+            return;
+        };
+        let origin = self.around(state, points, unit);
+        let revision = |block: usize| state.blocks.get(block).map_or(0, Block::revision);
+        self.selection = Some(Selection {
+            origin,
+            start: origin.0,
+            end: origin.1,
+            unit,
+            revisions: (revision(origin.0.block), revision(origin.1.block)),
+        });
+    }
+
+    /// Select up to a column and row.
+    pub fn select_to(&mut self, state: &State, x: usize, y: usize) {
+        let Some(mut selection) = self.selection else {
+            return;
+        };
+        let Some(points) = self.points(state, x, y) else {
+            return;
+        };
+        let (start, end) = self.around(state, points, selection.unit);
+        selection.start = selection.origin.0.min(start);
+        selection.end = selection.origin.1.max(end);
+        let revision = |block: usize| state.blocks.get(block).map_or(0, Block::revision);
+        selection.revisions = (
+            revision(selection.start.block),
+            revision(selection.end.block),
+        );
+        self.selection = Some(selection);
+    }
+
+    /// Keep the text where it is while the user selects.
+    pub fn set_hold(&mut self, state: &State, hold: bool) {
+        if hold && self.anchor == Anchor::End {
+            let top = self.top(state);
+            if top.0 < state.blocks.len() {
+                self.anchor_at(state, top);
+                self.end_seen = true;
+            }
+        }
+        self.hold = hold;
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    #[cfg(test)]
+    pub fn has_selection(&self) -> bool {
+        self.selection.is_some_and(|s| s.start < s.end)
+    }
+
+    fn drop_stale_selection(&mut self, state: &State) {
+        if let Some(s) = self.selection {
+            let is =
+                |block, revision| state.blocks.get(block).map(Block::revision) == Some(revision);
+            if !is(s.start.block, s.revisions.0) || !is(s.end.block, s.revisions.1) {
+                self.selection = None;
+            }
+        }
+    }
+
+    /// The selected text as it was before wrapping. What is folded is left out.
+    pub fn selected_text(&mut self, state: &State) -> Option<String> {
+        self.drop_stale_selection(state);
+        let Selection { start, end, .. } = self.selection.filter(|s| s.start < s.end)?;
+        let mut out = String::new();
+        for block in start.block..=end.block {
+            let (space, _, _) = self.parts(state, block);
+            let folded = self.is_folded(state, block);
+            let title = state.blocks.get(block).and_then(header);
+            if block > start.block && space && !out.is_empty() {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+            let parts = [(false, title.as_deref()), (true, None)];
+            for (body, title) in parts {
+                let text = match title {
+                    Some(title) => title,
+                    None if body && !folded => self.body(state, block).map_or("", |b| &b.text),
+                    None => continue,
+                };
+                let whole = |at| Point { block, body, at };
+                let from = start.max(whole(0));
+                let to = end.min(whole(text.len()));
+                // The points are in this part, or all of it is selected.
+                let from = if from == start && from.block == block && from.body == body {
+                    from.at
+                } else if start > whole(text.len()) {
+                    continue;
+                } else {
+                    0
+                };
+                let to = if to == end && to.block == block && to.body == body {
+                    to.at
+                } else if end < whole(0) {
+                    continue;
+                } else {
+                    text.len()
+                };
+                let Some(piece) = text.get(from..to) else {
+                    continue;
+                };
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(piece);
+            }
+        }
+        // The newline of the last block is not part of what was marked.
+        if end.block > start.block || end.body != start.body {
+            out.truncate(out.trim_end_matches('\n').len());
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// All text of a block, also when it is folded.
+    pub fn block_text(&mut self, state: &State, block: usize) -> Option<String> {
+        let title = match &state.blocks.get(block)?.kind {
+            Kind::Tool(tool) => Some(tool.title.clone()),
+            _ => None,
+        };
+        let title = title.map(|t| SafeText::one_line(&t).as_str().to_string() + "\n");
+        let body = self.body(state, block)?;
+        let text = title.unwrap_or_default() + body.text.trim_end_matches('\n');
+        Some(text).filter(|text| !text.is_empty())
+    }
+
+    /// Forget wrapped text that is not on the screen, if there is much of it.
+    pub fn tidy(&mut self) {
+        const KEEP: usize = 16 * 1024 * 1024;
+        let size: usize = self.bodies.values().map(|b| b.text.len()).sum();
+        if size > KEEP {
+            let seen: HashSet<usize> = self.visible.iter().map(|(block, _)| *block).collect();
+            self.bodies.retain(|block, _| seen.contains(block));
+        }
+    }
+}
+
+fn state_mark(tool: &Tool, look: Look) -> &'static str {
+    match tool.state {
+        ToolState::Pending => look.symbol("○", "waiting"),
+        ToolState::Running => look.symbol("◐", "running"),
+        ToolState::Completed => look.symbol("✓", "ok"),
+        ToolState::Failed => look.symbol("✗", "failed"),
+        ToolState::Interrupted => look.symbol("⊘", "stopped"),
+    }
+}
+
+fn state_style(state: ToolState) -> Style {
+    match state {
+        ToolState::Pending | ToolState::Interrupted => Style::color(Color::Yellow),
+        ToolState::Running => Style::color(Color::Cyan),
+        ToolState::Completed => Style::color(Color::Green),
+        ToolState::Failed => Style::color(Color::Red),
+    }
+}
+
+#[cfg(test)]
+mod tests;

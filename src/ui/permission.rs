@@ -1,0 +1,212 @@
+//! The panel that asks whether a tool may run. It takes the place of the editor.
+
+use std::time::{Duration, Instant};
+
+use super::line::{Color, Line, Look, Style};
+use super::sanitize::SafeText;
+use super::text::{self, Row, Wrap};
+use crate::model::PermissionId;
+use crate::model::state::Ask;
+
+/// Keys and clicks before the user could read the question do not count.
+const TOO_SOON: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Default)]
+pub struct Panel {
+    /// The request that is shown, and since when.
+    shown: Option<(PermissionId, Instant)>,
+    /// The first row of the details.
+    scroll: usize,
+    /// How far the details can scroll.
+    most: usize,
+    /// The rows of the options: the first one, and how many there are.
+    options: (usize, usize),
+}
+
+/// The details of a request as text.
+fn details(ask: &Ask) -> String {
+    let details = &ask.ask.details;
+    let mut out = String::new();
+    for (name, value) in details.input.iter().flatten() {
+        out.push_str(&format!("{name}: {value}\n"));
+    }
+    for location in details.locations.iter().flatten() {
+        out.push_str(&format!("path: {}\n", location.path));
+    }
+    if out.is_empty() {
+        out.push_str("The agent gave no details.\n");
+    }
+    SafeText::exact(&out).as_str().to_string()
+}
+
+impl Panel {
+    /// The rows of the panel, at most this many. The request counts as seen now.
+    pub fn draw(
+        &mut self,
+        ask: &Ask,
+        waiting: usize,
+        now: Instant,
+        (width, height): (usize, usize),
+        look: Look,
+    ) -> Vec<String> {
+        if self.shown.is_none_or(|(request, _)| request != ask.request) {
+            self.shown = Some((ask.request, now));
+            self.scroll = 0;
+        }
+        let row = |text: &str, style| {
+            let mut line = Line::new(width, look);
+            line.text(text, style);
+            line.finish()
+        };
+        let title = ask.ask.details.title.as_deref().unwrap_or("a tool");
+        let more = match waiting {
+            0 | 1 => String::new(),
+            n => format!(" (1 of {n})"),
+        };
+        let mut rows = vec![row(
+            &format!(
+                "Allow this?{more}  The agent calls it: {}",
+                SafeText::one_line(title)
+            ),
+            Style {
+                bold: true,
+                ..Style::color(Color::Yellow)
+            },
+        )];
+
+        let text = details(ask);
+        let mut wrapped: Vec<Row> = Vec::new();
+        text::wrap(
+            &text,
+            0,
+            width.saturating_sub(2),
+            Wrap::Anywhere,
+            &mut wrapped,
+        );
+        let options = ask.ask.options.len();
+        // One row for the title and one that says how to scroll.
+        let room = height.saturating_sub(options + 2).max(1);
+        self.most = wrapped.len().saturating_sub(room);
+        self.scroll = self.scroll.min(self.most);
+        for part in wrapped.iter().skip(self.scroll).take(room) {
+            let part = text.get(part.start..part.end).unwrap_or_default();
+            rows.push(row(&format!("  {part}"), Style::PLAIN));
+        }
+        if self.most > 0 {
+            let last = self.scroll + room;
+            let hint = format!(
+                "  rows {}-{last} of {}, Up and Down show the rest",
+                self.scroll + 1,
+                wrapped.len()
+            );
+            rows.push(row(&hint, Style::DIM));
+        }
+        self.options = (rows.len(), options);
+        for (index, option) in ask.ask.options.iter().enumerate() {
+            let name = SafeText::one_line(&option.name);
+            rows.push(row(&format!("  {}. {name}", index + 1), Style::PLAIN));
+        }
+        rows.truncate(height.max(1));
+        rows
+    }
+
+    /// Scroll the details, down if positive.
+    pub fn scroll(&mut self, rows: isize) {
+        self.scroll = self.scroll.saturating_add_signed(rows).min(self.most);
+    }
+
+    /// Whether an answer now is one to this request.
+    pub fn may_answer(&self, ask: &Ask, now: Instant) -> bool {
+        self.shown.is_some_and(|(request, since)| {
+            request == ask.request && now.saturating_duration_since(since) >= TOO_SOON
+        })
+    }
+
+    /// The option in a row of the panel.
+    pub fn option_at(&self, row: usize) -> Option<usize> {
+        let (first, count) = self.options;
+        row.checked_sub(first).filter(|index| *index < count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{PermissionAsk, PermissionKind, PermissionOption, ToolId, ToolPatch};
+
+    const LOOK: Look = Look {
+        color: false,
+        unicode: true,
+    };
+
+    fn ask(id: u64, command: &str) -> Ask {
+        let option = |name: &str, kind| PermissionOption {
+            id: name.into(),
+            name: name.into(),
+            kind,
+        };
+        Ask {
+            request: PermissionId(id),
+            ask: PermissionAsk {
+                tool: ToolId("t".into()),
+                details: ToolPatch {
+                    title: Some("shell".into()),
+                    input: Some(vec![("command".into(), command.into())]),
+                    ..ToolPatch::default()
+                },
+                options: vec![
+                    option("yes", PermissionKind::AllowOnce),
+                    option("no", PermissionKind::RejectOnce),
+                ],
+            },
+        }
+    }
+
+    #[test]
+    fn answers_need_time_to_read() {
+        let mut panel = Panel::default();
+        let start = Instant::now();
+        let (one, two) = (ask(1, "ls"), ask(2, "rm"));
+        assert!(!panel.may_answer(&one, start + TOO_SOON));
+        let rows = panel.draw(&one, 2, start, (60, 9), LOOK);
+        assert!(rows[0].contains("(1 of 2)"), "{rows:?}");
+        assert!(!panel.may_answer(&one, start + TOO_SOON / 2));
+        assert!(panel.may_answer(&one, start + TOO_SOON));
+        // The next one starts again.
+        panel.draw(&two, 1, start + TOO_SOON, (40, 9), LOOK);
+        assert!(!panel.may_answer(&two, start + TOO_SOON));
+        assert!(panel.may_answer(&two, start + TOO_SOON * 2));
+    }
+
+    /// Requirement S3.
+    #[test]
+    fn a_long_command_can_be_read_to_its_end() {
+        let command: String = (0..200).map(|n| format!("line{n}\n")).collect();
+        let ask = ask(1, &(command + "\u{202e}\x1b[2Jend\u{200b}"));
+        let mut panel = Panel::default();
+        let mut seen = String::new();
+        for _ in 0..200 {
+            let rows = panel.draw(&ask, 1, Instant::now(), (30, 9), LOOK);
+            assert!(rows.len() <= 9);
+            assert!(rows.iter().any(|row| row.contains("2. no")));
+            let first = panel.options.0;
+            assert_eq!(
+                (panel.option_at(first), panel.option_at(first + 1)),
+                (Some(0), Some(1))
+            );
+            assert_eq!(
+                (panel.option_at(0), panel.option_at(first + 2)),
+                (None, None)
+            );
+            seen.push_str(&rows.concat());
+            panel.scroll(1);
+        }
+        for n in 0..200 {
+            assert!(seen.contains(&format!("line{n}\x1b[K")), "{n}");
+        }
+        assert!(
+            seen.contains("\u{fffd}\u{fffd}[2Jend\u{fffd}"),
+            "nothing is hidden"
+        );
+    }
+}

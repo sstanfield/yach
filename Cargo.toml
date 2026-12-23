@@ -15,6 +15,10 @@ publish = false
 [dependencies]
 libc = "0.2"
 serde_json = "1"
+# Both by branch, not rev: see AGENTS.md. Cargo.lock pins the commits.
+sl-console = { git = "https://github.com/sl-sh-dev/sl-console.git", branch = "modernize-2024" }
+sl-liner = { git = "https://github.com/sl-sh-dev/sl-liner.git", branch = "modernize-2024" }
+unicode-width = "0.2"
 
 [lints.rust]
 # Allowed in src/sys.rs only, tests/architecture.rs checks that.
