@@ -7,6 +7,7 @@ pub mod app;
 pub mod backend;
 pub mod cli;
 pub mod config;
+pub mod log;
 pub mod model;
 pub mod process;
 pub mod rpc;
