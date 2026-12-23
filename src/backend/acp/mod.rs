@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use self::connection::{Connection, Output};
-use super::{Backend, BackendError, EventSink};
+use super::{Backend, BackendError, EventSink, Tap, Way};
 use crate::model::{AgentEvent, CloseReason, Command};
 use crate::process::{Pipes, Process};
 use crate::rpc::{self, LineEnd};
@@ -46,17 +46,6 @@ const STDERR_LINES: usize = 20;
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
-
-/// Which way a message went.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Way {
-    ToAgent,
-    FromAgent,
-}
-
-/// Sees every message, for a protocol log. Called from the threads that read and
-/// write.
-pub type Tap = Arc<dyn Fn(Way, &[u8]) + Send + Sync>;
 
 /// Something for the writer thread.
 enum Outgoing {

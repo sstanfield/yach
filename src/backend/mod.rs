@@ -1,16 +1,29 @@
 //! What every kind of agent looks like to the rest of yach.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::model::{AgentEvent, Command};
 
 pub mod acp;
+pub mod harness;
 pub mod script;
 
 /// Where a backend sends its events. It may block when the receiver is slow, a
 /// backend must not call it from [`Backend::submit`].
 pub type EventSink = Box<dyn FnMut(AgentEvent) + Send>;
+
+/// Which way a message went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    ToAgent,
+    FromAgent,
+}
+
+/// Sees every message, for a protocol log. Called from the threads that read and
+/// write.
+pub type Tap = Arc<dyn Fn(Way, &[u8]) + Send + Sync>;
 
 /// An agent. It gets an [`EventSink`] when it is made and keeps these rules, that
 /// `tests/contract.rs` checks for every backend:

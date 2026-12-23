@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use crate::backend::acp::{AcpBackend, Tap};
-use crate::backend::{Backend, BackendError};
+use crate::backend::acp::AcpBackend;
+use crate::backend::{Backend, BackendError, Tap};
 use crate::model::{
     AgentEvent, CloseReason, Command, MessageId, PermissionAnswer, PermissionAsk, PermissionKind,
     Role, StopReason, TurnState,

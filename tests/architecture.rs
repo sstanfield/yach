@@ -28,11 +28,17 @@ const MODULES: &[(&str, &[&str])] = &[
 /// The dependencies and the modules that may use them.
 const CRATES: &[(&str, &[&str])] = &[
     ("libc", &["sys"]),
+    ("rustls", &["backend"]),
+    ("rustls_graviola", &["backend"]),
     ("serde_json", &["backend", "config", "log", "rpc"]),
     ("sl_console", &["ui"]),
     ("sl_liner", &["ui"]),
     ("unicode_width", &["ui"]),
+    ("webpki_roots", &["backend"]),
 ];
+
+/// Kinds of agents. None of them may use another one.
+const BACKENDS: &[&str] = &["acp", "harness", "script"];
 
 /// The only module with unsafe code.
 const UNSAFE_MODULE: &str = "sys";
@@ -135,6 +141,23 @@ fn problems(path: &Path, source: &str) -> Vec<String> {
         if !after_word(&code, name).is_empty() && !users.contains(&module) {
             problems.push(format!("{module} may not use the crate {name}"));
         }
+    }
+    let mut parts = path.components().skip(1);
+    let backend = parts
+        .next()
+        .and_then(|c| Path::new(c.as_os_str()).file_stem());
+    if module == "backend"
+        && let Some(backend) = backend.and_then(|name| name.to_str())
+        && BACKENDS.contains(&backend)
+    {
+        let uses = |other: &&&str| {
+            **other != backend
+                && after_word(&code, other)
+                    .iter()
+                    .any(|rest| rest.trim_start().starts_with("::"))
+        };
+        let others = BACKENDS.iter().filter(uses);
+        problems.extend(others.map(|other| format!("{backend} may not use {other}")));
     }
     if module != UNSAFE_MODULE
         && (code.contains("unsafe_code") || !after_word(&code, "unsafe").is_empty())
@@ -239,6 +262,16 @@ fn forbidden_uses_are_found() {
             "backend/mod.rs",
             "use sl_console::color;",
             "backend may not use the crate sl_console",
+        ),
+        (
+            "backend/harness/turn.rs",
+            "use crate::backend::acp::decode;",
+            "harness may not use acp",
+        ),
+        (
+            "backend/acp/mod.rs",
+            "use super::harness::model;",
+            "acp may not use harness",
         ),
         (
             "process.rs",

@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use yach::app;
-use yach::backend::Backend;
-use yach::backend::acp::{AcpBackend, Tap, Way};
+use yach::backend::acp::AcpBackend;
+use yach::backend::{Backend, Tap, Way};
 use yach::cli::{self, Action, Agent};
 use yach::config::{self, Config};
 use yach::log::ProtocolLog;

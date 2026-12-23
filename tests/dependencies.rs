@@ -7,14 +7,18 @@ use std::process::Command;
 /// The approved dependencies, build and dev ones included.
 const APPROVED: &[&str] = &[
     "libc",
+    "rustls",
+    "rustls-graviola",
     "serde_json",
     "sl-console",
     "sl-liner",
     "unicode-width",
+    "webpki-roots",
 ];
 
-/// Crates in the program, without yach.
+/// Crates in the program, without yach. And what the feature `tls` may add.
 const MAX_CRATES: usize = 20;
+const MAX_TLS_CRATES: usize = 12;
 
 /// Package lines ("name version ...") from cargo tree, without yach itself.
 fn tree(args: &[&str]) -> BTreeSet<String> {
@@ -60,12 +64,16 @@ fn only_approved_dependencies() {
 
 #[test]
 fn few_crates_and_one_console() {
+    let least = tree(&["--edges", "normal", "--no-default-features"]);
     let all = tree(&["--edges", "normal"]);
-    assert!(
-        all.len() <= MAX_CRATES,
-        "{} crates, the limit is {MAX_CRATES}: {all:#?}",
-        all.len()
-    );
+    for (crates, most) in [(&least, MAX_CRATES), (&all, least.len() + MAX_TLS_CRATES)] {
+        let count = crates.len();
+        assert!(
+            count <= most,
+            "{count} crates, the limit is {most}: {crates:#?}"
+        );
+    }
+    assert!(!least.iter().any(|p| name(p).contains("tls")), "{least:#?}");
     // Two copies would have separate locks and types that do not match.
     let consoles = all.iter().filter(|p| name(p) == "sl-console").count();
     assert!(consoles <= 1, "{consoles} copies of sl-console: {all:#?}");

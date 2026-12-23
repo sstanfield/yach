@@ -17,8 +17,16 @@ libc = "0.2"
 serde_json = "1"
 # Both by branch, not rev: see AGENTS.md. Cargo.lock pins the commits.
 sl-console = { git = "https://github.com/sl-sh-dev/sl-console.git", branch = "modernize-2024" }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
+rustls-graviola = { version = "0.4", optional = true }
 sl-liner = { git = "https://github.com/sl-sh-dev/sl-liner.git", branch = "modernize-2024" }
 unicode-width = "0.2"
+webpki-roots = { version = "1", optional = true }
+
+[features]
+default = ["tls"]
+# Model servers over https. Without it, yach runs curl for them.
+tls = ["dep:rustls", "dep:rustls-graviola", "dep:webpki-roots"]
 
 [lints.rust]
 # Allowed in src/sys.rs only, tests/architecture.rs checks that.

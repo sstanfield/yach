@@ -1,0 +1,639 @@
+//! OpenAI chat completions, as many servers speak them.
+//!
+//! The parser takes every form that is known, at any time. It never asks which server or
+//! model it is.
+
+use serde_json::Value;
+
+use crate::backend::{Tap, Way};
+
+/// The longest line, and the most of one answer. A server that sends more is broken.
+const MAX_LINE: usize = 16 * 1024 * 1024;
+const MAX_ANSWER: usize = 64 * 1024 * 1024;
+
+/// The fields in which servers send thoughts.
+const THOUGHTS: [&str; 3] = ["reasoning_content", "reasoning", "thinking"];
+
+const OPEN: &str = "<think>";
+const CLOSE: &str = "</think>";
+
+/// A call as the model wrote it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RawCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// Something new to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delta {
+    Text(String),
+    Thought(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Count {
+    /// Tokens of the request.
+    pub read: u64,
+    pub written: u64,
+}
+
+/// An answer of the model.
+#[derive(Debug, PartialEq, Eq, Default)]
+pub struct Reply {
+    pub text: String,
+    pub thoughts: String,
+    /// The field they came in, if it was one.
+    pub thoughts_field: Option<&'static str>,
+    pub calls: Vec<RawCall>,
+    /// Why it ended, in the words of the server.
+    pub finish: Option<String>,
+    pub count: Option<Count>,
+}
+
+impl Reply {
+    /// The limit of tokens was reached.
+    pub fn is_cut(&self) -> bool {
+        self.finish.as_deref() == Some("length")
+    }
+}
+
+/// Where the text of an answer is, for thoughts that are in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Place {
+    /// Only space so far.
+    #[default]
+    Start,
+    Thoughts,
+    Text,
+}
+
+/// Reads an answer piece by piece.
+#[derive(Default)]
+pub struct Parser {
+    /// What is not a whole line yet, and how much of it has no end of a line.
+    buffer: Vec<u8>,
+    searched: usize,
+    size: usize,
+    reply: Reply,
+    place: Place,
+    /// Text that could be the start of a tag.
+    held: String,
+    /// Whether an event came. If not it is one JSON text, not a stream.
+    is_stream: bool,
+    /// The server said that it is done.
+    is_done: bool,
+    tap: Option<Tap>,
+}
+
+impl Parser {
+    pub fn new(tap: Option<Tap>) -> Self {
+        Self {
+            tap,
+            ..Self::default()
+        }
+    }
+
+    /// The text so far.
+    pub fn text(&self) -> &str {
+        &self.reply.text
+    }
+
+    /// Take the next bytes. The error is for the user.
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Delta>, String> {
+        self.size += bytes.len();
+        self.buffer.extend_from_slice(bytes);
+        let mut deltas = Vec::new();
+        let mut from = 0;
+        while let Some(at) = self
+            .buffer
+            .get(self.searched..)
+            .and_then(|rest| rest.iter().position(|b| *b == b'\n'))
+        {
+            let end = self.searched + at;
+            let line = self.buffer.get(from..end).unwrap_or_default().to_vec();
+            self.searched = end + 1;
+            if self.line(&line, &mut deltas)? {
+                from = self.searched;
+            }
+        }
+        self.buffer.drain(..from);
+        self.searched = self.buffer.len();
+        if self.size > MAX_ANSWER || self.buffer.len() > MAX_LINE {
+            return Err("the answer of the server is too long".into());
+        }
+        Ok(deltas)
+    }
+
+    /// Take a line. False if it has to stay because it may be part of a JSON text.
+    fn line(&mut self, line: &[u8], deltas: &mut Vec<Delta>) -> Result<bool, String> {
+        let Some(data) = line.strip_prefix(b"data:") else {
+            // An empty line, a comment, or a field like "event:".
+            return Ok(self.is_stream || line.starts_with(b":"));
+        };
+        self.is_stream = true;
+        let data = data.trim_ascii();
+        if data == b"[DONE]" {
+            self.is_done = true;
+        } else if !data.is_empty() {
+            if let Some(tap) = &self.tap {
+                tap(Way::FromAgent, data);
+            }
+            let event = serde_json::from_slice(data)
+                .map_err(|err| format!("the server sent something that is not JSON: {err}"))?;
+            self.event(&event, deltas)?;
+        }
+        Ok(true)
+    }
+
+    fn event(&mut self, event: &Value, deltas: &mut Vec<Delta>) -> Result<(), String> {
+        if let Some(error) = error_text(event) {
+            return Err(error);
+        }
+        if let Some(usage) = event.get("usage").filter(|usage| usage.is_object()) {
+            let number = |name| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+            self.reply.count = Some(Count {
+                read: number("prompt_tokens"),
+                written: number("completion_tokens"),
+            });
+        }
+        let Some(choice) = event.get("choices").and_then(|list| list.get(0)) else {
+            return Ok(());
+        };
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.reply.finish = Some(reason.into());
+        }
+        // The second one is an answer in one piece.
+        let Some(delta) = choice.get("delta").or(choice.get("message")) else {
+            return Ok(());
+        };
+        for name in THOUGHTS {
+            if let Some(text) = delta.get(name).and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                self.reply.thoughts_field = Some(name);
+                add(&mut self.reply.thoughts, text, Delta::Thought, deltas);
+                // Some servers send the same in two fields.
+                break;
+            }
+        }
+        if let Some(text) = delta.get("content").and_then(Value::as_str) {
+            self.content(text, deltas);
+        }
+        for call in delta
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            self.call(call);
+        }
+        Ok(())
+    }
+
+    /// Text, which can start with thoughts.
+    fn content(&mut self, text: &str, deltas: &mut Vec<Delta>) {
+        self.held.push_str(text);
+        loop {
+            match self.place {
+                Place::Start => {
+                    let start = self.held.trim_start();
+                    if let Some(rest) = start.strip_prefix(OPEN) {
+                        self.held = rest.into();
+                        self.place = Place::Thoughts;
+                    } else if OPEN.starts_with(start) {
+                        // It is empty, or could still become the tag.
+                        return;
+                    } else {
+                        self.place = Place::Text;
+                    }
+                }
+                Place::Thoughts => {
+                    let (end, next) = match self.held.find(CLOSE) {
+                        Some(at) => (at, Some(at + CLOSE.len())),
+                        None => (self.held.len() - partial(&self.held, CLOSE), None),
+                    };
+                    let thought = self.held.get(..end).unwrap_or_default().to_string();
+                    add(&mut self.reply.thoughts, &thought, Delta::Thought, deltas);
+                    self.held.drain(..next.unwrap_or(end));
+                    if next.is_none() {
+                        return;
+                    }
+                    self.place = Place::Text;
+                }
+                Place::Text => {
+                    let text = std::mem::take(&mut self.held);
+                    add(&mut self.reply.text, &text, Delta::Text, deltas);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn call(&mut self, piece: &Value) {
+        let text = |value: Option<&Value>| match value {
+            Some(Value::String(text)) => text.clone(),
+            None | Some(Value::Null) => String::new(),
+            // Some servers send an object and not a text.
+            Some(other) => other.to_string(),
+        };
+        let function = piece.get("function");
+        let id = text(piece.get("id"));
+        let name = text(function.and_then(|f| f.get("name")));
+        let arguments = text(function.and_then(|f| f.get("arguments")));
+        let calls = &mut self.reply.calls;
+        let index = piece.get("index").and_then(Value::as_u64);
+        let at = match index {
+            Some(index) => usize::try_from(index).unwrap_or(usize::MAX),
+            // Without an index a new id is a new call.
+            None if id.is_empty() => calls.len().saturating_sub(1),
+            None => calls.len(),
+        };
+        // Some servers give every call the index 0.
+        let is_other = |call: &RawCall| !id.is_empty() && !call.id.is_empty() && call.id != id;
+        let known = match calls.get(at) {
+            Some(call) if is_other(call) => calls.iter().position(|call| call.id == id),
+            Some(_) => Some(at),
+            None => None,
+        };
+        match known.and_then(|at| calls.get_mut(at)) {
+            Some(call) => {
+                if call.id.is_empty() {
+                    call.id = id;
+                }
+                // Some repeat the name in each piece.
+                if call.name != name {
+                    call.name.push_str(&name);
+                }
+                call.arguments.push_str(&arguments);
+            }
+            None => calls.push(RawCall {
+                id,
+                name,
+                arguments,
+            }),
+        }
+    }
+
+    /// The end of the answer came.
+    pub fn finish(mut self) -> Result<(Reply, Vec<Delta>), String> {
+        let mut deltas = Vec::new();
+        let rest = std::mem::take(&mut self.buffer);
+        // The last line may have no end, and be the only one with data.
+        let last = rest.rsplit(|b| *b == b'\n').next().unwrap_or_default();
+        if self.is_stream || last.starts_with(b"data:") {
+            self.line(last, &mut deltas)?;
+        } else {
+            let whole = serde_json::from_slice(&rest)
+                .map_err(|_| "the server did not send an answer of a chat model".to_string())?;
+            if let Some(tap) = &self.tap {
+                tap(Way::FromAgent, &rest);
+            }
+            self.event(&whole, &mut deltas)?;
+            self.is_done = true;
+        }
+        let held = std::mem::take(&mut self.held);
+        match self.place {
+            Place::Thoughts => add(&mut self.reply.thoughts, &held, Delta::Thought, &mut deltas),
+            _ => add(&mut self.reply.text, &held, Delta::Text, &mut deltas),
+        }
+        if !self.is_done && self.reply.finish.is_none() {
+            return Err("the server ended its answer in the middle".into());
+        }
+        Ok((self.reply, deltas))
+    }
+}
+
+/// Add to a text, without space at its start.
+fn add(all: &mut String, text: &str, delta: fn(String) -> Delta, deltas: &mut Vec<Delta>) {
+    let text = if all.is_empty() {
+        text.trim_start()
+    } else {
+        text
+    };
+    if !text.is_empty() {
+        all.push_str(text);
+        deltas.push(delta(text.into()));
+    }
+}
+
+/// The bytes at the end of a text that could be the start of the tag.
+fn partial(text: &str, tag: &str) -> usize {
+    let could = |len: &usize| tag.get(..*len).is_some_and(|start| text.ends_with(start));
+    (1..tag.len()).rev().find(could).unwrap_or(0)
+}
+
+/// What a server says is wrong. There are many forms.
+fn error_text(value: &Value) -> Option<String> {
+    let error = value.get("error").filter(|error| !error.is_null())?;
+    let text = error.get("message").unwrap_or(error);
+    Some(
+        text.as_str()
+            .map_or_else(|| text.to_string(), str::to_string),
+    )
+}
+
+/// The message in the body of an answer with an error status.
+pub fn error_message(body: &[u8]) -> String {
+    let value: Value = serde_json::from_slice(body).unwrap_or_default();
+    let other = || {
+        ["message", "detail"]
+            .iter()
+            .find_map(|name| value.get(name)?.as_str())
+    };
+    let text = error_text(&value)
+        .or_else(|| other().map(str::to_string))
+        .unwrap_or_else(|| match String::from_utf8_lossy(body).trim() {
+            // A page for a browser, it says nothing that the status does not.
+            page if page.starts_with('<') => String::new(),
+            text => text.to_string(),
+        });
+    text.chars().take(500).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The body of a recording: all of them have chunks.
+    fn body(recorded: &str) -> String {
+        let (_, mut rest) = recorded.split_once("\r\n\r\n").unwrap();
+        let mut body = String::new();
+        while let Some((size, after)) = rest.split_once("\r\n") {
+            let size = usize::from_str_radix(size, 16).unwrap();
+            if size == 0 {
+                break;
+            }
+            body.push_str(&after[..size]);
+            rest = &after[size + 2..];
+        }
+        body
+    }
+
+    fn parse_in(body: &str, step: usize) -> Result<Reply, String> {
+        let mut parser = Parser::new(None);
+        let mut deltas = Vec::new();
+        for part in body.as_bytes().chunks(step) {
+            deltas.extend(parser.feed(part)?);
+        }
+        let (reply, last) = parser.finish()?;
+        deltas.extend(last);
+        let (mut text, mut thoughts) = (String::new(), String::new());
+        for delta in deltas {
+            match delta {
+                Delta::Text(part) => text.push_str(&part),
+                Delta::Thought(part) => thoughts.push_str(&part),
+            }
+        }
+        assert_eq!(
+            (&text, &thoughts),
+            (&reply.text, &reply.thoughts),
+            "what is shown"
+        );
+        Ok(reply)
+    }
+
+    fn parse(body: &str) -> Result<Reply, String> {
+        let whole = parse_in(body, usize::MAX);
+        // However the bytes are cut.
+        for step in [1, 7] {
+            assert_eq!(parse_in(body, step), whole, "{body}");
+        }
+        whole
+    }
+
+    /// A stream of these deltas.
+    fn stream(deltas: &[Value]) -> String {
+        let mut out: String = deltas
+            .iter()
+            .map(|delta| {
+                format!(
+                    "data: {}\n\n",
+                    json!({"choices": [{"index": 0, "delta": delta}]})
+                )
+            })
+            .collect();
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+
+    #[test]
+    fn recordings() {
+        let text = parse(&body(include_str!(
+            "../../../../tests/fixtures/chat/omlx-text.http"
+        )));
+        let text = text.unwrap();
+        assert_eq!(text.text, "Hello there, friend.");
+        assert!(!text.thoughts.is_empty() && text.calls.is_empty());
+        assert_eq!(text.thoughts_field, Some("reasoning_content"));
+        assert!(
+            text.count
+                .is_some_and(|count| count.read > 500 && count.written > 5)
+        );
+
+        let calls = parse(&body(include_str!(
+            "../../../../tests/fixtures/chat/omlx-calls.http"
+        )));
+        let calls = calls.unwrap().calls;
+        let arguments: Vec<_> = calls
+            .iter()
+            .map(|c| (c.name.as_str(), c.arguments.as_str()))
+            .collect();
+        assert_eq!(
+            arguments,
+            [
+                ("read", "{\"path\": \"a.txt\"}"),
+                ("read", "{\"path\": \"b.txt\"}")
+            ]
+        );
+
+        let cut = parse(&body(include_str!(
+            "../../../../tests/fixtures/chat/omlx-cut.http"
+        )))
+        .unwrap();
+        assert!(cut.is_cut() && cut.calls.is_empty() && cut.text.is_empty());
+        for recorded in [
+            include_str!("../../../../tests/fixtures/chat/omlx-long.http"),
+            include_str!("../../../../tests/fixtures/chat/omlx-edit-quotes.http"),
+        ] {
+            let reply = parse(&body(recorded)).unwrap();
+            assert_eq!(reply.calls.len(), 1);
+            serde_json::from_str::<Value>(&reply.calls[0].arguments).unwrap();
+        }
+    }
+
+    /// Made from what is known of other servers, not recorded.
+    #[test]
+    fn calls_in_all_forms() {
+        let call = |id: &str, name: &str, arguments: &str| RawCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        };
+        let f = |name: Value, arguments: Value| json!({"name": name, "arguments": arguments});
+        let null = Value::Null;
+        for (deltas, expected) in [
+            // In many pieces, two at a time.
+            (
+                vec![
+                    json!({"tool_calls": [{"index": 0, "id": "a", "function": f(json!("read"), json!(""))}]}),
+                    json!({"tool_calls": [{"index": 0, "function": f(null.clone(), json!("{\"x\""))}]}),
+                    json!({"tool_calls": [{"index": 1, "id": "b", "function": f(json!("shell"), json!("{}"))}]}),
+                    json!({"tool_calls": [{"index": 0, "function": {"arguments": ":1}"}}]}),
+                ],
+                vec![call("a", "read", "{\"x\":1}"), call("b", "shell", "{}")],
+            ),
+            // No index.
+            (
+                vec![
+                    json!({"tool_calls": [{"id": "a", "function": f(json!("read"), json!("{"))}]}),
+                    json!({"tool_calls": [{"function": {"arguments": "}"}}]}),
+                    json!({"tool_calls": [{"id": "b", "function": f(json!("read"), json!("{}"))}]}),
+                ],
+                vec![call("a", "read", "{}"), call("b", "read", "{}")],
+            ),
+            // All of them 0, and the name in each piece.
+            (
+                vec![
+                    json!({"tool_calls": [{"index": 0, "id": "a", "function": f(json!("read"), json!("{"))}]}),
+                    json!({"tool_calls": [{"index": 0, "id": "a", "function": f(json!("read"), json!("}"))}]}),
+                    json!({"tool_calls": [{"index": 0, "id": "b", "function": f(json!("read"), json!("{}"))}]}),
+                ],
+                vec![call("a", "read", "{}"), call("b", "read", "{}")],
+            ),
+            // An object, and no id.
+            (
+                vec![json!({"tool_calls": [{"function": f(json!("read"), json!({"path": "x"}))}]})],
+                vec![call("", "read", "{\"path\":\"x\"}")],
+            ),
+            (vec![json!({"tool_calls": null, "content": null})], vec![]),
+            (
+                vec![json!({"tool_calls": [{"index": u64::MAX, "id": "a"}, 7]})],
+                vec![call("a", "", "")],
+            ),
+        ] {
+            assert_eq!(parse(&stream(&deltas)).unwrap().calls, expected);
+        }
+    }
+
+    #[test]
+    fn thoughts_in_all_forms() {
+        for (deltas, text, thoughts) in [
+            (
+                vec![json!({"reasoning": "a"}), json!({"content": "b"})],
+                "b",
+                "a",
+            ),
+            (
+                vec![json!({"reasoning": "a", "reasoning_content": "a"})],
+                "",
+                "a",
+            ),
+            (
+                vec![json!({"content": "\n<think>\na < b</think>\n\nc"})],
+                "c",
+                "a < b",
+            ),
+            (vec![json!({"content": "<think>a</think>"})], "", "a"),
+            // It never ends.
+            (vec![json!({"content": "<think>a</thi"})], "", "a</thi"),
+            (
+                vec![json!({"content": "a <think>b</think>"})],
+                "a <think>b</think>",
+                "",
+            ),
+            (vec![json!({"content": "<thin"})], "<thin", ""),
+            (
+                vec![json!({"content": "<"}), json!({"content": "b>"})],
+                "<b>",
+                "",
+            ),
+            // Only a line end, as omlx sends it.
+            (
+                vec![
+                    json!({"reasoning_content": "\n"}),
+                    json!({"content": "\n\nhi\n"}),
+                ],
+                "hi\n",
+                "",
+            ),
+        ] {
+            let reply = parse(&stream(&deltas)).unwrap();
+            assert_eq!(
+                (reply.text.as_str(), reply.thoughts.as_str()),
+                (text, thoughts)
+            );
+        }
+    }
+
+    #[test]
+    fn other_answers() {
+        let whole = json!({"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}],
+                           "usage": {"prompt_tokens": 3, "completion_tokens": 1}});
+        let pretty = serde_json::to_string_pretty(&whole).unwrap();
+        for body in [whole.to_string(), pretty] {
+            let reply = parse(&body).unwrap();
+            assert_eq!((reply.text.as_str(), reply.count.unwrap().read), ("hi", 3));
+        }
+        // Comments, other fields, no space, no end of the last line, Windows line ends.
+        let body = ": waiting\r\n\r\nevent: x\r\ndata:{\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}";
+        assert_eq!(parse(body).unwrap().text, "a");
+        for (body, part) in [
+            ("", "did not send"),
+            ("<html>no</html>", "did not send"),
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+                "in the middle",
+            ),
+            ("data: {\n\n", "not JSON"),
+            (
+                "data: {\"error\": {\"message\": \"too long\"}}\n\n",
+                "too long",
+            ),
+            ("{\"error\": \"busy\"}", "busy"),
+        ] {
+            let error = parse(body).unwrap_err();
+            assert!(error.contains(part), "{body}: {error}");
+        }
+    }
+
+    #[test]
+    fn errors_in_all_forms() {
+        for (body, text) in [
+            (r#"{"error": {"message": "a", "code": 1}}"#, "a"),
+            (r#"{"error": "a"}"#, "a"),
+            (r#"{"message": "a"}"#, "a"),
+            (r#"{"detail": "a"}"#, "a"),
+            ("a\n", "a"),
+            ("<!doctype html><html>a</html>", ""),
+            ("", ""),
+        ] {
+            assert_eq!(error_message(body.as_bytes()), text);
+        }
+    }
+
+    #[test]
+    fn strange_events_are_no_panic() {
+        for event in [
+            "1",
+            "[]",
+            "null",
+            "{\"choices\": 1}",
+            "{\"choices\": [1]}",
+            "{\"usage\": []}",
+            "{\"choices\": [{\"delta\": []}]}",
+            "{\"choices\": [{\"delta\": {\"tool_calls\": {}, \"content\": 1}}]}",
+        ] {
+            let reply = parse(&format!("data: {event}\n\ndata: [DONE]\n\n")).unwrap();
+            assert_eq!(reply, Reply::default());
+        }
+        let mut parser = Parser::new(None);
+        let line = vec![b'x'; 1024 * 1024];
+        assert!(
+            (0..20).any(|_| parser.feed(&line).is_err()),
+            "a line without an end"
+        );
+    }
+}
