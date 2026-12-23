@@ -291,7 +291,9 @@ pub fn list(dir: &Path, cwd: Option<&Path>) -> Vec<SessionSummary> {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         let id = path.file_stem().unwrap_or_default().to_string_lossy();
-        let is_ours = path.extension().is_some_and(|end| end == "jsonl");
+        let id = SessionId(id.into_owned());
+        // Only what can be loaded.
+        let is_ours = path_of(dir, &id).is_some_and(|known| known == path);
         let data = entry
             .metadata()
             .ok()
@@ -307,7 +309,7 @@ pub fn list(dir: &Path, cwd: Option<&Path>) -> Vec<SessionSummary> {
         }
         let updated = data.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         let summary = SessionSummary {
-            id: SessionId(id.into_owned()),
+            id,
             cwd: session_cwd,
             title,
             updated: Some(utc(updated)),
@@ -481,6 +483,9 @@ mod tests {
         let ids = ["/a", "/b", "/a"].map(|cwd| written(&dir, Path::new(cwd)));
         fs::write(dir.join("bad.jsonl"), "no").unwrap();
         fs::write(dir.join("other.txt"), "no").unwrap();
+        // A copy that a user made: its name is no id.
+        let copy = dir.join("a.b.jsonl");
+        fs::copy(path_of(&dir, &ids[0]).unwrap(), copy).unwrap();
         let old = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
         let first = File::options()
             .append(true)

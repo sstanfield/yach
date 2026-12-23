@@ -85,23 +85,25 @@ pub struct Rules {
 
 /// What an "always" is about. `write` and `edit` do the same to a file. Everything outside
 /// of the project is apart: who allows changes in it has not thought of that.
-fn group(need: &Need) -> &'static str {
-    match need {
-        Need::Nothing => "nothing",
+fn group(need: &Need) -> Option<&'static str> {
+    Some(match need {
+        Need::Nothing => return None,
         Need::Run => "run",
         Need::ReadOutside(_) => "read outside",
         Need::Write => "write",
         Need::WriteOutside(_) => "write outside",
-    }
+    })
 }
 
 impl Rules {
     pub fn decide(&self, mode: Mode, intent: &Intent) -> Decision {
-        let group = group(&intent.need);
+        let Some(group) = group(&intent.need) else {
+            return Decision::Run;
+        };
         let allowed =
             || self.all.contains(group) || self.same.contains(&(group, intent.exact.clone()));
         match (&intent.need, mode) {
-            (Need::Nothing, _) | (Need::Run | Need::Write, Mode::Auto) => Decision::Run,
+            (Need::Nothing | Need::Run | Need::Write, Mode::Auto) => Decision::Run,
             _ if allowed() => Decision::Run,
             (_, Mode::Ask) => Decision::Ask,
             (Need::ReadOutside(why) | Need::WriteOutside(why), Mode::Auto) => Decision::Refuse(
@@ -112,7 +114,9 @@ impl Rules {
 
     /// Take an answer, one of [`options`]. Whether it may run.
     pub fn answer(&mut self, option: Option<&str>, intent: &Intent) -> bool {
-        let group = group(&intent.need);
+        let Some(group) = group(&intent.need) else {
+            return true;
+        };
         match option {
             Some(ONCE) => true,
             Some(SAME) => {
@@ -137,7 +141,9 @@ pub fn options(intent: &Intent) -> Vec<PermissionOption> {
             Some("Allow changes to all files of the project"),
         ),
         Need::WriteOutside(_) => ("Allow changes to this file", None),
-        Need::ReadOutside(_) | Need::Nothing => (
+        // There is no question.
+        Need::Nothing => return Vec::new(),
+        Need::ReadOutside(_) => (
             "Allow to read exactly this",
             Some("Allow to read everything"),
         ),
