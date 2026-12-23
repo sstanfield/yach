@@ -720,7 +720,21 @@ the home directory failed, the file was not there afterwards, and the model said
 try to get around it. After `/sandbox offline` `curl` found no host. It read and changed a file in
 a second repository after the answer for its directory and `/project add`.
 
-**Not tried:** other models and servers, and a long history.
+**A context that is too small (step 4).** The same model at `low`, told that it has 30,000 tokens,
+had to read all 18 files of the harness and write notes with the names of all public functions,
+101 of them. A script compared them with the code.
+
+| | First rule: clear all but the last ones | Now: only as many as needed |
+|---|---|---|
+| Results read, tokens | 208,000, stopped by hand while it checked its notes | 179,000, ended by itself after 13 min |
+| Most in the context | 22,300 | 22,000 |
+| Functions that are missing in the notes | 9, and the notes for `sandbox.rs` were made up | 4, all in the longest file |
+
+It lost its list of files several times, tried names that do not exist, and listed them again. The
+session was opened again with `--resume`. `/compact` brought it from 73% to 31% in 15 s, and after
+that the model still knew the first line of the notes and most of the wrong names. One run each.
+
+**Not tried:** other models and servers.
 
 ## 10. Sources
 
