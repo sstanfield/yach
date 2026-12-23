@@ -4,3 +4,6 @@
 //! `tests/architecture.rs`.
 
 pub mod cli;
+pub mod process;
+pub mod rpc;
+pub mod sys;
