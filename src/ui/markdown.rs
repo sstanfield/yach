@@ -584,6 +584,8 @@ after";
             marks(&line.repeat(50));
         }
         marks(&"*a* ".repeat(1_000_000));
-        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        // About 4 s without optimization, and 7 s on a machine of the CI. Reading
+        // the lines again for every mark takes more than a minute.
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
     }
 }

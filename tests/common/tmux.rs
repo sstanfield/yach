@@ -92,7 +92,9 @@ impl Tmux {
         command
             .args(["-u", "-L", &self.socket, "-f", "/dev/null"])
             .args(args);
-        let out = command.output().expect("tmux is needed for these tests");
+        let out = command
+            .output()
+            .unwrap_or_else(|error| panic!("tmux is needed for these tests: {error}"));
         let error = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "tmux {args:?}: {error}");
         String::from_utf8(out.stdout).unwrap()
