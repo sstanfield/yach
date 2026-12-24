@@ -137,6 +137,8 @@ harnesses (`bash`, `read_file`, `str_replace`) are mapped.
 | `write` | `path`, `content` | "Created src/a.rs (12 lines)" | edit | ask, or free in mode `edit` |
 | `edit` | `path`, `edits: [{old, new}]`, all or none | "Changed 2 places in src/a.rs, lines 10 and 40" | edit | as `write` |
 | `shell` | `command`, `timeout?` (seconds) | Output of both streams in order, exit code | execute | ask, or free in mode `auto` |
+| `grep` | `pattern`, `path?`, `glob?`, `ignore_case?`, `literal?` | Files, each with its lines and their numbers | search | as `read` |
+| `find` | `pattern`, `path?` | Names of files, sorted | search | as `read` |
 
 Rules:
 
@@ -196,8 +198,15 @@ In the order of what they give for the work, by my judgement:
 
 - The directory where it starts is checked as in `read`, with the same question and answers.
 - Links are not followed: they can lead out of what was allowed.
-- `.env` and its kind are left out, and `.git` too. The result says how many were left out.
-  `read` still asks for one of them.
+- `.git` is left out, and `grep` leaves out `.env` and its kind. The description says so, the
+  result does not: "one was left out" would tell whether the pattern fits, and with a few patterns
+  the password is known. `find` shows their names, as `read` does for a directory. To search in
+  one of them it has to be the `path`, and that asks.
+- What `.gitignore` names is left out with `rg` and `git`, unless `path` is in there. `grep` and
+  `find` do not know it.
+- yach has its own patterns for names (`tools/glob.rs`), since the programs do not agree about
+  them. For regular expressions it is up to the program. One without `\d` gives an error for it.
+- At most 200 lines with 400 bytes of each, or 500 names, and 60 seconds.
 - No shell. The pattern goes in as `-e PATTERN`, and paths after `--`. Otherwise a pattern such as
   `--pre=CMD` makes `rg` start a program.
 - Nothing from settings that could start a program: `rg --no-config`,
@@ -541,7 +550,8 @@ backend/
       chat.rs     OpenAI chat completions
     tools/
       mod.rs      Tool, registry, limits
-      read.rs write.rs edit.rs shell.rs search.rs plan.rs
+      read.rs write.rs edit.rs shell.rs plan.rs
+      search.rs     grep and find, and glob.rs for the patterns of names
       command.rs  from the configuration
       mcp.rs      MCP servers
 ```

@@ -139,16 +139,16 @@ impl Sandbox {
         }
     }
 
-    /// The command that runs this one with `sh`. The error is for the model and the user.
+    /// The command that runs this one, a program and its arguments. The error is for the
+    /// model and the user.
     pub fn command(
         &self,
         state: State,
-        command: &str,
+        command: Vec<String>,
         place: &Place,
     ) -> Result<Vec<String>, String> {
-        let shell = ["sh", "-c", command].map(str::to_string);
         if state == State::Off {
-            return Ok(shell.into());
+            return Ok(command);
         }
         self.works().map_err(|why| {
             format!("Nothing runs without the sandbox, and it does not work: {why}. Tell the user.")
@@ -158,7 +158,7 @@ impl Sandbox {
             Setting::Own(words) => own(words, &access),
             _ => builtin::prefix(&access, state == State::Offline),
         };
-        all.extend(shell);
+        all.extend(command);
         Ok(all)
     }
 }
@@ -400,23 +400,31 @@ mod tests {
     use serde_json::json;
     use std::io::{Read as _, Write as _};
 
+    fn words(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| word.to_string()).collect()
+    }
+
     #[test]
     fn a_command_of_the_user() {
         let p = Project::new();
         let one = |word: &str| Word::One(word.into());
         let each = Word::Each(vec!["-w".into(), "{n}={project}".into()]);
-        let words = vec![one("box"), each, one("--tmp={tmp}"), one("--")];
-        let sandbox = Sandbox::new(Setting::Own(words));
+        let own = vec![one("box"), each, one("--tmp={tmp}"), one("--")];
+        let sandbox = Sandbox::new(Setting::Own(own));
         assert_eq!(sandbox.start(), (State::On, None));
-        let command = sandbox.command(State::On, "a 'b'", &p.place).unwrap();
+        let command = sandbox
+            .command(State::On, words(&["sh", "-c", "a 'b'"]), &p.place)
+            .unwrap();
         let work = format!("1={}", p.place.cwd.display());
         let temp = format!("--tmp={}", p.base.join("temp").display());
         assert_eq!(
             command,
             ["box", "-w", &work, &temp, "--", "sh", "-c", "a 'b'"]
         );
-        let command = sandbox.command(State::Off, "a", &p.place).unwrap();
-        assert_eq!(command, ["sh", "-c", "a"]);
+        let command = sandbox
+            .command(State::Off, words(&["a", "b"]), &p.place)
+            .unwrap();
+        assert_eq!(command, ["a", "b"]);
         // The network is its own business.
         assert_eq!(sandbox.state("offline"), None);
         assert_eq!(sandbox.option(State::On).choices.len(), 2);
@@ -435,7 +443,9 @@ mod tests {
         let sandbox = broken(Setting::On);
         let (state, warning) = sandbox.start();
         assert!(state == State::On && warning.unwrap().contains("cannot run"));
-        let error = sandbox.command(state, "true", &p.place).unwrap_err();
+        let error = sandbox
+            .command(state, words(&["true"]), &p.place)
+            .unwrap_err();
         assert!(error.contains("does not work: no"));
         assert_eq!(broken(Setting::Off).start(), (State::Off, None));
     }

@@ -23,7 +23,7 @@ const TIMEOUT: u64 = 120;
 const MAX_TIMEOUT: u64 = 3600;
 
 /// From `SIGTERM` to `SIGKILL`. A cancelled turn has to end within a second.
-const TERM: Duration = Duration::from_millis(300);
+pub const TERM: Duration = Duration::from_millis(300);
 
 /// How long to wait for the last output of a command that is gone. A process that left
 /// its session can keep the pipe open.
@@ -45,6 +45,19 @@ const ENVIRONMENT: [(&str, Option<&str>); 6] = [
     ("TERM", Some("dumb")),
     ("NO_COLOR", Some("1")),
 ];
+
+/// What is different in the environment of a program that yach starts for the model.
+pub fn environment(place: &Place) -> Vec<(&str, Option<&str>)> {
+    let mut env = ENVIRONMENT.to_vec();
+    env.extend(place.hidden.iter().map(|name| (name.as_str(), None)));
+    let temp = place.temp.as_deref().and_then(Path::to_str);
+    env.extend(temp.map(|dir| ("TMPDIR", Some(dir))));
+    if place.sandboxed != State::Off {
+        // With the socket of the user's tmux a command could start others outside.
+        env.extend([("TMUX", None), ("TMUX_TMPDIR", temp)]);
+    }
+    env
+}
 
 pub struct Shell(Spec);
 
@@ -122,20 +135,13 @@ impl Tool for Shell {
     fn run(&self, args: &Value, intent: &Intent, job: &Job) -> Result<Output, ToolError> {
         let seconds = timeout(args)?;
         let sandboxed = &job.place.sandboxed;
+        let command = ["sh", "-c", &intent.exact].map(str::to_string);
         let command = job
             .place
             .sandbox
-            .command(*sandboxed, &intent.exact, job.place);
+            .command(*sandboxed, command.into(), job.place);
         let command = command.map_err(ToolError)?;
-        let mut env = ENVIRONMENT.to_vec();
-        env.extend(job.place.hidden.iter().map(|name| (name.as_str(), None)));
-        let temp = job.place.temp.as_deref().and_then(Path::to_str);
-        env.extend(temp.map(|dir| ("TMPDIR", Some(dir))));
-        if *sandboxed != State::Off {
-            // With the socket of the user's tmux a command could start others outside.
-            env.extend([("TMUX", None), ("TMUX_TMPDIR", temp)]);
-        }
-        let started = Process::start_merged(&command, &job.place.cwd, &env);
+        let started = Process::start_merged(&command, &job.place.cwd, &environment(job.place));
         let (process, mut pipe) =
             started.map_err(|err| ToolError(format!("Cannot run a command here: {err}.")))?;
 

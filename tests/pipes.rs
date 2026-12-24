@@ -15,7 +15,7 @@ use yach::process::Process;
 fn pipes_are_not_shared() {
     let command = ["sh", "-c", "exec 0<&-; echo ok; exec sleep 20"].map(String::from);
     let one = || {
-        let (process, mut pipes) = Process::start(&command, Path::new("/")).unwrap();
+        let (process, mut pipes) = Process::start(&command, Path::new("/"), &[]).unwrap();
         pipes.stdout.read_exact(&mut [0; 3]).unwrap();
         (process, pipes)
     };

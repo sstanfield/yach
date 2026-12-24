@@ -39,9 +39,23 @@ pub struct Pipes {
     pub stderr: ChildStderr,
 }
 
+fn change(command: &mut Command, env: &[(&str, Option<&str>)]) {
+    for (name, value) in env {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+}
+
 impl Process {
-    /// Start command (the program and its arguments) in the directory cwd.
-    pub fn start(command: &[String], cwd: &Path) -> io::Result<(Self, Pipes)> {
+    /// Start command (the program and its arguments) in the directory cwd. The environment
+    /// is ours with these changes, `None` takes a variable away.
+    pub fn start(
+        command: &[String],
+        cwd: &Path,
+        env: &[(&str, Option<&str>)],
+    ) -> io::Result<(Self, Pipes)> {
         let Some((program, args)) = command.split_first() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -55,6 +69,7 @@ impl Process {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        change(&mut command, env);
         sys::new_session(&mut command);
         let mut child = {
             let _one = one_start();
@@ -75,8 +90,7 @@ impl Process {
     }
 
     /// Start a command that gets no input. Its output and its errors come from one
-    /// pipe, in the order it wrote them. The environment is ours with these changes,
-    /// `None` takes a variable away.
+    /// pipe, in the order it wrote them. The environment is as with [`Self::start`].
     pub fn start_merged(
         command: &[String],
         cwd: &Path,
@@ -97,12 +111,7 @@ impl Process {
             .stdin(Stdio::null())
             .stdout(writer.try_clone()?)
             .stderr(writer);
-        for (name, value) in env {
-            match value {
-                Some(value) => command.env(name, value),
-                None => command.env_remove(name),
-            };
-        }
+        change(&mut command, env);
         sys::new_session(&mut command);
         let child = command.spawn()?;
         // The command holds our copies of the write end: dropped here, so that the
@@ -176,7 +185,7 @@ mod tests {
 
     fn sh(script: &str) -> (Process, Pipes) {
         let command = ["sh", "-c", script].map(String::from);
-        Process::start(&command, Path::new("/")).unwrap()
+        Process::start(&command, Path::new("/"), &[]).unwrap()
     }
 
     /// Wait until the script says that it is ready.
@@ -238,7 +247,9 @@ mod tests {
     fn cannot_start() {
         let start = |command: &[&str]| {
             let command: Vec<String> = command.iter().map(|s| s.to_string()).collect();
-            Process::start(&command, Path::new("/")).unwrap_err().kind()
+            Process::start(&command, Path::new("/"), &[])
+                .unwrap_err()
+                .kind()
         };
         assert_eq!(start(&["/no/such/program"]), io::ErrorKind::NotFound);
         assert_eq!(start(&[]), io::ErrorKind::InvalidInput);

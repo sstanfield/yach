@@ -349,7 +349,7 @@ fn by_curl(
             .split(' ')
             .map(str::to_string)
             .collect();
-    let (process, pipes) = Process::start(&command, Path::new("/"))
+    let (process, pipes) = Process::start(&command, Path::new("/"), &[])
         .map_err(|err| format!("cannot run curl, which this yach needs for https: {err}"))?;
     if !opened(line, Line::Program(process)) {
         return Ok(());

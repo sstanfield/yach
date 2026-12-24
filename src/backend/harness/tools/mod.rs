@@ -3,7 +3,9 @@
 
 mod edit;
 pub mod files;
+mod glob;
 mod read;
+mod search;
 mod shell;
 mod write;
 
@@ -180,6 +182,8 @@ pub fn all() -> &'static [Box<dyn Tool>] {
             Box::new(read::Read::new()),
             Box::new(write::Write::new()),
             Box::new(edit::Edit::new()),
+            Box::new(search::Search::grep()),
+            Box::new(search::Search::find()),
             Box::new(shell::Shell::new()),
         ]
     });

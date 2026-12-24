@@ -5,8 +5,8 @@ marked.
 
 There are two different things here:
 
-- **Built-in tools** (`read`, `write`, `edit`) run inside of yach. yach checks each path
-  itself. Sections 1 and 2 are about them.
+- **Built-in tools** (`read`, `write`, `edit`, `grep`, `find`) take paths that yach checks
+  itself, before it does anything. Sections 1 and 2 are about them.
 - **`shell`** can do whatever you can do, except for the sandbox. No rule for paths in this document holds for it: in
   `auto`, `cat ~/.ssh/id_ed25519` runs. What limits it is a sandbox around it, section 5.
 
@@ -32,6 +32,10 @@ once, until the user does something in the session.
 
 An answer can be for once, or for more until yach ends: reading a directory or everything, one
 file, or all files of the projects. For changes outside of them there is no "all".
+
+`grep` and `find` ask as `read` does for the place where they start. They do not follow links, and
+`grep` leaves out `.env` and its kind. They run `rg`, `git` or `grep` with arguments that yach
+makes, in the sandbox if there is one.
 
 Accepted for now: `read`, `write` and `edit` say whether a file outside exists, before you are
 asked. A question for each file that is not there would be worse.

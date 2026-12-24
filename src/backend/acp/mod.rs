@@ -136,7 +136,7 @@ impl AcpBackend {
         sink: EventSink,
         tap: Option<Tap>,
     ) -> io::Result<Self> {
-        let (process, pipes) = Process::start(command, cwd)?;
+        let (process, pipes) = Process::start(command, cwd, &[])?;
         let Pipes {
             stdin,
             stdout,

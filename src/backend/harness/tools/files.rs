@@ -79,14 +79,15 @@ pub fn target(given: &str, place: &Place) -> Result<PathBuf, ToolError> {
     }
 }
 
-/// Why nobody should touch it unasked: files that usually have passwords. Examples of them
-/// do not.
+/// A file that usually has passwords, by its name. Examples of them do not.
+pub fn is_secret(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let example = [".example", ".sample", ".template"];
+    (name == ".env" || name.starts_with(".env.")) && !example.iter().any(|e| name.ends_with(e))
+}
+
+/// Why nobody should touch it unasked.
 pub fn why_secret(given: &str, path: &Path) -> Option<String> {
-    let is_secret = |path: &Path| {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let example = [".example", ".sample", ".template"];
-        (name == ".env" || name.starts_with(".env.")) && !example.iter().any(|e| name.ends_with(e))
-    };
     (is_secret(path) || is_secret(Path::new(given))).then(|| format!("{given} may have passwords"))
 }
 

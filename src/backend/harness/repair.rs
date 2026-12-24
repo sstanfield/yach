@@ -36,6 +36,22 @@ const ALIASES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "grep",
+        &[
+            "search",
+            "search_files",
+            "search_code",
+            "search_file_content",
+            "grep_search",
+            "ripgrep",
+            "rg",
+        ],
+    ),
+    (
+        "find",
+        &["glob", "find_files", "file_search", "glob_file_search"],
+    ),
+    (
         "shell",
         &[
             "bash",
@@ -243,7 +259,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const TOOLS: [&str; 4] = ["read", "write", "edit", "shell"];
+    const TOOLS: [&str; 5] = ["read", "write", "edit", "grep", "shell"];
 
     #[test]
     fn names() {
@@ -251,6 +267,7 @@ mod tests {
             ("read", Some("read")),
             ("Read", Some("read")),
             ("Bash", Some("shell")),
+            ("search_files", Some("grep")),
             ("functions.shell", Some("shell")),
             ("read<|channel|>json", Some("read")),
             ("rm", None),
