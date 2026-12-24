@@ -599,6 +599,8 @@ impl Ui {
                 *first = line.finish();
             }
             self.put_rows(&mut out, 0, rows);
+            // Nobody can answer what they do not see.
+            self.panel.hide();
             return Ok(frame(out, None));
         }
 
@@ -845,7 +847,11 @@ impl Ui {
         if let Some(paste) = &mut self.paste {
             if event != Event::PasteEnd {
                 paste.extend(&raw);
-                return Ok(None);
+                // The mark can come in pieces over a slow line, and is no event then.
+                let Some(len) = paste.strip_suffix(b"\x1b[201~").map(<[u8]>::len) else {
+                    return Ok(None);
+                };
+                paste.truncate(len);
             }
             let paste = self.paste.take().unwrap_or_default();
             if self.asked(state).is_none() && self.browse.is_none() && self.picker.is_none() {
@@ -931,14 +937,18 @@ impl Ui {
                     self.again(twice, Twice::Stop, "press Esc again to stop the agent", now);
                 return Ok(again.then_some(Action::Cancel));
             }
-            _ if self.asked(state).is_some() => return Ok(self.panel_key(key, state, now)),
-            _ if self.picker.is_some() => return Ok(self.picker_key(key)),
+            _ if self.asked(state).is_some() => return Ok(self.panel_key(key, more, state, now)),
+            _ if self.picker.is_some() => {
+                // A question can take its place at any time.
+                self.last_key = Some(now);
+                return Ok(self.picker_key(key));
+            }
             (KeyCode::Char('g'), CTRL) if !editor.is_searching() => {
                 return Ok(Some(Action::Edit));
             }
             (KeyCode::Char('d'), CTRL) if editor.is_empty() => return Ok(Some(Action::Quit)),
             // Without marks for a paste, keys that come right after are one.
-            (KeyCode::Char('\n'), None) if more && !self.marks_paste => editor.paste("\n")?,
+            (KeyCode::Char('\n'), None) if more && !self.marks_paste => editor.new_line()?,
             (KeyCode::Char('\n'), None) if editor.text().trim().is_empty() && self.is_aside() => {}
             (KeyCode::Char('\n'), None) if editor.text().trim().is_empty() => {
                 if state.activity() == Activity::Disconnected {
@@ -1065,7 +1075,7 @@ impl Ui {
         None
     }
 
-    fn panel_key(&mut self, key: Key, state: &State, now: Instant) -> Option<Action> {
+    fn panel_key(&mut self, key: Key, more: bool, state: &State, now: Instant) -> Option<Action> {
         match (key.code, key.mods) {
             (KeyCode::Up, None) => self.panel.scroll(-1),
             (KeyCode::Down, None) => self.panel.scroll(1),
@@ -1074,7 +1084,8 @@ impl Ui {
                 let last = self.last_key.replace(now);
                 let number = c.to_digit(10).and_then(|n| usize::try_from(n).ok());
                 let option = number.and_then(|n| n.checked_sub(1));
-                if let Some(option) = option.filter(|o| *o < permission::answers(ask))
+                // With others right after it, it is the start of a text.
+                if let Some(option) = option.filter(|o| !more && *o < permission::answers(ask))
                     && self.panel.may_answer_by_key(ask, last, now)
                 {
                     return self.choose(option, state, now);
@@ -1370,7 +1381,7 @@ pub fn pasted(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{PermissionAsk, ToolId, ToolPatch};
+    use crate::model::{PermissionAsk, PermissionKind, PermissionOption, ToolId, ToolPatch};
 
     /// A prompt that waits and an answer never become one text, unless the question goes
     /// away: then both are left.
@@ -1406,5 +1417,191 @@ mod tests {
         let both = Some("prompt\nans");
         assert_eq!(has(&mut ui, &state, "ans").as_deref(), both);
         assert_eq!(has(&mut ui, &state, "prompt\nans"), None);
+    }
+
+    const LOOK: Look = Look {
+        color: false,
+        unicode: true,
+    };
+
+    /// The editor asks the terminal for its size. Without one, run this test again in tmux and
+    /// leave the work to that. Also false if there should be no tmux.
+    fn is_in_terminal(name: &str) -> bool {
+        const INSIDE: &str = "YACH_TEST_IN_TERMINAL";
+        if std::env::var_os(INSIDE).is_some() {
+            return true;
+        }
+        if std::env::var_os("YACH_NO_TMUX").is_some() {
+            return false;
+        }
+        let server = format!("yach-unit-{}-{name}", std::process::id());
+        let report = std::env::temp_dir().join(&server);
+        let program = std::env::current_exe().unwrap();
+        let command = format!(
+            "{INSIDE}=1 '{}' --exact ui::tests::{name} --nocapture >'{r}.new' 2>&1; \
+             echo \"ended with $?\" >>'{r}.new'; mv '{r}.new' '{r}'",
+            program.display(),
+            r = report.display(),
+        );
+        let started = std::process::Command::new("tmux")
+            .args(["-L", &server, "-f", "/dev/null", "new-session", "-d"])
+            .args(["-x", "80", "-y", "30", "sh", "-c", &command])
+            .status();
+        assert!(started.is_ok_and(|status| status.success()), "no tmux");
+        let end = Instant::now() + Duration::from_secs(60);
+        while !report.exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let text = std::fs::read_to_string(&report).unwrap_or_default();
+        let _ = std::fs::remove_file(&report);
+        let is_good = text.contains("1 passed") && text.contains("ended with 0");
+        assert!(is_good, "in tmux: {text}");
+        false
+    }
+
+    /// A session, its editor and the interface, without drawing it.
+    struct Test<'a> {
+        ui: Ui,
+        state: State,
+        editor: EditorBox<'a>,
+        start: Instant,
+    }
+
+    impl<'a> Test<'a> {
+        fn new(parts: &'a mut editor::Parts) -> Self {
+            let mut test = Self {
+                ui: Ui::new(LOOK),
+                state: State::new("/".into()),
+                editor: EditorBox::new(parts, "> ").unwrap(),
+                start: Instant::now(),
+            };
+            test.frame((60, 20), 0);
+            test
+        }
+
+        fn frame(&mut self, size: (usize, usize), at: u64) -> String {
+            let now = self.start + Duration::from_millis(at);
+            let drawn = self.ui.frame(size, &self.state, &mut self.editor, now);
+            drawn.unwrap()
+        }
+
+        fn key(&mut self, bytes: &[u8], more: bool, at: u64) -> Option<Action> {
+            let mut rest = bytes[1..].iter().map(|b| Ok(*b));
+            let event = sl_console::event::parse_event(bytes[0], &mut rest).unwrap();
+            let raw = bytes.to_vec();
+            let now = self.start + Duration::from_millis(at);
+            let item = One(Item { event, raw });
+            let done = self
+                .ui
+                .event(item, more, &self.state, &mut self.editor, now);
+            done.unwrap()
+        }
+
+        fn ask(&mut self) {
+            let option = |id: &str, kind| PermissionOption {
+                id: id.into(),
+                name: id.into(),
+                kind,
+            };
+            self.state.asks.push_back(Ask {
+                request: PermissionId::new_one(),
+                ask: PermissionAsk {
+                    question: None,
+                    tool: ToolId("t".into()),
+                    details: ToolPatch::default(),
+                    options: vec![
+                        option("yes", PermissionKind::AllowOnce),
+                        option("no", PermissionKind::RejectOnce),
+                    ],
+                },
+            });
+        }
+    }
+
+    /// What is typed or pasted elsewhere, or not seen, is no answer.
+    #[test]
+    fn what_is_no_answer() {
+        if !is_in_terminal("what_is_no_answer") {
+            return;
+        }
+        let mut parts = editor::Parts::new(false);
+        let mut t = Test::new(&mut parts);
+        let item = picker::Item {
+            name: "gpt 5.1".into(),
+            detail: String::new(),
+        };
+        t.ui.pick(Picker::new("Model", vec![item], 0));
+        t.key(b"g", false, 400);
+        t.ask();
+        t.frame((60, 20), 405);
+        assert_eq!(t.key(b"1", false, 750), None);
+        // The start of a text that comes at once.
+        assert_eq!(t.key(b"1", true, 5000), None);
+        // The window is too small to show the question, and it is as new after that.
+        t.frame((15, 4), 10_000);
+        assert_eq!(t.key(b"1", false, 12_000), None);
+        t.frame((60, 20), 20_000);
+        assert_eq!(t.key(b"1", false, 20_100), None);
+        let answer = Action::Answer(PermissionAnswer::Option("yes".into()));
+        assert_eq!(t.key(b"1", false, 22_000), Some(answer));
+        assert_ne!(PermissionId::new_one(), PermissionId::new_one());
+    }
+
+    #[test]
+    fn lines_that_are_put_together() {
+        if !is_in_terminal("lines_that_are_put_together") {
+            return;
+        }
+        let mut parts = editor::Parts::new(false);
+        let mut t = Test::new(&mut parts);
+        for key in [b"a", b"\r", b"b"] {
+            t.key(key, true, 1);
+        }
+        assert_eq!(t.editor.text(), "a\nb");
+        t.editor.append("c\nd").unwrap();
+        assert_eq!(t.editor.text(), "a\nb\nc\nd");
+    }
+
+    /// The mark at the end of a paste comes in pieces over a slow line.
+    #[test]
+    fn a_paste_in_pieces() {
+        if !is_in_terminal("a_paste_in_pieces") {
+            return;
+        }
+        let mut parts = editor::Parts::new(false);
+        let mut t = Test::new(&mut parts);
+        t.key(b"\x1b[200~", false, 1);
+        t.key(b"a", false, 1);
+        let escape = One(Item {
+            event: Event::Key(Key::new(KeyCode::Esc)),
+            raw: b"\x1b".to_vec(),
+        });
+        let now = t.start;
+        t.ui.event(escape, true, &t.state, &mut t.editor, now)
+            .unwrap();
+        for key in [b"[", b"2", b"0", b"1", b"~", b"b"] {
+            t.key(key, false, 2);
+        }
+        assert_eq!(t.editor.text(), "ab");
+    }
+
+    /// A click finds its place with few drawings, also in a long text.
+    #[test]
+    fn clicks_in_a_long_text() {
+        if !is_in_terminal("clicks_in_a_long_text") {
+            return;
+        }
+        let text: String = (0..60).map(|n| format!("{n:02} 漢\tx{n:050}\n")).collect();
+        let mut parts = editor::Parts::new(false);
+        let mut editor = EditorBox::with(&mut parts, "> ", &text).unwrap();
+        let drawn = editor.draw(4).unwrap();
+        for row in [0, 3, drawn.rows - 2, 1] {
+            for column in [2, 5, 30, 200] {
+                editor.click(4, row, column).unwrap();
+                let there = editor.draw(4).unwrap();
+                assert_eq!(there.cursor_row, row, "{column}");
+                assert!(there.cursor_column <= column.max(3), "{column}");
+            }
+        }
     }
 }

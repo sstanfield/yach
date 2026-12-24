@@ -100,7 +100,6 @@ struct Session {
 pub struct Connection {
     next_id: u64,
     pending: HashMap<u64, Pending>,
-    next_permission: u64,
     permissions: BTreeMap<PermissionId, OpenPermission>,
     /// The sessions we started or loaded.
     sessions: HashMap<SessionId, Session>,
@@ -370,8 +369,7 @@ impl Connection {
                 fail: None,
             };
         }
-        let request = PermissionId(self.next_permission);
-        self.next_permission += 1;
+        let request = PermissionId::new_one();
         self.permissions.insert(
             request,
             OpenPermission {

@@ -123,6 +123,7 @@ pub fn run(start: Start, options: Options) -> Result<(), String> {
         log,
         list: None,
         give_back: false,
+        back: Vec::new(),
         type_in: None,
         recalled: None,
         quit: false,
@@ -321,6 +322,8 @@ struct App {
     list: Option<List>,
     /// The prompts that wait go back to the editor.
     give_back: bool,
+    /// Prompts that go back into the editor, after what is in it.
+    back: Vec<String>,
     /// Text for the editor if it is empty.
     type_in: Option<String>,
     /// A prompt that was taken out of the queue to edit it, and its place.
@@ -432,12 +435,11 @@ impl App {
                 }
                 if std::mem::take(&mut self.give_back) {
                     // They were meant to follow something that did not happen.
-                    for text in self.state.give_back() {
-                        if !editor.is_empty() {
-                            editor.paste("\n")?;
-                        }
-                        editor.paste(&text)?;
-                    }
+                    let texts = self.state.give_back();
+                    self.back.extend(texts);
+                }
+                for text in std::mem::take(&mut self.back) {
+                    editor.append(&text)?;
                 }
                 if let Some(text) = self.type_in.take().filter(|_| editor.is_empty()) {
                     editor.paste(&text)?;
@@ -549,8 +551,7 @@ impl App {
                 }
                 // As for the main one: what waited goes back into the editor.
                 let side = self.state.side.as_mut();
-                let texts = side.map(|side| side.give_back()).unwrap_or_default();
-                self.type_in = (!texts.is_empty()).then(|| texts.join("\n"));
+                self.back = side.map(|side| side.give_back()).unwrap_or_default();
             }
             Action::Choose(category) => self.option(category, None, now),
             Action::Restart => self.restart(now),

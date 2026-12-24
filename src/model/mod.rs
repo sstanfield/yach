@@ -2,6 +2,7 @@
 //! belongs to one kind of agent.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod state;
 
@@ -20,6 +21,15 @@ pub struct MessageId(pub String);
 /// Our id of a permission request, never used twice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PermissionId(pub u64);
+
+impl PermissionId {
+    /// Another one each time, whichever agent asks: after a restart what the interface knows of
+    /// an old request must not fit a new one.
+    pub fn new_one() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 /// What the user wants from the agent.
 #[derive(Debug, Clone, PartialEq, Eq)]

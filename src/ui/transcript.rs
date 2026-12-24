@@ -1008,6 +1008,8 @@ impl Transcript {
 
     /// Select up to a column and row.
     pub fn select_to(&mut self, state: &State, x: usize, y: usize) {
+        // Its start may not be there any more.
+        self.drop_stale_selection(state);
         let Some(mut selection) = self.selection else {
             return;
         };

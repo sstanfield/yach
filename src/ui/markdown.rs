@@ -112,7 +112,9 @@ impl Markdown {
                 if !table::mark(rows, at, paper, marks) {
                     marks.style(at, paper.base);
                 }
-                if len == rest.len() {
+                // Spaces can be the start of its next line.
+                let next = rest.get(len..).unwrap_or_default();
+                if next.bytes().all(|b| b == b' ') {
                     self.table = Some(at);
                 }
                 at += len;
@@ -444,7 +446,8 @@ mod tests {
     #[test]
     fn piece_by_piece() {
         let text = "# A\n\n- **b** and `c`\n\n```\nx **y**\n```\n> 漢 *d*\n1. e\n\
-                    | a | *b* |\n|--|:-:|\n| cde | f |\n| g |\n\n| h |\n";
+                    | a | *b* |\n|--|:-:|\n| cde | f |\n| g |\n\n| h |\n\n\
+                    \x20 | a | b |\n  |--|--|\n  | long | f |\n";
         let mut state = Markdown::default();
         let mut pieces = Marks::default();
         for (at, c) in text.char_indices() {

@@ -34,7 +34,6 @@ struct State {
     ready: bool,
     running: bool,
     closed: bool,
-    next_permission: u64,
     open: Option<(PermissionId, Vec<String>)>,
     /// That one is a question, which takes any text.
     is_question: bool,
@@ -194,8 +193,7 @@ impl Player {
                 Step::Ask(ask) => {
                     let request = {
                         let mut state = lock(&self.state);
-                        let request = PermissionId(state.next_permission);
-                        state.next_permission += 1;
+                        let request = PermissionId::new_one();
                         let options = ask.options.iter().map(|o| o.id.clone()).collect();
                         state.open = Some((request, options));
                         state.is_question = ask.question.is_some();

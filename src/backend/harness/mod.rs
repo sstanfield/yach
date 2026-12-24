@@ -29,7 +29,7 @@ use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -178,13 +178,6 @@ struct Common {
     pause: Duration,
     answer_time: Duration,
     tap: Option<Tap>,
-    permissions: AtomicU64,
-}
-
-impl Common {
-    fn next_permission(&self) -> PermissionId {
-        PermissionId(self.permissions.fetch_add(1, Ordering::Relaxed))
-    }
 }
 
 /// A prompt to work on, and what stops it.
@@ -457,7 +450,6 @@ impl HarnessBackend {
                 pause,
                 answer_time,
                 tap,
-                permissions: AtomicU64::new(0),
             }),
             sessions: HashMap::new(),
             events: Some(events),

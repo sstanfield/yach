@@ -914,6 +914,8 @@ harnesses do, is in [HARNESS.md](HARNESS.md).
 - **tmux tests** for anything about what is on screen. tmux is required; a
   missing tmux fails the run, unless `YACH_NO_TMUX=1` is set, which prints what
   was skipped.
+- **Unit tests of the editor** need a terminal too, since it asks for the size: each one runs
+  itself again in tmux.
 - **Real goose** is a manual check, since it needs a model. Results go in the
   pull request.
 

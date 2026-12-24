@@ -147,7 +147,11 @@ impl Panel {
         for part in wrapped.iter().skip(self.scroll).take(room) {
             let style = marks.style_at(part.start);
             let part = text.get(part.start..part.end).unwrap_or_default();
-            rows.push(row(&format!("  {part}"), style));
+            // Tabs were measured without the space before it.
+            let mut line = Line::new(width, look);
+            line.spaces(2, Style::PLAIN);
+            line.text(part, style);
+            rows.push(line.finish());
         }
         if self.most > 0 {
             let last = self.scroll + room;
@@ -178,6 +182,12 @@ impl Panel {
     /// Whether the option is on the screen. Others cannot be chosen.
     pub fn shows(&self, option: usize) -> bool {
         option < self.options.1
+    }
+
+    /// It is not on the screen any more.
+    pub fn hide(&mut self) {
+        self.shown = None;
+        self.options = (0, 0);
     }
 
     /// Scroll the details, down if positive.
@@ -328,5 +338,21 @@ mod tests {
         assert!(panel.shows(2) && !panel.shows(3));
         panel.draw(&ask, 1, Instant::now(), (30, Panel::least(&ask)), LOOK);
         assert!(panel.shows(2));
+    }
+
+    /// A tab takes nothing of the command off the screen.
+    #[test]
+    fn all_of_a_command_with_tabs() {
+        for before in 0..8 {
+            let command = format!("{}\t{}0123456789", "x".repeat(before), "y".repeat(80));
+            let ask = ask(1, &command);
+            let rows = Panel::default().draw(&ask, 1, Instant::now(), (60, 20), LOOK);
+            let all: String = rows.iter().map(|row| row.replace("\x1b[K", "")).collect();
+            let all = all.replace(' ', "");
+            assert!(
+                all.contains(&format!("{}0123456789", "y".repeat(80))),
+                "{all}"
+            );
+        }
     }
 }

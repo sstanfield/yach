@@ -698,6 +698,7 @@ fn unmarked_paste() {
     t.bytes(b"first\rsecond\rthird");
     let screen = t.wait_for("third");
     assert!(!screen.contains("you said"), "{screen}");
+    assert!(!screen.contains("firstsecond"), "{screen}");
     t.keys(&["Enter"]);
     t.wait_for("you said: first");
 }

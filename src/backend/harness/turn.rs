@@ -32,8 +32,8 @@ use super::tools::{
 use super::{Answered, Basis, Common, Open, Prompt, Session};
 use crate::clock::today;
 use crate::model::{
-    AgentEvent, Fate, PermissionAnswer, PermissionAsk, PlanEntry, Role, SessionId, SteerId,
-    StopReason, Tokens, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState, Usage,
+    AgentEvent, Fate, PermissionAnswer, PermissionAsk, PermissionId, PlanEntry, Role, SessionId,
+    SteerId, StopReason, Tokens, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState, Usage,
 };
 
 /// How long to wait for MCP servers without a word about it.
@@ -1299,7 +1299,7 @@ impl Turns {
 
     /// Show a question and wait for its answer.
     fn ask_user(&self, ask: PermissionAsk, cancel: &Cancel) -> Answered {
-        let request = self.common.next_permission();
+        let request = PermissionId::new_one();
         self.session.open(Open {
             request,
             options: ask.options.iter().map(|option| option.id.clone()).collect(),

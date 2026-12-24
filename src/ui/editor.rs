@@ -208,6 +208,22 @@ impl<'a> EditorBox<'a> {
         done
     }
 
+    /// Start a new line. A paste does not: the editor leaves out line ends after it.
+    pub fn new_line(&mut self) -> io::Result<()> {
+        let done = self.editor.insert_newline();
+        self.memory.take();
+        done
+    }
+
+    /// Add a text on a line of its own.
+    pub fn append(&mut self, text: &str) -> io::Result<()> {
+        if !self.is_empty() {
+            self.editor.move_cursor_to_end_of_buffer()?;
+            self.new_line()?;
+        }
+        self.paste(text)
+    }
+
     pub fn paste(&mut self, text: &str) -> io::Result<()> {
         let done = self
             .keymap
@@ -243,20 +259,35 @@ impl<'a> EditorBox<'a> {
         let mut here = self.draw(reserved)?;
         let place = |d: &Drawing| (d.cursor_row, d.cursor_column);
         let target = (row, column);
+        // Each step is a drawing. So many characters are never more rows than those that are
+        // left, or hardly ever more columns: only a tab is wider than two.
+        let step = |(from_row, from_column): (usize, usize)| match from_row.abs_diff(row) {
+            0 => (from_column.abs_diff(column) / 2).max(1),
+            rows => rows,
+        };
+        while place(&here) > target && self.editor.cursor() > 0 {
+            let to = self.editor.cursor().saturating_sub(step(place(&here)));
+            self.editor.move_cursor_to(to)?;
+            here = self.draw(reserved)?;
+        }
         // A click in a line past its end goes to its end, never to the next row.
+        let mut is_near = false;
         while place(&here) < target && self.editor.cursor() < end {
             let before = self.editor.cursor();
-            self.editor.move_cursor_to(before + 1)?;
+            let step = if is_near { 1 } else { step(place(&here)) };
+            self.editor.move_cursor_to((before + step).min(end))?;
             let next = self.draw(reserved)?;
             if place(&next) > target {
                 self.editor.move_cursor_to(before)?;
-                break;
+                if step == 1 {
+                    break;
+                }
+                is_near = true;
+                // It may have moved the rows.
+                here = self.draw(reserved)?;
+                continue;
             }
             here = next;
-        }
-        while place(&here) > target && self.editor.cursor() > 0 {
-            self.editor.move_cursor_to(self.editor.cursor() - 1)?;
-            here = self.draw(reserved)?;
         }
         self.memory.take();
         Ok(())

@@ -305,37 +305,22 @@ pub fn wrap_line(
         });
         return;
     }
-    // Tabs count from the start of the line, so all is measured once.
-    let (mut start, mut column, mut indent) = (0, 0, first);
-    // The place after the last space of this row, and the columns up to there.
-    let mut space: Option<(usize, usize)> = None;
-    for cluster in shown(line, offset, cover.hidden) {
-        let end = cluster.at + cluster.len;
-        if wrap == Wrap::Words && cluster.text == " " && indent + column >= width {
-            // A space at the edge is not seen.
-            column += 1;
-            space = Some((end, column));
-            continue;
-        }
-        // Again when what moved to the next row fills that one too.
-        while indent + column + cluster.width > width && cluster.at > start {
-            let (at, used) = match space.take() {
-                Some(space) if wrap == Wrap::Words => space,
-                _ => (cluster.at, column),
-            };
-            rows.push(Row {
-                start: offset + start,
-                end: offset + at,
-                indent,
-            });
-            start = at;
-            column -= used;
-            indent = rest;
-        }
-        column += cluster.width;
-        if cluster.text == " " {
-            space = Some((end, column));
-        }
+    let (mut start, mut indent) = (0, first);
+    // Each row is measured from its start, as it is drawn: tabs count from there.
+    while let Some(end) = row_end(
+        line.get(start..).unwrap_or_default(),
+        offset + start,
+        width.saturating_sub(indent),
+        wrap,
+        cover.hidden,
+    ) {
+        rows.push(Row {
+            start: offset + start,
+            end: offset + start + end,
+            indent,
+        });
+        start += end;
+        indent = rest;
     }
     if start < line.len() || line.is_empty() {
         rows.push(Row {
@@ -344,6 +329,32 @@ pub fn wrap_line(
             indent,
         });
     }
+}
+
+/// Where the first row of this text ends, `None` if all of it fits. Never at 0.
+fn row_end(
+    text: &str,
+    offset: usize,
+    width: usize,
+    wrap: Wrap,
+    hidden: &[(usize, usize)],
+) -> Option<usize> {
+    let mut column = 0;
+    // The place after the last space.
+    let mut space = None;
+    for cluster in shown(text, offset, hidden) {
+        let is_space = wrap == Wrap::Words && cluster.text == " ";
+        // A space at the edge is not seen.
+        let fits = column + cluster.width <= width || (is_space && column >= width);
+        if !fits && cluster.at > 0 {
+            return Some(space.unwrap_or(cluster.at));
+        }
+        column += cluster.width;
+        if is_space {
+            space = Some(cluster.at + cluster.len);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -453,9 +464,8 @@ mod tests {
                     at = row.end;
                     let shown = text[row.start..row.end].trim_end_matches(' ');
                     let one = clusters(shown).count() <= 1;
-                    let tabs = shown.contains('\t');
                     let wide: usize = clusters(shown).map(|c| c.width).sum();
-                    assert!(wide <= width || one || tabs, "{text:?} {width} {shown:?}");
+                    assert!(wide <= width || one, "{text:?} {width} {shown:?}");
                 }
                 assert!(text[at..].bytes().all(|b| b == b'\n'), "{text:?}");
             }

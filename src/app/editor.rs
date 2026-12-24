@@ -68,8 +68,11 @@ impl App {
         let editor = name();
         let edited = match file(text) {
             Ok(path) => {
-                let ended = self.with_terminal(&editor, &path)?;
-                let edited = ended.and_then(|status| {
+                let ended = self.with_terminal(&editor, &path);
+                if ended.is_err() {
+                    let _ = fs::remove_file(&path);
+                }
+                let edited = ended?.and_then(|status| {
                     if status.success() {
                         text_in(&path)
                     } else {
