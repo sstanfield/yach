@@ -14,7 +14,7 @@ use crate::backend::{Backend, BackendError, EventSink};
 use crate::clock;
 use crate::config;
 use crate::log::{self, Log};
-use crate::model::state::{Kind, Level, Open, Phase, State, ToolState};
+use crate::model::state::{Activity, Kind, Level, Open, Phase, State, ToolState};
 use crate::model::{
     AgentEvent, CloseReason, Command, PermissionAnswer, Request, SessionId, SessionOption,
     SessionSummary,
@@ -439,6 +439,10 @@ impl App {
                     let texts = self.state.give_back();
                     self.back.extend(texts);
                 }
+                self.back.append(&mut self.state.left_prompts);
+                if let Some(side) = &mut self.state.side {
+                    self.back.append(&mut side.left_prompts);
+                }
                 // Not into an answer, that goes to the agent.
                 if !self.ui.has_answer() {
                     for text in std::mem::take(&mut self.back) {
@@ -500,10 +504,6 @@ impl App {
             // What runs in it would go on where nobody sees it. An agent that is new does not
             // know it, and others have nothing for that.
             let _ = self.agents.submit(Command::Close { session });
-        }
-        self.back.append(&mut self.state.left_prompts);
-        if let Some(side) = &mut self.state.side {
-            self.back.append(&mut side.left_prompts);
         }
         if is_closed {
             let text = "Enter starts the agent again. What you typed is kept.";
@@ -584,12 +584,17 @@ impl App {
         if let Some((at, text)) = self.recalled.take()
             && text == from
         {
-            if self.state.turn.is_some() {
+            // Also while the agent or a session starts.
+            let is_over = matches!(
+                self.state.activity(),
+                Activity::Idle | Activity::NoSession | Activity::Disconnected
+            );
+            if !is_over {
                 let at = at.min(self.state.queue.len());
                 self.state.queue.insert(at, text.into());
             } else {
                 // To start something new now would be a surprise.
-                let text = "that prompt was not sent, the work has ended. It is in the history";
+                let text = "that prompt was not sent, nothing runs any more. It is in the history";
                 self.ui.say(text, now);
             }
         }

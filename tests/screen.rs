@@ -873,7 +873,9 @@ fn watch_one_that_has_ended() {
     skip_without_tmux!();
     let t = Tmux::demo((100, 24));
     t.prompt("helpers done");
-    t.wait_for("● idle");
+    t.wait("the end", |s| {
+        s.contains("❯ helpers done") && s.contains("● idle")
+    });
     t.prompt("/agents");
     let screen = t.wait_for("Agents: choose one");
     assert!(screen.contains("main  you are here, idle"), "{screen}");

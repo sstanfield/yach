@@ -478,10 +478,6 @@ impl Turns {
                     Own::Compact(focus) => self.compact_now(focus, &cancel, &mut tokens),
                 };
                 self.text(Role::Agent, said);
-                // The user has seen something in this session, so it can be opened again.
-                if let Err(why) = self.journal.keep() {
-                    self.send(AgentEvent::Warning(why));
-                }
                 Some(reason)
             } else {
                 self.user(text);
@@ -490,6 +486,12 @@ impl Turns {
                 }
                 None
             };
+            // The user has seen something in this session, so it can be opened again.
+            if done.is_some()
+                && let Err(why) = self.journal.keep()
+            {
+                self.send(AgentEvent::Warning(why));
+            }
             // A command needs no model, but prompts that were kept wait for an answer.
             let is_all = !has_kept || cancel.is_cancelled();
             let reason =
@@ -857,9 +859,7 @@ impl Turns {
             ("on" | "off", _) => {
                 self.set_shell(what == "on");
                 // At once: when the session is opened again it stays like that.
-                if self.context.has_prompt() {
-                    self.tell_shell();
-                }
+                self.tell_shell();
                 "The shell is now"
             }
             ("", _) => "The shell is",
@@ -873,7 +873,7 @@ impl Turns {
                 _ => " What runs in the background goes on, /jobs can stop it.",
             };
             // Of the configuration. yach does not know what they do.
-            let others = match self.tools.has_others() {
+            let others = match self.tools.has_others() || !self.starting.is_empty() {
                 true => " Your own tools and the MCP servers stay, and can run programs.",
                 false => "",
             };
@@ -994,10 +994,9 @@ impl Turns {
         Ok(said)
     }
 
-    /// Write what waits, where it fits: not before the first prompt, which is the title,
-    /// and not between a call and its result.
+    /// Write what waits, where it fits: not between a call and its result.
     pub fn flush(&mut self) {
-        if !self.context.is_empty() && self.context.open().is_empty() {
+        if self.context.open().is_empty() {
             for entry in std::mem::take(&mut self.pending) {
                 self.record(&entry, true);
             }

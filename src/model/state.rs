@@ -764,7 +764,10 @@ impl State {
         let (with_agent, rest) = self.queue.drain(..).partition(Queued::is_with_agent);
         self.queue = with_agent;
         for queued in &mut self.queue {
-            queued.is_withdrawn = matches!(queued.offer, Offer::Made(_));
+            queued.is_withdrawn = true;
+        }
+        if let Some(turn) = &mut self.turn {
+            turn.sends_next = false;
         }
         let rest: VecDeque<Queued> = rest;
         rest.into_iter().map(|queued| queued.text).collect()
@@ -774,6 +777,7 @@ impl State {
     fn forget_offers(&mut self) {
         let offers = self.queue.iter_mut().map(|q| &mut q.offer);
         offers.for_each(|offer| *offer = Offer::None);
+        self.withdraw();
     }
 
     /// Cancel the turn to send what waits.
@@ -1834,6 +1838,24 @@ mod tests {
         state2.queue.push_back("c".to_string().into());
         assert!(state2.next_prompt(now).is_some());
         assert!(texts(&state2).ends_with(&["b", "c"]));
+        // Then the agent is started again: it does not go by itself.
+        let mut state5 = state();
+        keep(&mut state5, &["a", "b"]);
+        state5.cancel(now).unwrap();
+        assert!(state5.give_back().is_empty());
+        idle(&mut state5, StopReason::Cancelled);
+        state5.restarted(now);
+        assert_eq!(
+            (state5.left_prompts, state5.queue.len()),
+            (vec!["b".into()], 0)
+        );
+        // To be sent now, and then not.
+        let mut state6 = state();
+        keep(&mut state6, &["a", "b"]);
+        state6.send_now(now).unwrap();
+        assert!(state6.give_back().is_empty());
+        idle(&mut state6, StopReason::Cancelled);
+        assert_eq!(state6.next_prompt(now), None);
         // To send it now it has to be sent again.
         let mut state3 = state();
         keep(&mut state3, &["a", "b", "c"]);

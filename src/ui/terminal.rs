@@ -150,9 +150,10 @@ impl Drop for Terminal {
 fn read() -> Result<Vec<Item>, ()> {
     /// Enough for a fast mouse, and not too much for one batch.
     const MOST: usize = 256;
-    /// After an Enter: what follows shows whether it is one of a paste without marks. Shorter
-    /// than between any two keys, also those that a script sends.
+    /// After an Enter: what follows shows whether it is one of a paste without marks. Only
+    /// after many keys at once, or it would take the next key of a fast script with it.
     const MORE: Duration = Duration::from_millis(1);
+    const MANY: usize = 32;
     let mut input = conin();
     let mut items = Vec::new();
     let mut timeout = POLL;
@@ -166,7 +167,7 @@ fn read() -> Result<Vec<Item>, ()> {
             Some(Err(_)) | None => break,
         }
         timeout = match items.last() {
-            Some(item) if is_enter(item) => MORE,
+            Some(item) if is_enter(item) && items.len() > MANY => MORE,
             _ => Duration::ZERO,
         };
     }

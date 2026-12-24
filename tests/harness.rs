@@ -656,7 +656,7 @@ fn a_project_before_the_first_prompt() {
     let sent = messages(&server.bodies()[0]);
     let text = sent.last().unwrap()["content"].as_str().unwrap();
     assert!(
-        text.starts_with("go") && text.contains("added the project"),
+        text.contains("added the project") && text.ends_with("\n\ngo"),
         "{text}"
     );
     agent.submit(Command::ListSessions { cwd: None });
@@ -4558,8 +4558,19 @@ fn a_session_with_only_commands() {
     };
     let mut agent = start();
     let id = agent.session.clone();
-    agent.prompt("/mcp").unwrap();
+    fs::create_dir(project.0.join("other")).unwrap();
+    // Nothing after the !.
+    agent.submit(Command::Run {
+        session: id.clone(),
+        command: String::new(),
+    });
     agent.wait_for(is_idle);
+    let events = load(&mut agent, &id, project.cwd());
+    assert!(!format!("{events:?}").contains("there is no session"));
+    for text in ["/project add ../other", "/shell off"] {
+        agent.prompt(text).unwrap();
+        agent.wait_for(is_idle);
+    }
     agent.shutdown();
     let mut agent = start();
     let events = load(&mut agent, &id, project.cwd());
@@ -4573,8 +4584,12 @@ fn a_session_with_only_commands() {
     assert!(matches!(events.last(), Some(AgentEvent::Sessions(list)) if list.is_empty()));
     // It is one as soon as something is said.
     agent.session = id;
+    agent.prompt("/project").unwrap();
+    let said = shown(&agent.wait_for(is_idle)).concat();
+    assert!(said.contains("other"), "{said}");
     work(&mut agent, "");
     assert_eq!(server.bodies().len(), 1);
+    assert!(!offered(&server.bodies()[0]).contains(&"shell".into()));
 }
 
 /// A helper has ended, then the user stops the other one and leaves.
