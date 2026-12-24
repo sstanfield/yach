@@ -339,7 +339,10 @@ impl Server {
                 .iter()
                 .map(|(name, value)| (name.as_str(), Some(value.as_str()))),
         );
-        let started = Process::start(&command, &place.cwd, &env);
+        let own = |(name, value): (&str, Option<&str>)| (name.into(), value.map(Into::into));
+        let env = env.into_iter().map(own).collect();
+        // The thread that asks may be one that only looks for the tools.
+        let started = Process::start_lasting(command, place.cwd.clone(), env);
         let (process, pipes) =
             started.map_err(|err| Failure::NotSent(format!("it cannot be started: {err}")))?;
         let Pipes {

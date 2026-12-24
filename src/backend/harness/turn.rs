@@ -720,12 +720,22 @@ impl Turns {
                     for text in warnings {
                         self.send(AgentEvent::Warning(text));
                     }
-                    let names: Vec<_> = tools.iter().map(tools::mcp::Remote::name).collect();
-                    let names = names.join(", ");
+                    let mut names = Vec::new();
+                    for tool in tools {
+                        let (one, bytes) = (tool.name().to_string(), tool.size());
+                        if self.tools.add(tool) {
+                            size += bytes;
+                            names.push(one);
+                        } else {
+                            self.send(AgentEvent::Warning(format!(
+                                "the tool {one:?} of the MCP server {name:?} is not used: another \
+                                 tool has the same name for the model"
+                            )));
+                        }
+                    }
+                    let (count, names) = (names.len(), names.join(", "));
                     self.servers
-                        .push(format!("- {name}, {} of {all} tools: {names}", tools.len()));
-                    size += tools.iter().map(tools::mcp::Remote::size).sum::<usize>();
-                    self.tools.add(tools);
+                        .push(format!("- {name}, {count} of {all} tools: {names}"));
                 }
                 Err(why) => {
                     let why = why.to_string();

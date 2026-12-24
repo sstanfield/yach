@@ -1,13 +1,14 @@
 //! Make a file, or replace all of it.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::files::{self, MAX_SHOWN, Stamp};
+use super::files::{self, MAX_SHOWN, PROBE, Stamp};
 use super::{Intent, Job, Need, Output, Place, Spec, Tool, ToolError, text_of};
+use crate::backend::harness::image;
 use crate::model::{Diff, Location, ToolKind};
 
 pub struct Write(Spec);
@@ -46,17 +47,35 @@ fn before(path: &Path, shown: &str, place: &Place) -> Result<Option<fs::Metadata
         )));
     }
     match place.seen.is_same(path, Stamp::from(&data)) {
-        Some(true) => Ok(Some(data)),
+        Some(true) => match place.seen.unseen(path) {
+            None => Ok(Some(data)),
+            Some(line) => Err(ToolError(format!(
+                "You have not read all of {shown}, and this would replace all of it. Read it from \
+                 line {line} on first, or use edit to change a part."
+            ))),
+        },
         Some(false) => Err(files::changed(shown)),
+        None if !is_text(path) => Err(ToolError(format!(
+            "There is a file {shown} already, and it is no text. Use a command to replace it."
+        ))),
         None => Err(ToolError(format!(
             "There is a file {shown} already. Read it before you replace it, or use edit."
         ))),
     }
 }
 
+/// Whether `read` and `edit` would take it.
+fn is_text(path: &Path) -> bool {
+    let mut start = Vec::new();
+    let file = fs::File::open(path);
+    let read = file.and_then(|file| file.take(PROBE as u64).read_to_end(&mut start));
+    read.is_err() || (!start.contains(&0) && image::kind(&start).is_none())
+}
+
 /// What files that yach writes need.
 pub fn need(given: &str, path: &Path, place: &Place) -> Result<Need, ToolError> {
-    if files::is_in_git(path) {
+    // A link in there can lead out of it.
+    if files::is_in_git(path) || files::is_in_git(Path::new(given)) {
         let text = "Files of git are not written here. Use git for that.";
         return Err(ToolError(text.into()));
     }
@@ -125,7 +144,7 @@ impl Tool for Write {
         let content = text_of(args, "content");
         let before = before(&intent.path, &intent.title, job.place)?;
         let stamp = files::put(&intent.path, content.as_bytes(), before.as_ref())?;
-        job.place.seen.add(&intent.path, stamp);
+        job.place.seen.wrote(&intent.path, stamp);
         let did = if before.is_some() {
             "Replaced"
         } else {
@@ -153,6 +172,65 @@ mod tests {
 
     fn read(p: &Project, path: &str) {
         run("read", json!({"path": path}), &p.place).unwrap();
+    }
+
+    /// What is there tells later sessions what to do, whatever way leads to it.
+    #[test]
+    fn what_is_for_agents() {
+        let p = Project::new();
+        let cwd = &p.place.cwd;
+        fs::create_dir_all(cwd.join("real")).unwrap();
+        fs::create_dir_all(cwd.join(".git")).unwrap();
+        fs::write(cwd.join("real/yach.yaml"), "").unwrap();
+        let need = |path: &str| {
+            let args = json!({"path": path, "content": "x"});
+            tool("write")
+                .plan(&args, &p.place)
+                .map(|intent| intent.need)
+        };
+        assert!(matches!(
+            need(".AGENTS/yach.yaml"),
+            Ok(Need::WriteOutside(_))
+        ));
+        assert_eq!(need("real/new").unwrap(), Need::Write);
+        symlink("real", cwd.join(".agents")).unwrap();
+        for path in [".agents/new", ".agents/a/b", "real/new"] {
+            assert!(matches!(need(path), Ok(Need::WriteOutside(_))), "{path}");
+        }
+        symlink("../real", cwd.join(".git/hooks")).unwrap();
+        assert!(need(".git/hooks/pre-commit").is_err());
+    }
+
+    /// What it has not seen would be gone without a word.
+    #[test]
+    fn only_what_was_read_is_replaced() {
+        let p = Project::new();
+        let file = p.place.cwd.join("a");
+        let lines: String = (1..=50).map(|n| format!("{n}\n")).collect();
+        let read = |args| run("read", args, &p.place).unwrap();
+        fs::write(&file, &lines).unwrap();
+        read(json!({"path": "a", "limit": 20}));
+        let error = write(&p, "a", "x");
+        assert!(error.contains("from line 21 on"), "{error}");
+        // With a gap it is still not all.
+        read(json!({"path": "a", "offset": 40}));
+        assert!(write(&p, "a", "x").contains("from line 21 on"));
+        read(json!({"path": "a", "offset": 21, "limit": 10}));
+        read(json!({"path": "a", "offset": 31}));
+        // A change by the model does not make it forget the rest, nor know it.
+        let edit = |new: &str, old: &str| {
+            let args = json!({"path": "a", "edits": [{"old": old, "new": new}]});
+            run("edit", args, &p.place).unwrap()
+        };
+        edit("fifty", "50");
+        assert_eq!(write(&p, "a", "x\ny\n"), "Replaced a (2 lines).");
+        fs::write(&file, &lines).unwrap();
+        read(json!({"path": "a", "limit": 1}));
+        edit("fifty", "50");
+        assert!(write(&p, "a", "x").contains("from line 1 on"));
+        // The advice for others cannot be to read them.
+        fs::write(p.place.cwd.join("b"), b"\0\x01").unwrap();
+        assert!(write(&p, "b", "x").contains("Use a command"));
     }
 
     #[test]

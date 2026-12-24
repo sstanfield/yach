@@ -256,8 +256,9 @@ impl Access {
         let git: Vec<_> = work.iter().flat_map(|dir| git_directories(dir)).collect();
         let names = ["hooks", "config", "config.worktree"];
         let fixed = git.iter().flat_map(|dir| names.map(|name| dir.join(name)));
-        let fixed = fixed.chain(work.iter().flat_map(|dir| for_agents(dir)));
-        let fixed = fixed.collect();
+        // Where a project tells agents what to do.
+        let fixed = fixed.chain(work.iter().map(|dir| dir.join(".agents")));
+        let fixed = fixed.flat_map(with_target).collect();
         for dir in git {
             if !work.iter().any(|known| dir.starts_with(known)) {
                 work.push(dir);
@@ -272,12 +273,11 @@ impl Access {
     }
 }
 
-/// Where a project tells agents what to do. If that is a link, then where it leads to. bwrap
-/// cannot mount over a link, on macOS the link itself is forbidden too.
-fn for_agents(project: &Path) -> Vec<PathBuf> {
-    let dir = project.join(".agents");
-    let real = dir.canonicalize().ok().filter(|real| *real != dir);
-    let itself = (cfg!(target_os = "macos") || !dir.is_symlink()).then_some(dir);
+/// If something is a link, then where it leads to. bwrap cannot mount over a link, on macOS
+/// the link itself is forbidden too.
+fn with_target(path: PathBuf) -> Vec<PathBuf> {
+    let real = path.canonicalize().ok().filter(|real| *real != path);
+    let itself = (cfg!(target_os = "macos") || !path.is_symlink()).then_some(path);
     itself.into_iter().chain(real).collect()
 }
 
@@ -685,6 +685,32 @@ mod tests {
         assert!(!ps.lines().any(|line| line == sleep), "{ps}");
     }
 
+    /// A server is started by a thread that ends when it knows the tools.
+    #[test]
+    fn a_process_that_lasts() {
+        if let Err(why) = builtin::probe() {
+            assert!(std::env::var_os("CI").is_none(), "{why}");
+            return;
+        }
+        let command = builtin::prefix(&Access::default(), false);
+        let command = [command, words(&["cat"])].concat();
+        let start = move || {
+            let started = crate::process::Process::start_lasting(command, "/".into(), Vec::new());
+            let (process, mut pipes) = started.unwrap();
+            // It runs when it answers.
+            pipes.stdin.write_all(b"a").unwrap();
+            pipes.stdout.read_exact(&mut [0]).unwrap();
+            (process, pipes)
+        };
+        let (process, mut pipes) = std::thread::spawn(start).join().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        pipes.stdin.write_all(b"b").unwrap();
+        pipes.stdout.read_exact(&mut [0]).unwrap();
+        drop(pipes);
+        let second = std::time::Duration::from_secs(1);
+        process.stop(second, second).unwrap();
+    }
+
     /// The home directory is no project, whatever is in it. Others that were added are.
     #[test]
     fn what_is_work() {
@@ -699,9 +725,9 @@ mod tests {
         assert_eq!(work(&p.place), [p.base.join("other")]);
     }
 
-    /// A link in place of `.agents` neither breaks the sandbox nor opens what it leads to.
+    /// A link in place of `.agents` or the hooks neither breaks the sandbox nor opens what it leads to.
     #[test]
-    fn a_link_for_agents() {
+    fn links_to_what_is_fixed() {
         if let Err(why) = builtin::probe() {
             assert!(std::env::var_os("CI").is_none(), "{why}");
             return;
@@ -718,6 +744,13 @@ mod tests {
         assert_eq!(sh("echo a > f; cat f").trim(), "a");
         assert!(sh("echo a > .agents/f").contains("exit code"));
         assert!(sh("echo a > real/f").contains("exit code"));
+        // The same for what git runs.
+        fs::create_dir_all(p.place.cwd.join(".git")).unwrap();
+        fs::create_dir(p.place.cwd.join("githooks")).unwrap();
+        std::os::unix::fs::symlink("../githooks", p.place.cwd.join(".git/hooks")).unwrap();
+        assert_eq!(sh("echo b > f; cat f").trim(), "b");
+        assert!(sh("echo a > .git/hooks/pre-commit").contains("exit code"));
+        assert!(sh("echo a > githooks/pre-commit").contains("exit code"));
     }
 
     #[test]

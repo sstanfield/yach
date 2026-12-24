@@ -118,8 +118,8 @@ it as `TMPDIR`, the built-in tools understand `$TMPDIR/name`, and nothing in it 
 ### Inside of the project
 
 - `.git` stays refused for changes.
-- `write` and `edit` ask before a change in `.agents`, also in `edit` and `auto`, and refuse it in
-  `plan`. Commands cannot change it in the sandbox, see section 5. What is in
+- `write` and `edit` ask before a change in `.agents`, or where it leads to if it is a link, also in
+  `edit` and `auto`, and refuse it in `plan`. Commands cannot change it in the sandbox, see section 5. What is in
   there tells later sessions what to do, and can start programs (`.agents/yach.yaml`). Free to read.
 - `AGENTS.md` is a file like others: to change it is normal work.
 
@@ -289,7 +289,9 @@ Known limits:
   rename `.git`, change what is in it, and put it back: tried, on macOS that works, on Linux with a
   copy. On Linux only what exists is protected: without a `hooks` directory a command can make one.
 - `.agents` is protected at the top of a project, not further down. On Linux only if it is there: else a
-  command can make one. If it is a link, a command can replace the link there.
+  command can make one.
+- If `.agents` or `.git/hooks` is a link, what it leads to is protected too. On Linux a command can
+  still replace the link itself.
 - On Linux a cache can be changed only if its directory is there. The first `npm install` for example
   cannot make `~/.npm`.
 - **Reading secrets.** To hide `~/.ssh` would break `git push` over ssh, so it is not hidden. The

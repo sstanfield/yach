@@ -164,7 +164,7 @@ impl Tool for Edit {
         let shown = &intent.title;
         let change = change(&intent.path, shown, args, job.place)?;
         let stamp = files::put(&intent.path, &change.new, Some(&change.data))?;
-        job.place.seen.add(&intent.path, stamp);
+        job.place.seen.edited(&intent.path, stamp);
         let lines: Vec<_> = change.lines.iter().map(usize::to_string).collect();
         let text = match lines.as_slice() {
             [line] => format!("Changed {shown} at line {line}."),
@@ -241,6 +241,11 @@ fn without_numbers(text: &str) -> Option<String> {
     last.is_some().then_some(out)
 }
 
+fn has_number(line: &str) -> bool {
+    let number = line.split_once('\t').map(|(number, _)| number.trim_start());
+    number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn with_crlf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
@@ -283,13 +288,25 @@ fn apply(file: &[u8], edits: &[(&str, &str)]) -> Result<(Vec<u8>, Vec<usize>), S
             // Copied with the numbers that `read` puts in front.
             places = plain.places(text.as_bytes());
             old = text;
-            new = without_numbers(&new).unwrap_or(new);
+            new = match without_numbers(&new) {
+                Some(text) => text,
+                // With a line more or less they do not follow each other.
+                None if new.lines().any(has_number) => {
+                    return Err(format!(
+                        "{which}old and new have the line numbers that read puts in front. Give \
+                         both without them."
+                    ));
+                }
+                None => new,
+            };
         }
         match places.as_slice() {
             [at] => {
                 let place = plain.in_file(*at)..plain.in_file(at + old.len());
                 let new = if plain.is_crlf(*at) {
                     with_crlf(&new)
+                } else if plain.text.contains(&b'\n') {
+                    new.replace("\r\n", "\n")
                 } else {
                     new
                 };
@@ -469,7 +486,7 @@ mod tests {
             let from = below(parts.len() + 1);
             let to = from + below(parts.len() + 1 - from);
             let old = parts[from..to].concat();
-            let new = ["x", "y\nz", "", "\n"][below(4)];
+            let new = ["x", "y\nz", "", "\n", "y\r\nz"][below(5)];
             let bom = if has_bom { BOM } else { &[] };
             let file = [bom, &parts.concat()].concat();
             let Ok(old) = String::from_utf8(old) else {
@@ -496,14 +513,28 @@ mod tests {
             let lf = String::from_utf8(middle.to_vec())
                 .unwrap()
                 .replace("\r\n", "\n");
-            assert_eq!(lf, new, "{file:?} {given:?}");
+            assert_eq!(lf, new.replace("\r\n", "\n"), "{file:?} {given:?}");
             if ends == [b"\r\n"] && file.contains(&b'\n') {
                 assert_eq!(middle, with_crlf(new).as_bytes());
-            } else if ends == [b"\n"] {
-                assert_eq!(middle, new.as_bytes());
+            } else if ends == [b"\n"] && file.contains(&b'\n') {
+                assert_eq!(middle, new.replace("\r\n", "\n").as_bytes());
             }
         }
         assert!(done > 3000, "{done}");
+    }
+
+    /// The numbers of `read` never get into a file.
+    #[test]
+    fn line_numbers() {
+        let file = "a\nb\nc\n";
+        for (old, new) in [
+            ("1\ta\n2\tb\n3\tc\n", "1\ta\n3\tc\n"),
+            ("1\ta\n2\tb\n", "1\ta\nnew\n2\tb\n"),
+            ("1\ta\n2\tb\n", "1\ta\n2\tnew\n2\tb\n"),
+        ] {
+            let error = edited(file, &[(old, new)]).unwrap_err();
+            assert!(error.contains("without them"), "{new:?}: {error}");
+        }
     }
 
     #[test]

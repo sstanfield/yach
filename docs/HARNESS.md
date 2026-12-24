@@ -166,12 +166,15 @@ Rules:
   that is there twice, once with each, is refused.
 - **write and edit** refuse if the file changed since the model last read it. This protects
   what the user types in an editor at the same time. The error says to read it again.
-  `write` also refuses to replace a file that the model never read. `edit` does not, the right
+  `write` also refuses to replace a file that the model has not read to its end: what it has not
+  seen would be gone. Parts without a gap between them count together. `edit` does not, the right
   `old` shows that it knows the file, from a command maybe.
+- **Line numbers of `read`** are taken off if `old` was copied with them. If that cannot be done for
+  `new`, because a line came or went, the edit is refused: they must not get into the file.
 - **Paths** are resolved with their links, also of files that do not exist yet, before the
   question. Before the change they are resolved again. `.git` is never written.
 - **`.env`** and its kind ask before reading and before a change, also in `edit` and `auto`. So does a
-  change below `.agents`. In `plan` every change but in `$TMPDIR` is refused.
+  change below `.agents`, also where it leads to if it is a link. In `plan` every change but in `$TMPDIR` is refused.
 - **What is wrong with an `edit`** tells something about the text of the file. For a file outside of
   the project, a `.env` or one in `.agents` the model learns it only after a yes.
 - **Temporary files:** yach makes one directory when it starts, `yach-<pid>-<n>` in the

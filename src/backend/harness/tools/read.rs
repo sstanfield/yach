@@ -133,8 +133,8 @@ impl Tool for Read {
                 )));
             }
             file.rewind().map_err(failed)?;
-            let text = lines(BufReader::new(file), offset, limit, job)?;
-            job.place.seen.add(path, stamp);
+            let (text, next) = lines(BufReader::new(file), offset, limit, job)?;
+            job.place.seen.read(path, stamp, offset, next);
             text
         } else {
             return Err(ToolError("This is neither a file nor a directory.".into()));
@@ -223,16 +223,18 @@ fn next_line(reader: &mut impl BufRead, most: usize) -> io::Result<Option<(Vec<u
     Ok(Some((line, false)))
 }
 
+/// Also the first line that is not in the text, if there is more.
 fn lines(
     mut reader: impl BufRead,
     offset: usize,
     limit: usize,
     job: &Job,
-) -> Result<String, ToolError> {
+) -> Result<(String, Option<usize>), ToolError> {
     let failed = |err: io::Error| ToolError(format!("Cannot read it: {err}."));
     let mut out = Vec::new();
     let mut number = 1;
     let mut note = String::new();
+    let mut is_all = false;
     while !job.cancel.is_cancelled() {
         if number < offset {
             if reader.skip_until(b'\n').map_err(failed)? == 0 {
@@ -252,6 +254,7 @@ fn lines(
             MAX_BYTES.saturating_sub(out.len() + label.len())
         };
         let Some((line, is_whole)) = next_line(&mut reader, room).map_err(failed)? else {
+            is_all = true;
             break;
         };
         if is_full || (!is_whole && number > offset) {
@@ -289,7 +292,7 @@ fn lines(
         }
     };
     if text.is_empty() && note.is_empty() {
-        return Ok("[The file is empty.]".into());
+        return Ok(("[The file is empty.]".into(), None));
     }
     if !note.is_empty() {
         if !text.ends_with('\n') {
@@ -297,7 +300,7 @@ fn lines(
         }
         text.push_str(&note);
     }
-    Ok(text)
+    Ok((text, (!is_all).then_some(number)))
 }
 
 #[cfg(test)]

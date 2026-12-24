@@ -272,7 +272,8 @@ impl Tool for Search {
         Ok(Intent {
             title: title(args, &shown),
             need,
-            exact: path.display().to_string(),
+            // Who allows one search has not allowed to read all that is there.
+            exact: json!([self.spec.name, pattern, glob, path.display().to_string()]).to_string(),
             dir: files::dir_to_open(&path, place),
             path,
             ..intent
@@ -988,5 +989,21 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(1));
         let output = finish(String::new(), "", &end, false).unwrap();
         assert!(output.is_stopped && output.text.contains("Not complete"));
+    }
+
+    /// A yes to a list of the names in a directory is none to read all that is below it.
+    #[test]
+    fn exactly_this_is_one_search() {
+        let p = Project::new();
+        let exact = |name: &str, args: Value| tool(name).plan(&args, &p.place).unwrap().exact;
+        let all = [
+            exact("read", json!({"path": "/"})),
+            exact("grep", json!({"path": "/", "pattern": "a"})),
+            exact("grep", json!({"path": "/", "pattern": "b"})),
+            exact("grep", json!({"path": "/", "pattern": "a", "glob": "a"})),
+            exact("find", json!({"path": "/", "pattern": "a"})),
+        ];
+        let different: std::collections::BTreeSet<_> = all.iter().collect();
+        assert_eq!(different.len(), all.len());
     }
 }

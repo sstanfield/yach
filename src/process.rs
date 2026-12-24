@@ -1,9 +1,10 @@
 //! Start, watch and stop a child process with everything it starts.
 
 use std::io::{self, PipeReader, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -89,6 +90,34 @@ impl Process {
         }
     }
 
+    /// As [`Self::start`], for a process that stays when the thread that asks for it ends.
+    /// bwrap with `--die-with-parent` ends together with the *thread* that started it, that is
+    /// how Linux has it.
+    pub fn start_lasting(
+        command: Vec<String>,
+        cwd: PathBuf,
+        env: Vec<(String, Option<String>)>,
+    ) -> io::Result<(Self, Pipes)> {
+        type Start = Box<dyn FnOnce() + Send>;
+        static STARTER: OnceLock<Sender<Start>> = OnceLock::new();
+        let starter = STARTER.get_or_init(|| {
+            let (sender, starts) = mpsc::channel::<Start>();
+            thread::spawn(move || starts.into_iter().for_each(|start| start()));
+            sender
+        });
+        let (sender, started) = mpsc::channel();
+        let start: Start = Box::new(move || {
+            let env: Vec<_> = env
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_deref()))
+                .collect();
+            let _ = sender.send(Self::start(&command, &cwd, &env));
+        });
+        let gone = || io::Error::other("the thread that starts programs is gone");
+        starter.send(start).map_err(|_| gone())?;
+        started.recv().map_err(|_| gone())?
+    }
+
     /// Start a command that gets this input, or none. Its output and its errors come from one
     /// pipe, in the order it wrote them. The environment is as with [`Self::start`].
     pub fn start_merged(
@@ -171,14 +200,20 @@ impl Process {
                 };
             }
         }
-        match status {
-            Some(status) => Ok(status),
-            None => self.child.try_wait()?.ok_or_else(|| {
-                io::Error::new(
+        // One that is just ending counts as gone, and cannot be reaped for a moment.
+        let deadline = Instant::now() + KILL_WAIT;
+        loop {
+            status = status.or(self.child.try_wait()?);
+            if let Some(status) = status {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "the process does not end, not even with SIGKILL",
-                )
-            }),
+                ));
+            }
+            thread::sleep(POLL);
         }
     }
 }

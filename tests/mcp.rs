@@ -17,7 +17,7 @@ use common::{example, is_running};
 use serde_json::{Value, json};
 use yach::backend::harness::mcp::Entry;
 use yach::backend::harness::sandbox::{Setting, Word};
-use yach::backend::harness::{HarnessBackend, Settings};
+use yach::backend::harness::{HarnessBackend, Settings, ToolEntry};
 use yach::model::*;
 
 struct Project(PathBuf);
@@ -497,4 +497,33 @@ fn the_same_start() {
     };
     let ((tools, old), (same, new)) = (parts(&before), parts(&after));
     assert!(tools == same && new.starts_with(&old));
+}
+
+/// Two tools with one name would be refused by servers of models, and a yes to one of them
+/// would count for the other.
+#[test]
+fn a_name_is_there_once() {
+    let project = Project::new();
+    let server = steps(vec![vec![Say::call("mcp__s__echo", "{}")]]);
+    let mut settings = server.settings();
+    settings.servers = vec![project.entry("old")];
+    let mut own = ToolEntry::new("mcp__s__echo", vec!["echo".into(), "mine".into()]);
+    own.asks = false;
+    own.in_sandbox = false;
+    settings.tools = vec![own];
+    let mut agent = project.agent(settings);
+    agent.prompt("go").unwrap();
+    let (events, _) = agent.turn();
+    let is_warning = |event: &&AgentEvent| matches!(event, AgentEvent::Warning(text) if text.contains("has the same name for the model"));
+    assert_eq!(events.iter().filter(is_warning).count(), 1, "{events:?}");
+    let body: Value = serde_json::from_str(&server.bodies()[0]).unwrap();
+    let tools = body["tools"].as_array().unwrap().iter();
+    let mut names: Vec<_> = tools
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    let all = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), all);
+    assert_eq!(results(&server), ["mine\n"], "the first one stays");
 }

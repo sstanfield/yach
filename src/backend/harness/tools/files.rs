@@ -116,8 +116,14 @@ pub fn why_not_change(given: &str, path: &Path, place: &Place) -> Option<String>
     let mut rest = place
         .projects()
         .filter_map(|dir| path.strip_prefix(dir).ok());
-    let is_for_agents =
-        rest.any(|rest| rest.components().any(|part| part.as_os_str() == ".agents"));
+    // Some file systems do not care about case.
+    let is_agents = |part: Component| part.as_os_str().eq_ignore_ascii_case(".agents");
+    // It can be a link to another directory of the project.
+    let leads_to = |dir: &Path| dir.join(".agents").canonicalize();
+    let is_for_agents = rest.any(|rest| rest.components().any(is_agents))
+        || place
+            .projects()
+            .any(|dir| leads_to(dir).is_ok_and(|real| path.starts_with(real)));
     if let Some(why) = why_secret(given, path) {
         Some(why)
     } else if is_for_agents {
@@ -182,14 +188,52 @@ impl From<&Metadata> for Stamp {
     }
 }
 
-/// The files that the model has seen, as they were then.
+/// What the model has seen of a file, and how the file was then.
+#[derive(Debug, Clone, Copy)]
+struct Known {
+    stamp: Stamp,
+    /// The first line that it has not seen. `None` if it has seen all.
+    next: Option<usize>,
+}
+
+/// The files that the model has seen.
 #[derive(Debug, Default)]
-pub struct Seen(Mutex<HashMap<PathBuf, Stamp>>);
+pub struct Seen(Mutex<HashMap<PathBuf, Known>>);
 
 impl Seen {
-    pub fn add(&self, path: &Path, stamp: Stamp) {
+    /// It has read lines, from this one to the one before `next`, or to the end.
+    pub fn read(&self, path: &Path, stamp: Stamp, from: usize, next: Option<usize>) {
         let mut files = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        files.insert(path.into(), stamp);
+        let before = files.get(path).filter(|known| known.stamp == stamp);
+        let before = before.map_or(Some(1), |known| known.next);
+        // Large files are read in parts. Only those without a gap count.
+        let next = match (before, next) {
+            (None, _) => None,
+            (Some(before), _) if from > before => Some(before),
+            (Some(_), None) => None,
+            (Some(before), Some(next)) => Some(next.max(before)),
+        };
+        files.insert(path.into(), Known { stamp, next });
+    }
+
+    /// It has written all of it.
+    pub fn wrote(&self, path: &Path, stamp: Stamp) {
+        let mut files = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        files.insert(path.into(), Known { stamp, next: None });
+    }
+
+    /// It has changed a part: it knows the rest only if it did before.
+    pub fn edited(&self, path: &Path, stamp: Stamp) {
+        let mut files = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let knows_all = files.get(path).is_some_and(|known| known.next.is_none());
+        let next = (!knows_all).then_some(1);
+        files.insert(path.into(), Known { stamp, next });
+    }
+
+    /// The first line that it has not seen, if there is one.
+    pub fn unseen(&self, path: &Path) -> Option<usize> {
+        let files = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        files.get(path).map_or(Some(1), |known| known.next)
     }
 
     /// The model does not have the texts any more.
@@ -201,7 +245,7 @@ impl Seen {
     /// Whether it is as the model has seen it. `None` if it never has.
     pub fn is_same(&self, path: &Path, stamp: Stamp) -> Option<bool> {
         let files = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        files.get(path).map(|seen| *seen == stamp)
+        files.get(path).map(|known| known.stamp == stamp)
     }
 }
 

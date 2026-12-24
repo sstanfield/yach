@@ -270,12 +270,15 @@ impl Tools {
         tools
     }
 
-    /// More at the end.
-    pub fn add(&mut self, tools: Vec<mcp::Remote>) {
-        let tools = tools
-            .into_iter()
-            .map(|tool| Arc::new(tool) as Arc<dyn Tool>);
-        self.all.extend(tools);
+    /// Put one at the end. False if another one has its name: servers of models refuse that,
+    /// and an answer to a question would count for both.
+    pub fn add(&mut self, tool: mcp::Remote) -> bool {
+        let name = &tool.spec().name;
+        let is_new = self.all.iter().all(|other| other.spec().name != *name);
+        if is_new {
+            self.all.push(Arc::new(tool));
+        }
+        is_new
     }
 
     /// Only these, and none of the shell.

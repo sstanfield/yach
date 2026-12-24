@@ -335,6 +335,7 @@ mcpServers:
 | `type` | Only `stdio`. Servers with a `url` cannot be used yet. | `stdio` |
 
 - `/mcp` shows the servers and their tools. The model sees them as `mcp__SERVER__TOOL`.
+  If two tools get the same name that way, the second one is not used, and yach says so.
 - A server starts with the session, in the directory of the project. The first prompt waits for
   it: up to a minute for its first answer, and 30 seconds for the list of its tools. One that does not work gives a warning, and the rest goes on without it.
 - yach checks no paths in the arguments, since it cannot know what they mean. What limits a server
