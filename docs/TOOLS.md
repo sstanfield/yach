@@ -149,7 +149,12 @@ only in the mode `plan`. You see the plan and say whether it is built. Then the 
   need a yes is refused. Only its answer comes back.
 - Several work at the same time. How many, and with which models, is in
   [CONFIG.md](CONFIG.md#helpers).
-- `/agents` lists them, to watch one.
+- With `background` it gets a number, and [`job`](#job) waits for it, says what it does, or stops it. The answer
+  comes by itself in any case, as soon as it is there.
+- One task does not start twice. The same one is refused while the first works. One that only looks the same
+  is refused once, and starts if the model calls it again.
+- It has no limit of time of its own. It ends after `helper_steps` requests, 200 without it, or when it repeats itself.
+- `/agents` lists them, to watch one. `/stop` ends the one that you watch, or lets you choose.
 
 ## Commands
 
@@ -168,19 +173,25 @@ only in the mode `plan`. You see the plan and say whether it is built. Then the 
 - What a command leaves running is stopped when it ends, except in the background.
 - It does not see the variables with the keys of your models (`key_env`). `YACH_MODEL` has the id of
   the model, for commit messages that name it.
-- **`/shell off`** takes `shell` and `job` away for a session, `shell: off` in the configuration for
+- **`/shell off`** takes `shell` away for a session, `shell: off` in the configuration for
   all of them.
 
 ### `job`
 
 | Argument | |
 |---|---|
-| `id` | The number from `shell` |
-| `action` | `read`: what is new. `wait`: the same when it ends. `stop`: end it. |
+| `id` | The number from `shell` or `agent` |
+| `action` | `read`: what is new, or what a helper does. `wait`: the same when it ends. `stop`: end it. |
 | `timeout` | Seconds for `wait`, 60 without it, at most 3600 |
 
-At most 8 run at once. They belong to the session and end with it. The model is told when one ends,
+**Commands:** at most 8 run at once. They belong to the session and end with it. The model is told when one ends,
 with its next request. You see them with `/jobs`, and `/jobs stop NUMBER` stops one.
+
+**Helpers:** they belong to the turn. `read` says at which step one is and what it did last. `wait` does not end
+because the time is over, as long as something comes from the helper: it takes as long as it needs. The
+answer comes right after the result of `wait`. You see them with `/agents`, and `/stop` stops one.
+
+`wait` also ends when another helper has its answer, or when you write something.
 
 ## More tools
 

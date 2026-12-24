@@ -236,6 +236,7 @@ mod tests {
             cancel: &Cancel::default(),
             place,
             live: &|_| {},
+            is_called: &|| false,
         };
         let output = tool
             .plan(&args, place)
@@ -347,6 +348,7 @@ mod tests {
             cancel: &Cancel::default(),
             place: &p.place,
             live: &|_| {},
+            is_called: &|| false,
         };
         assert!(tool.run(&args, &intent, &job).is_err());
         // What it reads from its input is the same.

@@ -341,6 +341,7 @@ mod tests {
             cancel: &Cancel::default(),
             place: &p.place,
             live: &|_| {},
+            is_called: &|| false,
         };
         for path in ["a", "new"] {
             let args = json!({"path": path, "content": "mine"});
@@ -425,6 +426,7 @@ mod tests {
             cancel: &Cancel::default(),
             place: &p.place,
             live: &|_| {},
+            is_called: &|| false,
         };
         assert!(tool("write").run(&args, &intent, &job).is_err());
         assert_eq!(fs::read_dir(p.base.join("other")).unwrap().count(), 0);

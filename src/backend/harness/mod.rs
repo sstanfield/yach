@@ -45,12 +45,13 @@ use self::sandbox::Sandbox;
 use self::session::{Entry, Journal, Loaded};
 pub use self::tools::Entry as ToolEntry;
 pub use self::tools::agent::{Entry as HelperEntry, Pick};
+use self::tools::work::Work;
 use self::tools::{Cancel, Jobs, Place, Seen, TICK, Tools};
 use self::turn::Turns;
 use super::{Backend, BackendError, EventSink, Tap};
 use crate::model::{
     AgentCommand, AgentEvent, AgentInfo, CloseReason, Command, Fate, Features, PermissionAnswer,
-    PermissionId, Request, SessionId, SteerId, StopReason, TurnState,
+    PermissionId, Request, SessionId, SteerId, StopReason, ToolId, TurnState,
 };
 
 /// How long files with long output are kept.
@@ -122,6 +123,8 @@ pub struct Settings {
     pub auto_time: Option<Duration>,
     /// Helpers with a model of their own, besides the one with the model of the session.
     pub helpers: Vec<HelperEntry>,
+    /// Requests of a helper for one task.
+    pub helper_steps: usize,
     pub modes: Vec<(Mode, ModeModel)>,
     /// The user does not want to be asked before a plan is built.
     pub hands_over: bool,
@@ -133,6 +136,9 @@ pub struct Settings {
     pub answer_time: Duration,
     pub tap: Option<Tap>,
 }
+
+/// Only for one that never ends: one in a circle is found much earlier.
+const HELPER_STEPS: usize = 200;
 
 impl Settings {
     pub fn new(models: Vec<Model>) -> Self {
@@ -159,6 +165,7 @@ impl Settings {
             auto_steps: None,
             auto_time: None,
             helpers: Vec::new(),
+            helper_steps: HELPER_STEPS,
             modes: Vec::new(),
             hands_over: false,
             patience: Duration::from_secs(60 * 60),
@@ -191,6 +198,7 @@ struct Common {
     auto_steps: Option<u32>,
     auto_time: Option<Duration>,
     helpers: Vec<HelperEntry>,
+    helper_steps: usize,
     modes: Vec<(Mode, ModeModel)>,
     hands_over: bool,
     patience: Duration,
@@ -262,6 +270,8 @@ struct State {
     is_away: bool,
     /// As of its last step.
     basis: Option<Arc<Basis>>,
+    /// Those at work, by the tools that show them. The user can stop one.
+    helpers: Vec<(ToolId, Arc<Work>)>,
 }
 
 /// What a session knows and may do at one moment, for a conversation on the side.
@@ -338,6 +348,12 @@ impl Session {
         state.running = None;
         state.open = None;
         true
+    }
+
+    fn add_helper(&self, tool: &ToolId, work: &Arc<Work>) {
+        let mut state = self.lock();
+        state.helpers.retain(|(_, work)| !work.has_ended());
+        state.helpers.push((tool.clone(), Arc::clone(work)));
     }
 
     fn open(&self, open: Open) {
@@ -426,6 +442,7 @@ impl HarnessBackend {
             auto_steps,
             auto_time,
             helpers,
+            helper_steps,
             modes,
             hands_over,
             patience,
@@ -463,6 +480,7 @@ impl HarnessBackend {
                     load_session: keeps_sessions,
                     list_sessions: keeps_sessions,
                     steer: true,
+                    stop_helper: true,
                     side: true,
                     all_tokens: true,
                     run: true,
@@ -499,6 +517,7 @@ impl HarnessBackend {
                 auto_steps,
                 auto_time,
                 helpers,
+                helper_steps,
                 modes,
                 hands_over,
                 patience,
@@ -650,6 +669,7 @@ impl HarnessBackend {
                     has_worked: false,
                     aside: None,
                     is_helper: false,
+                    work: None,
                     partial: None,
                 },
                 helpers: agent::Helpers::default(),
@@ -769,6 +789,7 @@ impl HarnessBackend {
                     has_worked: basis.has_worked,
                     aside: None,
                     is_helper: false,
+                    work: None,
                     partial: None,
                 },
                 id,
@@ -802,6 +823,9 @@ impl HarnessBackend {
         }
     }
 }
+
+const STOPPED_BY_USER: &str = "The user has stopped it before it was done. Do not start it again \
+                               unless they ask for that.";
 
 /// The commands that a session does itself.
 const PROJECT: &str = "project";
@@ -1081,6 +1105,14 @@ impl Backend for HarnessBackend {
                 }
                 state.open = None;
                 session.changed.notify_all();
+            }
+            Command::StopHelper { session, tool } => {
+                let session = find(&session)?;
+                let state = session.lock();
+                // If it is not there it has just ended.
+                if let Some((_, work)) = state.helpers.iter().find(|(id, _)| *id == tool) {
+                    work.stop(STOPPED_BY_USER);
+                }
             }
             Command::AnswerPermission { request, answer } => {
                 let is_it = |state: &State| {

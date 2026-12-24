@@ -89,10 +89,46 @@ impl Agent {
     }
 }
 
-/// The result of a call that did not wait.
-pub const STARTED: &str = "The helper has started. Its answer comes by itself: go on with other \
-                           work, and do not do the same. If nothing is left, end your answer, and \
-                           you get it then.";
+/// How the result of a call begins that did not wait.
+pub const STARTED: &str = "The helper has started";
+const COMES: &str = "Its answer comes by itself, however long it takes. Go on with other work, and \
+                     do not do the same. If nothing is left use job with wait, or end your answer.";
+
+pub fn started(id: usize) -> String {
+    format!("{STARTED} as job {id}. {COMES}")
+}
+
+/// The model wanted to wait for it, but something else for it came first.
+pub fn goes_on(id: usize) -> String {
+    format!(
+        "{STARTED} as job {id}, and now goes on in the background: something else came first. {COMES}"
+    )
+}
+
+/// The number in such a result, or in that of a command.
+pub fn number_in(result: &str) -> Option<usize> {
+    let rest = result.lines().next()?.split_once(" as job ")?.1;
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest.get(..end)?.parse().ok()
+}
+
+/// Why another helper does not start. `is_sure`: it is word by word the same task.
+pub fn is_done_already(id: usize, is_sure: bool) -> String {
+    let (what, more) = match is_sure {
+        true => ("works on the same task already", ""),
+        false => (
+            "seems to work on the same already",
+            " If this is something else, call it again as it is.",
+        ),
+    };
+    format!(
+        "Not started: helper job {id} {what}. Its answer is not lost, it comes when it is done. Use \
+         job to wait for it or to see what it does.{more}"
+    )
+}
+
 pub const GONE: &str = "It has no answer: yach was started again before it was done.";
 
 /// What the user sees of a task. The model only if it is one of several.
@@ -104,6 +140,7 @@ pub fn title(helper: Option<&str>, model: Option<&str>, task: &str) -> String {
 }
 
 /// What a helper has to do.
+#[derive(Debug, Clone)]
 pub struct Task {
     pub text: String,
     /// `None` if the call does not say it.

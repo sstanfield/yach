@@ -59,6 +59,8 @@ helpers:
     description: Broad searches for names, files and uses
 # The one for a task that names none. Without this it is the main model.
 helper: scout
+# The most requests of a helper for one task.
+helper_steps: 200
 
 # Another model or effort for some modes. The rest work with "model" and "effort".
 modes:

@@ -14,6 +14,7 @@ pub mod plan;
 pub mod read;
 pub mod search;
 pub mod shell;
+pub mod work;
 mod write;
 
 use std::path::{Path, PathBuf};
@@ -46,8 +47,8 @@ pub const TICK: Duration = Duration::from_millis(50);
 #[derive(Debug, Clone, Default)]
 pub struct Cancel {
     is_cancelled: Arc<AtomicBool>,
-    /// That of the turn, for a part of it that can also end alone.
-    whole: Option<Arc<AtomicBool>>,
+    /// Those of the turn and of larger parts of it, for a part that can also end alone.
+    wholes: Vec<Arc<AtomicBool>>,
 }
 
 impl Cancel {
@@ -56,15 +57,17 @@ impl Cancel {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        let mut both = self.whole.iter().chain([&self.is_cancelled]);
+        let mut both = self.wholes.iter().chain([&self.is_cancelled]);
         both.any(|one| one.load(Ordering::Relaxed))
     }
 
     /// For a part of the turn.
     pub fn part(&self) -> Self {
+        let mut wholes = self.wholes.clone();
+        wholes.push(Arc::clone(&self.is_cancelled));
         Self {
             is_cancelled: Arc::default(),
-            whole: Some(Arc::clone(&self.is_cancelled)),
+            wholes,
         }
     }
 }
@@ -95,7 +98,7 @@ pub struct Place {
     /// What the user has chosen of it, for the next command.
     pub sandboxed: State,
     pub seen: Seen,
-    /// Commands in the background.
+    /// Commands in the background, and helpers.
     pub jobs: Jobs,
     /// How much base64 of images a request still has room for. `None` if the model does not
     /// see any.
@@ -200,6 +203,8 @@ pub struct Job<'a> {
     pub place: &'a Place,
     /// Shows output to the user while it comes.
     pub live: &'a dyn Fn(String),
+    /// The user has said something: what only waits should come back.
+    pub is_called: &'a dyn Fn() -> bool,
 }
 
 /// What a call gave.
@@ -252,8 +257,8 @@ pub struct Tools {
     pub has_shell: bool,
 }
 
-/// What goes with the shell.
-const SHELL: [&str; 2] = ["shell", background::NAME];
+/// What `/shell off` takes away. `job` stays, it is for helpers too.
+const SHELL: &str = "shell";
 
 impl Tools {
     /// The built-in ones, and commands from the configuration.
@@ -325,8 +330,7 @@ impl Tools {
 
     /// Those that the model can use now.
     fn offered(&self) -> impl Iterator<Item = &Arc<dyn Tool>> {
-        let is_offered =
-            |tool: &&Arc<dyn Tool>| self.has_shell || !SHELL.contains(&tool.spec().name.as_str());
+        let is_offered = |tool: &&Arc<dyn Tool>| self.has_shell || tool.spec().name != SHELL;
         self.all.iter().filter(is_offered)
     }
 
@@ -456,6 +460,7 @@ pub mod tests {
             cancel: &Cancel::default(),
             place,
             live: &|_| {},
+            is_called: &|| false,
         };
         tool.run(&args, &intent, &job)
     }

@@ -298,6 +298,8 @@ enum List {
     Status(Vec<Field>),
     /// Blocks of tools to watch, `None` is the session.
     Views(Vec<Option<usize>>),
+    /// The same, to stop one.
+    Stop(Vec<Option<usize>>),
     /// The text for the editor, for those that have one.
     Help(Vec<Option<String>>),
     /// Whether to overwrite this file.
@@ -694,6 +696,7 @@ impl App {
             }
             Own::Btw(text) => self.btw(text, now),
             Own::Agents => self.show_agents(now),
+            Own::Stop => self.stop_one(now),
             Own::Status => {
                 let fields = Ui::fields(&self.state);
                 let items = fields.iter().map(|(_, name, value)| item(name, value));
@@ -858,6 +861,37 @@ impl App {
         self.show_views("Agents: choose one to watch", active, now);
     }
 
+    /// Stop the agent that the user watches, or let them choose.
+    fn stop_one(&mut self, now: Instant) {
+        if !self.state.features.stop_helper {
+            self.ui.say("this agent cannot stop only one of them", now);
+            return;
+        }
+        let active: Vec<_> = self.state.active_helpers().map(|(at, _)| at).collect();
+        let watched = self.ui.watching().filter(|at| active.contains(at));
+        if let Some(block) = watched {
+            self.stop_helper(block, now);
+        } else if active.is_empty() {
+            self.ui.say("no other agent works now", now);
+        } else {
+            let (items, blocks) = self.views(active, now);
+            self.show("Stop: choose an agent", items, 0, List::Stop(blocks));
+        }
+    }
+
+    fn stop_helper(&mut self, block: usize, now: Instant) {
+        // It may have ended while the list was open.
+        let command = self.state.stop_helper(block);
+        let is_sent = command.is_some_and(|command| self.submit(command, now));
+        self.ui.say(
+            match is_sent {
+                true => "stopped it, the main agent knows",
+                false => "it has ended already",
+            },
+            now,
+        );
+    }
+
     /// What runs and what waits.
     fn show_tasks(&mut self, now: Instant) {
         let blocks = self.state.active_tools().map(|(block, _)| block).collect();
@@ -865,6 +899,25 @@ impl App {
     }
 
     fn show_views(&mut self, title: &str, blocks: Vec<usize>, now: Instant) {
+        let turn = self.state.turn.as_ref();
+        let mut main = turn.map_or("idle".into(), |t| {
+            let time = now.saturating_duration_since(t.started);
+            format!("works {}", duration(time, false))
+        });
+        let watching = self.ui.watching();
+        if watching.is_none() && self.state.side.is_none() {
+            main = format!("you are here, {main}");
+        }
+        let (mut items, mut views) = (vec![item("main", &main)], vec![None]);
+        let (more, blocks) = self.views(blocks, now);
+        items.extend(more);
+        views.extend(blocks);
+        let chosen = views.iter().position(|view| *view == watching);
+        self.show(title, items, chosen.unwrap_or(0), List::Views(views));
+    }
+
+    /// A line for each of these tools.
+    fn views(&self, blocks: Vec<usize>, now: Instant) -> (Vec<Item>, Vec<Option<usize>>) {
         let watching = self.ui.watching();
         let time = |start: Option<Instant>, end: Option<Instant>| {
             let time = start.map(|t| end.unwrap_or(now).saturating_duration_since(t));
@@ -875,12 +928,7 @@ impl App {
             true => format!("you are here, {detail}"),
             false => detail,
         };
-        let turn = self.state.turn.as_ref();
-        let main = turn.map_or("idle".into(), |t| {
-            format!("works{}", time(Some(t.started), None))
-        });
-        let mut views = vec![None];
-        let mut items = vec![item("main", &detail(main, None))];
+        let (mut items, mut views) = (Vec::new(), Vec::new());
         for at in blocks {
             let Some(block) = self.state.blocks.get(at) else {
                 continue;
@@ -896,6 +944,9 @@ impl App {
                 ToolState::Interrupted => "stopped",
             };
             let mut text = format!("{state}{}", time(tool.started, tool.ended));
+            if let Some(quiet) = tool.quiet(now) {
+                text.push_str(&format!(", nothing new for {}", duration(quiet, false)));
+            }
             let last = block.text().trim_end().lines().next_back();
             if let Some(last) = last.filter(|_| tool.ended.is_none()) {
                 text.push_str(&format!(": {last}"));
@@ -909,8 +960,7 @@ impl App {
             items.push(item(&name, &detail(text, Some(at))));
             views.push(Some(at));
         }
-        let chosen = views.iter().position(|view| *view == watching);
-        self.show(title, items, chosen.unwrap_or(0), List::Views(views));
+        (items, views)
     }
 
     fn waits_for_sessions(&self) -> bool {
@@ -971,6 +1021,11 @@ impl App {
                     self.close_side();
                     let is_there = view.is_none_or(|block| self.state.watch(block));
                     self.ui.watch(&self.state, view.filter(|_| is_there));
+                }
+            }
+            Some(List::Stop(views)) => {
+                if let Some(block) = views.into_iter().nth(index).flatten() {
+                    self.stop_helper(block, now);
                 }
             }
             Some(List::Help(texts)) => self.type_in = texts.into_iter().nth(index).flatten(),

@@ -1,5 +1,5 @@
-//! Commands that go on while the model does something else. They belong to the session and
-//! end with it.
+//! What goes on while the model does something else: commands, which belong to the session
+//! and end with it, and helpers, which belong to the turn. The model knows both by a number.
 
 use std::fmt;
 use std::io::Read as _;
@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::agent::Task;
 use super::shell::{self, Kept, LAST_OUTPUT, TERM};
+use super::work::Work;
 use super::{Cancel, Intent, Need, Output, Place, Spec, TICK, Tool, ToolError, text_of};
 use crate::backend::harness::sandbox::{self, State};
 use crate::model::ToolKind;
@@ -27,6 +29,9 @@ const FIRST_LOOK: Duration = Duration::from_millis(400);
 /// How long to wait if the model does not say it, and the most.
 const WAIT: u64 = 60;
 const MAX_WAIT: u64 = 3600;
+
+/// Helpers of a session that have a record. Of more only those at work.
+const MAX_KNOWN: usize = 50;
 
 /// How long somebody else may take to stop one.
 const STOPPING: Duration = Duration::from_secs(3);
@@ -95,6 +100,8 @@ impl Background {
 #[derive(Debug, Default)]
 pub struct Jobs {
     all: Mutex<Vec<Arc<Background>>>,
+    /// Helpers, also those that the model waits for. Their answers come another way.
+    helpers: Mutex<Vec<Arc<Work>>>,
     /// Numbers that the model knows from before yach was started again.
     used: AtomicUsize,
 }
@@ -109,6 +116,41 @@ impl Jobs {
         lock(&self.all).clone()
     }
 
+    fn next_id(&self) -> usize {
+        self.used.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// A helper starts with this task.
+    pub fn begin(&self, task: &Task, round: usize, cancel: Cancel) -> Arc<Work> {
+        let work = Arc::new(Work::new(self.next_id(), task, round, cancel));
+        let mut helpers = lock(&self.helpers);
+        if helpers.len() >= MAX_KNOWN {
+            helpers.retain(|one| !one.has_ended());
+        }
+        helpers.push(Arc::clone(&work));
+        work
+    }
+
+    /// The helper that does this task already, and whether it is word by word the same.
+    pub fn same(&self, task: &Task, round: usize) -> Option<(usize, bool)> {
+        let helpers = lock(&self.helpers);
+        let at_work = || helpers.iter().filter(|one| !one.has_ended());
+        let same = at_work().find(|one| one.is_same(task));
+        let alike = || at_work().find(|one| one.is_alike(task, round));
+        same.map(|one| (one.id, true))
+            .or_else(|| alike().map(|one| (one.id, false)))
+    }
+
+    /// A helper has ended, and the model does not know its answer.
+    pub fn has_answers(&self) -> bool {
+        lock(&self.helpers).iter().any(|one| one.has_news())
+    }
+
+    fn helper(&self, id: usize) -> Option<Arc<Work>> {
+        let helpers = lock(&self.helpers);
+        helpers.iter().find(|one| one.id == id).cloned()
+    }
+
     pub fn running(&self) -> usize {
         let runs = |one: &&Arc<Background>| lock(&one.now).end.is_none();
         self.all().iter().filter(runs).count()
@@ -117,7 +159,11 @@ impl Jobs {
     fn find(&self, id: usize) -> Result<Arc<Background>, ToolError> {
         let all = self.all();
         all.iter().find(|one| one.id == id).cloned().ok_or_else(|| {
-            let ids: Vec<_> = all.iter().map(|one| one.id.to_string()).collect();
+            let helpers = lock(&self.helpers);
+            let helpers = helpers.iter().map(|one| one.id);
+            let mut ids: Vec<_> = all.iter().map(|one| one.id).chain(helpers).collect();
+            ids.sort_unstable();
+            let ids: Vec<_> = ids.iter().map(usize::to_string).collect();
             ToolError(match ids.is_empty() {
                 true => format!("There is no job {id}: none was started since yach runs."),
                 false => format!("There is no job {id}, only: {}.", ids.join(", ")),
@@ -144,7 +190,7 @@ impl Jobs {
         let one = {
             let mut all = lock(&self.all);
             let one = Arc::new(Background {
-                id: self.used.fetch_add(1, Ordering::Relaxed) + 1,
+                id: self.next_id(),
                 command: command.into(),
                 sandboxed,
                 started: Instant::now(),
@@ -182,7 +228,7 @@ impl Jobs {
                  it and stops it."
             ));
         }
-        let text = self.look(id, Duration::ZERO, &Cancel::default(), place)?;
+        let text = self.look(id, Duration::ZERO, &Cancel::default(), &|| false, place)?;
         Ok(format!("Job {id} has ended already.\n{text}"))
     }
 
@@ -192,6 +238,7 @@ impl Jobs {
         id: usize,
         time: Duration,
         cancel: &Cancel,
+        is_called: &dyn Fn() -> bool,
         place: &Place,
     ) -> Result<String, ToolError> {
         let one = self.find(id)?;
@@ -200,6 +247,10 @@ impl Jobs {
             let left = until.saturating_duration_since(Instant::now());
             let now = one.wait(left.min(TICK), |now| now.end.is_some());
             if now.end.is_some() || left.is_zero() || cancel.is_cancelled() {
+                break now;
+            }
+            // Something else for the model came first.
+            if self.has_answers() || is_called() {
                 break now;
             }
         };
@@ -297,16 +348,15 @@ impl JobTool {
     pub fn new() -> Self {
         Self(Spec {
             name: NAME.into(),
-            description: "Look after a command that shell started with background. read gives its \
-                          new output, wait does so when it has ended or the time is over, stop \
-                          ends it."
+            description: "Look after a command or helper in the background. read gives new \
+                          output or what it does, wait returns when it has ended, stop ends it."
                 .into(),
             input: json!({
                 "type": "object",
                 "properties": {
                     "id": {"type": "integer"},
                     "action": {"type": "string", "enum": ["read", "wait", "stop"]},
-                    "timeout": {"type": "integer", "description": "Seconds to wait, 60 if not given"}
+                    "timeout": {"type": "integer", "description": "Seconds to wait for a command, 60 if not given"}
                 },
                 "required": ["id", "action"],
                 "additionalProperties": false
@@ -321,6 +371,45 @@ fn id_of(args: &Value) -> usize {
     usize::try_from(id).unwrap_or(usize::MAX)
 }
 
+/// Its answer is not here: it comes after the results of all calls, as if nobody had waited.
+fn about_helper(work: &Work, args: &Value, job: &super::Job) -> Result<Output, ToolError> {
+    let what = text_of(args, "action");
+    let text = match what {
+        "wait" => {
+            // The time counts only when nothing comes from it: to look whether it is ready
+            // would only slow it down.
+            let time = Duration::from_secs(shell::seconds(args, WAIT, MAX_WAIT)?);
+            let start = Instant::now();
+            while !work.has_ended()
+                && !job.cancel.is_cancelled()
+                && !job.place.jobs.has_answers()
+                && !(job.is_called)()
+                && !(work.is_silent() && start.elapsed() >= time)
+            {
+                thread::sleep(TICK);
+            }
+            work.state(true)
+        }
+        "stop" => {
+            work.stop("You have stopped it before it was done.");
+            let start = Instant::now();
+            while !work.has_ended() && start.elapsed() < STOPPING {
+                thread::sleep(TICK);
+            }
+            work.state(true)
+        }
+        _ if work.has_ended() => work.state(false),
+        _ => format!(
+            "{}. Do not look again and again, wait for it",
+            work.state(false)
+        ),
+    };
+    Ok(Output {
+        is_stopped: job.cancel.is_cancelled(),
+        ..Output::text(format!("[{text}]"))
+    })
+}
+
 impl Tool for JobTool {
     fn spec(&self) -> &Spec {
         &self.0
@@ -333,16 +422,19 @@ impl Tool for JobTool {
             "stop" => "Stop",
             _ => "Look at",
         };
-        let name = place
-            .jobs
-            .find(id)
-            .map_or(String::new(), |one| format!(": {}", one.name()));
+        let jobs = &place.jobs;
+        let helper = jobs.helper(id).map(|one| one.name());
+        let name = helper.or_else(|| jobs.find(id).ok().map(|one| one.name()));
+        let name = name.map_or(String::new(), |name| format!(": {name}"));
         // The user has allowed the command, and it can do nothing to others.
         Intent::new(format!("{what} job {id}{name}"), Need::Nothing)
     }
 
     fn plan(&self, args: &Value, place: &Place) -> Result<Intent, ToolError> {
-        place.jobs.find(id_of(args))?;
+        let id = id_of(args);
+        if place.jobs.helper(id).is_none() {
+            place.jobs.find(id)?;
+        }
         shell::seconds(args, WAIT, MAX_WAIT)?;
         Ok(self.view(args, place))
     }
@@ -350,6 +442,9 @@ impl Tool for JobTool {
     fn run(&self, args: &Value, _: &Intent, job: &super::Job) -> Result<Output, ToolError> {
         let id = id_of(args);
         let jobs = &job.place.jobs;
+        if let Some(work) = jobs.helper(id) {
+            return about_helper(&work, args, job);
+        }
         let time = match text_of(args, "action") {
             "wait" => Duration::from_secs(shell::seconds(args, WAIT, MAX_WAIT)?),
             "stop" => {
@@ -359,7 +454,7 @@ impl Tool for JobTool {
             _ => Duration::ZERO,
         };
         Ok(Output {
-            text: jobs.look(id, time, job.cancel, job.place)?,
+            text: jobs.look(id, time, job.cancel, job.is_called, job.place)?,
             is_stopped: job.cancel.is_cancelled(),
             images: Vec::new(),
         })

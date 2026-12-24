@@ -23,6 +23,8 @@ pub enum Own {
     Btw(String),
     /// Choose an agent to watch.
     Agents,
+    /// End one of the agents, and not the turn.
+    Stop,
     /// Choose a field of the status line.
     Status,
     /// Show thoughts or not, or the other way round.
@@ -62,6 +64,7 @@ const HELP: &[(&str, &str)] = &[
         "/agents",
         "watch one of the agents, or go back to the main one",
     ),
+    ("/stop", "stop only the agent that you watch, or choose one"),
     ("/status", "show all of the status line, and use it"),
     (
         "/copy [code]",
@@ -138,6 +141,7 @@ pub fn parse(prompt: &str) -> Option<Result<Own, String>> {
         "new" => alone(Own::New),
         "options" => alone(Own::Options),
         "agents" => alone(Own::Agents),
+        "stop" => alone(Own::Stop),
         "status" => alone(Own::Status),
         "restart" => alone(Own::Restart),
         "mode" => Ok(Own::Option("mode", text)),

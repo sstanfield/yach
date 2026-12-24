@@ -569,6 +569,7 @@ mod tests {
             cancel: &cancel,
             place: &p.place,
             live: &live,
+            is_called: &|| false,
         };
         let start = Instant::now();
         let output = tool("shell").run(&args, &intent, &job).unwrap();
@@ -609,6 +610,7 @@ mod tests {
             cancel: &cancel,
             place: &p.place,
             live: &live,
+            is_called: &|| false,
         };
         let start = Instant::now();
         let output = tool("shell").run(&args, &intent, &job).unwrap();

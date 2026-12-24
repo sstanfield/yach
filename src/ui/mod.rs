@@ -437,7 +437,17 @@ impl Ui {
             };
             let end = tool.ended.unwrap_or(now);
             let time = tool.started.map(|start| since(start, end));
-            let does = format!("{turning}{does}{}", time.unwrap_or_default());
+            let mut does = format!("{turning}{does}{}", time.unwrap_or_default());
+            if let Some(quiet) = tool.quiet(now) {
+                let quiet = numbers::duration(quiet, false);
+                does.push_str(&format!(", nothing new for {quiet}"));
+            }
+            if tool.ended.is_none()
+                && tool.kind == Some(ToolKind::Agent)
+                && state.features.stop_helper
+            {
+                does.push_str("  /stop: end it");
+            }
             (tool.title.as_str(), does, ["main", "back to main"])
         };
         let width = self.size.0;

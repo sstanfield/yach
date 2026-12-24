@@ -60,6 +60,8 @@ pub enum Command {
     Close { session: SessionId },
     /// Stop the turn. Open permission requests are cancelled.
     Cancel { session: SessionId },
+    /// End this agent that works for the session, and nothing else.
+    StopHelper { session: SessionId, tool: ToolId },
     AnswerPermission {
         request: PermissionId,
         answer: PermissionAnswer,
@@ -216,6 +218,8 @@ pub struct Features {
     pub side: bool,
     /// It takes `Run`.
     pub run: bool,
+    /// It takes `StopHelper`.
+    pub stop_helper: bool,
     /// Its `Tokens` are those of all requests of a turn, not only of the last one.
     pub all_tokens: bool,
 }

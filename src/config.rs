@@ -183,6 +183,8 @@ pub struct Config {
     pub helpers: BTreeMap<String, Helper>,
     /// The helper for a task that names none.
     pub helper: Option<String>,
+    /// The most requests of a helper for one task.
+    pub helper_steps: Option<usize>,
     /// Modes with a model or an effort of their own.
     pub modes: BTreeMap<String, ModeModel>,
     /// A plan is built without a question, if there is a mode for it.
@@ -223,6 +225,7 @@ impl Default for Config {
             model: None,
             helpers: BTreeMap::new(),
             helper: None,
+            helper_steps: None,
             modes: BTreeMap::new(),
             hands_over: false,
             mode: None,
@@ -311,6 +314,10 @@ impl Config {
                 "helper" => {
                     let name = value.text().ok_or_else(|| wrong("a name of \"helpers\""))?;
                     config.helper = Some(name.into());
+                }
+                "helper_steps" => {
+                    let steps = value.count().and_then(|n| usize::try_from(n).ok());
+                    config.helper_steps = Some(steps.ok_or_else(|| wrong("a number above 0"))?);
                 }
                 "handover" => {
                     config.hands_over = match value.text() {
@@ -509,7 +516,7 @@ const HELPER_KEYS: [&str; 4] = ["description", "effort", "model", "pick"];
 
 const MODE_KEYS: [&str; 3] = ["effort", "model", "then"];
 
-const KEYS: [&str; 21] = [
+const KEYS: [&str; 22] = [
     "agent",
     "agents",
     "auto",
@@ -517,6 +524,7 @@ const KEYS: [&str; 21] = [
     "effort",
     "handover",
     "helper",
+    "helper_steps",
     "helpers",
     "mcpServers",
     "mode",
@@ -1486,6 +1494,7 @@ write: [/a]
             ),
             ("modes: {edit: {then: auto}}", "only the mode \"plan\""),
             ("handover: yes", "\"handover\" must be ask or auto"),
+            ("helper_steps: 0", "a number above 0"),
             ("modes: {plan: {pick: a}}", "\"pick\" is not known"),
         ] {
             let error = parse(text).unwrap_err();

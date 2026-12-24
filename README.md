@@ -141,6 +141,7 @@ helpers, tools of your own, MCP servers and skills, and
 | `/btw question` | Ask something on the side while the agent works. Esc closes it. |
 | `!command` | Run a command yourself, without a question or a sandbox. The agent reads its output with your next prompt. |
 | `/agents` | Watch a subagent |
+| `/stop` | Stop only one subagent |
 | `/sessions` | Go back to an old session |
 
 A prompt that you send while the agent works is read at its next step. The fields of the status

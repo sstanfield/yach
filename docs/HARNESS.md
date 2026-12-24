@@ -190,8 +190,8 @@ Rules:
   when it ends. `process.rs` does this for a whole session already.
 - `edits` is a list, but one edit without a list is accepted too.
 
-**Without the shell.** `shell: off` in the configuration, or `/shell off` for a session, takes the tools `shell` and `job`
-away. The model is told, and the request does not have the tool any more. What is left are tools whose paths yach checks, and what the user has configured: commands and MCP
+**Without the shell.** `shell: off` in the configuration, or `/shell off` for a session, takes the tool `shell`
+away. `job` stays: helpers need it, and it only reaches commands that were allowed before. The model is told, and the request does not have the tool any more. What is left are tools whose paths yach checks, and what the user has configured: commands and MCP
 servers. So this gives some safety on a system without a sandbox.
 It is a command and no setting in the status line, since the interface has no field for it (H1).
 A session that is opened again still has it off. The list of tools is at the start of a request,
@@ -248,8 +248,7 @@ All of it is built. This was the order, by what they give for the work, by my ju
   that runs.
 - `job` gives only what is new, with the limits of `shell`. When one ends the model gets a note with
   the next request, once. Nothing starts a turn by itself.
-- `/jobs` lists them for the user, `/jobs stop NUMBER` stops one. With `/shell off` the tool `job`
-  goes too, and what runs goes on.
+- `/jobs` lists them for the user, `/jobs stop NUMBER` stops one. With `/shell off` what runs goes on, and `job` stays.
 - After `--resume` the model is told that they are gone, and numbers are not used again.
 - One keeps the sandbox that it was started with, also after `/sandbox`.
 
@@ -278,8 +277,24 @@ All of it is built. This was the order, by what they give for the work, by my ju
   meanwhile. The results are in the order of the calls in the request, since some servers do not
   look at the ids.
 - **With `background` the model goes on over several steps.** The answer comes as a message with the
-  next request. If the model has nothing else to do the turn waits for all of them, and goes on. A
+  next request. If the model has nothing else to do the turn waits for the first answer, and goes on. A
   prompt of the user does not wait.
+- **The model can wait without a request.** A helper has a number, and `job` waits for it. Without that a model
+  asked the server again and again only to pass the time, held the lost answer for likely, and started the same
+  review twice (a real session, 2026-12-24).
+- **What takes long is not stuck.** `wait` ends when the helper ends, when another one has its answer, when the
+  user writes, or when nothing came from the server of the helper for 3 minutes and the time of the call is over.
+  A sign of life is anything that the server sends, also a comment that only keeps the connection open. Waiting
+  for a place with a busy server is no silence. After 10 minutes without anything the request counts as failed and
+  is tried again, as for the main model.
+- **Who waits for a helper at its call is called too**: then the call ends with "goes on in the background". Not
+  if the helper needs the server of the model and that does one thing at a time.
+- **No task twice.** While a helper works the same task, word by word, is refused. If three of four words of the
+  shorter one are in the other (from 20 words on, for the same helper) it is refused once: the model may have
+  forgotten the first, and if not it calls again. Not within one answer, where similar tasks for
+  different files are on purpose.
+- **One can be stopped alone**, by the model with `job`, by the user with `/stop`. The model reads who it was. This is
+  a command of the interface (`StopHelper`), since commands of the harness wait for the end of the turn.
 - **The limit is `parallel`** of the helper's model, 4 without it. All helpers of the session on the
   same server count, also those of another entry: the server is the bottleneck. With 1 the model
   waits for a helper on its own server, also if it wanted to go on.
@@ -289,7 +304,7 @@ All of it is built. This was the order, by what they give for the work, by my ju
   call as the output of the tool while it works, and can watch all of it (design, section 6). That
   is not saved. Its tokens count for the turn.
 - What it has read does not count as read for `edit` and `write`: the model has not seen it (H7).
-- It ends after 40 steps, when it repeats itself, when its context is full and the old results are
+- It ends after 200 steps (`helper_steps`), when it repeats itself, when its context is full and the old results are
   gone already, on cancel, and with the time of the turn. A helper that fails is a failed call, and
   the turn goes on. At most 16 are in the background.
 

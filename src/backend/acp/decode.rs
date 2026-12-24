@@ -68,6 +68,7 @@ pub fn features(result: &Value) -> Features {
         load_session: capabilities.get("loadSession") == Some(&Value::Bool(true)),
         list_sessions: list.is_some_and(Value::is_object),
         steer: steering(result).is_some(),
+        stop_helper: false,
         // ACP has nothing for it.
         side: false,
         run: false,

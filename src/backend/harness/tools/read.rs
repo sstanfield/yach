@@ -483,6 +483,7 @@ mod tests {
             cancel: &cancel,
             place: &p.place,
             live: &|_| {},
+            is_called: &|| false,
         };
         assert!(
             tool("read")

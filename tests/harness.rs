@@ -918,7 +918,7 @@ fn without_the_shell() {
     assert_eq!(
         offered(&bodies[0]),
         [
-            "read", "write", "edit", "grep", "find", "plan", "ask", "agent"
+            "read", "write", "edit", "grep", "find", "plan", "ask", "agent", "job"
         ]
     );
     let last = messages(&bodies[0]).pop().unwrap();
@@ -2648,7 +2648,8 @@ fn commands_in_the_background() {
     assert!(shown(&mut agent, "/jobs stop 3").contains("Stopped job 3: exec sleep 300"));
     work(&mut agent, "no");
     let names = offered(&server.bodies().pop().unwrap());
-    assert!(!names.iter().any(|name| name == "job" || name == "shell"));
+    // That is for helpers too, and can only reach what was allowed.
+    assert!(!names.iter().any(|name| name == "shell") && names.iter().any(|name| name == "job"));
 }
 
 /// A model that can see gets an image after the results of all calls, also when the session
@@ -3023,7 +3024,9 @@ fn a_helper_that_fails() {
                 false => vec![helper("Look.")],
             }
         });
-        let mut agent = project.agent(server.settings());
+        let mut settings = server.settings();
+        settings.helper_steps = 40;
+        let mut agent = project.agent(settings);
         let (_, reason) = work(&mut agent, "yes");
         assert_eq!(reason, StopReason::Done);
         let results = results(&server);
@@ -3262,6 +3265,250 @@ fn helpers_in_the_background() {
         last.contains("yach was started again before it was done"),
         "{last}"
     );
+}
+
+fn own(server: &ModelServer) -> Vec<String> {
+    let mut bodies = server.bodies();
+    bodies.retain(|body| !is_helper(body));
+    bodies
+}
+
+fn wait_for(id: u32) -> Say {
+    Say::call("job", &json!({"id": id, "action": "wait"}).to_string())
+}
+
+/// What went wrong in a review: the model had no way to wait, thought that the answer was
+/// lost and started a second one. Now it waits with one call, and the answer is there.
+#[test]
+fn the_model_waits_for_a_helper() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a.txt"), "x\n").unwrap();
+    let next = AtomicUsize::new(0);
+    let server = ModelServer::start(move |request| {
+        let body = request.to_string();
+        if is_helper(&body) {
+            return match body.contains("tool_call_id") {
+                false => vec![read("a.txt")],
+                true => {
+                    std::thread::sleep(Duration::from_millis(700));
+                    vec![Say::Text("THE VERDICT")]
+                }
+            };
+        }
+        match next.fetch_add(1, Ordering::SeqCst) {
+            0 => vec![in_background("Verify it.")],
+            1 => {
+                std::thread::sleep(Duration::from_millis(300));
+                vec![job(1, "read"), wait_for(1), wait_for(9)]
+            }
+            _ => vec![Say::Text("end")],
+        }
+    });
+    let mut settings = server.settings();
+    // Also without the shell.
+    settings.shell = false;
+    let mut agent = project.agent(settings);
+    let (events, reason) = work(&mut agent, "yes");
+    assert_eq!(reason, StopReason::Done);
+    let told = results(&server);
+    assert!(told[0].starts_with("The helper has started as job 1."));
+    assert!(
+        told[1].starts_with("[it still works, step 2, last call: read a.txt."),
+        "{told:?}"
+    );
+    assert!(told[2].contains("its answer follows"), "{told:?}");
+    assert_eq!(told[3], "There is no job 9, only: 1.");
+    let bodies = own(&server);
+    assert_eq!(bodies.len(), 3, "no request only to look");
+    let said = messages(&bodies[2]);
+    let last = said.last().unwrap()["content"].as_str().unwrap();
+    assert!(last.ends_with("Verify it.]\nTHE VERDICT"), "{last}");
+    assert!(format!("{events:?}").contains("Wait for job 1: Verify it."));
+}
+
+/// The same task in other words does not start while the first one works, unless the model
+/// insists. Similar ones in one answer are on purpose.
+#[test]
+fn the_same_task_twice() {
+    let project = Project::new();
+    let long = |what: &str, end: &str| {
+        format!(
+            "Verify each finding of {what}: read the file that it names, look at the lines, and \
+             say whether it is right, wrong or only partly so, with a reason and a fix.{end}"
+        )
+    };
+    let next = AtomicUsize::new(0);
+    let server = ModelServer::start(move |request| {
+        if is_helper(&request.to_string()) {
+            return vec![Say::Text("I look"), Say::Hang];
+        }
+        let again = in_background(&long("the report", " Change nothing."));
+        match next.fetch_add(1, Ordering::SeqCst) {
+            0 => ["one", "two"]
+                .map(|what| in_background(&long(what, "")))
+                .into(),
+            1 | 2 => vec![again],
+            _ => vec![Say::Hang],
+        }
+    });
+    let mut agent = project.agent(server.settings());
+    agent.prompt("go").unwrap();
+    let start = Instant::now();
+    while own(&server).len() < 4 && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    agent.cancel();
+    agent.wait_for(is_idle);
+    // Not the last one of all, which can be that of a helper.
+    let last = messages(&own(&server)[3]);
+    let told = last.iter().filter(|m| m["role"] == "tool");
+    let told: Vec<_> = told.map(|m| m["content"].as_str().unwrap()).collect();
+    assert!(
+        told[1].starts_with("The helper has started as job 2"),
+        "{told:?}"
+    );
+    assert!(
+        told[2].starts_with("Not started: helper job 1 seems to work on the same"),
+        "{told:?}"
+    );
+    assert!(
+        told[3].starts_with("The helper has started as job 3"),
+        "{told:?}"
+    );
+}
+
+/// The first answer does not wait for the others: not at the end, not while the model waits
+/// for another helper, and not while it waits for a command.
+#[test]
+fn answers_come_when_they_are_there() {
+    let project = Project::new();
+    let command = json!({"command": "sleep 60", "background": true}).to_string();
+    type Script = Vec<Vec<Say>>;
+    let slow = || in_background("slow");
+    let scripts: [Script; 4] = [
+        vec![
+            vec![slow(), in_background("fast")],
+            vec![Say::Text("I wait")],
+        ],
+        vec![vec![slow(), in_background("fast")], vec![wait_for(1)]],
+        vec![vec![in_background("fast")], vec![helper("slow")]],
+        vec![
+            vec![in_background("fast"), Say::call("shell", &command)],
+            vec![wait_for(2)],
+        ],
+    ];
+    for (at, script) in scripts.into_iter().enumerate() {
+        let script = Mutex::new(script);
+        let server = ModelServer::start(move |request| {
+            let body = request.to_string();
+            if is_helper(&body) {
+                std::thread::sleep(Duration::from_millis(500));
+                return match body.contains("slow") {
+                    true => vec![Say::Hang],
+                    false => vec![Say::Text("QUICK")],
+                };
+            }
+            let mut script = script.lock().unwrap();
+            match script.is_empty() {
+                true => vec![Say::Text("I have it"), Say::Hang],
+                false => script.remove(0),
+            }
+        });
+        let mut agent = project.agent(server.settings());
+        set_mode(&mut agent, "auto");
+        agent.prompt("go").unwrap();
+        let start = Instant::now();
+        agent.wait_for(|event| format!("{event:?}").contains("I have it"));
+        assert!(start.elapsed() < Duration::from_secs(5), "{at}");
+        let last = own(&server).pop().unwrap();
+        check_history(&last);
+        assert!(last.contains("QUICK"), "{at}");
+        if at == 2 {
+            assert!(last.contains("now goes on in the background"), "{last}");
+        }
+        agent.cancel();
+        agent.wait_for(is_idle);
+    }
+}
+
+/// The user stops one, the model another one, and the third goes on.
+#[test]
+fn only_one_helper_is_stopped() {
+    let project = Project::new();
+    let next = AtomicUsize::new(0);
+    let server = ModelServer::start(move |request| {
+        let body = request.to_string();
+        if is_helper(&body) {
+            return match body.contains("good") {
+                true => {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    vec![Say::Text("DONE WELL")]
+                }
+                false => vec![Say::Text("I look"), Say::Hang],
+            };
+        }
+        match next.fetch_add(1, Ordering::SeqCst) {
+            0 => ["bad", "worse", "good"].map(in_background).into(),
+            1 => vec![job(2, "stop")],
+            _ => vec![Say::Text("I wait")],
+        }
+    });
+    let mut agent = project.agent(server.settings());
+    agent.prompt("go").unwrap();
+    let is_bad = |event: &AgentEvent| {
+        matches!(event, AgentEvent::Tool { patch, .. }
+            if patch.title.as_deref() == Some("Helper: bad"))
+    };
+    let events = agent.wait_for(is_bad);
+    let Some(AgentEvent::Tool { id, .. }) = events.iter().find(|event| is_bad(event)) else {
+        panic!("{events:?}");
+    };
+    let tool = id.clone();
+    agent.wait_for(|event| format!("{event:?}").contains("You have stopped it"));
+    let session = agent.session.clone();
+    let stop = Command::StopHelper { session, tool };
+    agent.submit(stop.clone());
+    let events = agent.wait_for(is_idle);
+    let is_done = |event: &AgentEvent| {
+        matches!(
+            event,
+            AgentEvent::Turn {
+                state: TurnState::Idle(StopReason::Done),
+                ..
+            }
+        )
+    };
+    assert!(events.iter().any(is_done), "{events:?}");
+    let last = own(&server).pop().unwrap();
+    for part in [
+        "The user has stopped it",
+        "You have stopped it",
+        "DONE WELL",
+    ] {
+        assert_eq!(last.matches(part).count(), 1, "{part}: {last}");
+    }
+    // Too late is no error.
+    agent.submit(stop);
+}
+
+/// A long task is no reason to end it: only a configured limit does.
+#[test]
+fn a_helper_with_many_steps() {
+    let project = Project::new();
+    let next = AtomicUsize::new(0);
+    let server = ModelServer::start(move |request| {
+        let body = request.to_string();
+        match is_helper(&body) {
+            true => match next.fetch_add(1, Ordering::Relaxed) {
+                n @ ..60 => vec![read(&format!("{n}.txt"))],
+                _ => vec![Say::Text("all read")],
+            },
+            false if body.contains("tool_call_id") => vec![Say::Text("end")],
+            false => vec![helper("Look.")],
+        }
+    });
+    work(&mut project.agent(server.settings()), "yes");
+    assert_eq!(results(&server), ["all read"]);
 }
 
 /// H3: they belong to the turn. And a word of the user does not wait for them.
@@ -4100,14 +4347,15 @@ fn a_closed_session_ends_its_jobs() {
     }
 }
 
-/// At the fourth time the model is told more than that the helper has started. The user
-/// still sees its answer when the session is loaded.
+/// One task starts only once, also in one answer. The user still sees the answer when the
+/// session is loaded.
 #[test]
 fn answers_of_repeated_helpers() {
     let project = Project::new();
     let next = AtomicUsize::new(0);
     let server = ModelServer::start(move |request| {
         if is_helper(&request.to_string()) {
+            std::thread::sleep(Duration::from_millis(300));
             return vec![Say::Text("found it")];
         }
         match next.fetch_add(1, Ordering::SeqCst) {
@@ -4128,10 +4376,9 @@ fn answers_of_repeated_helpers() {
     });
     let answers: Vec<_> = answers.collect();
     assert_eq!(answers.len(), 4);
-    assert!(
-        answers.iter().all(|a| a.contains("found it")),
-        "{answers:?}"
-    );
+    assert!(answers[0].contains("found it"), "{answers:?}");
+    let refused = |a: &String| a.contains("job 1 works on the same task already");
+    assert!(answers[1..].iter().all(refused), "{answers:?}");
 }
 
 /// What the interface does with the session that it leaves, and with the one that it is in.

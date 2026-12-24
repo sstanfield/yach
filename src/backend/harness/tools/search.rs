@@ -779,6 +779,7 @@ mod tests {
             cancel: &Cancel::default(),
             place,
             live: &|_| {},
+            is_called: &|| false,
         };
         match name {
             "grep" => grep(program, args, &intent.path, &job),
@@ -914,6 +915,7 @@ mod tests {
             cancel: &Cancel::default(),
             place: &p.place,
             live: &|_| {},
+            is_called: &|| false,
         };
         let cwd = &p.place.cwd;
         let args = json!({"pattern": "in target"});
@@ -1081,6 +1083,7 @@ mod tests {
             cancel: &Cancel::default(),
             place: &p.place,
             live: &|_| {},
+            is_called: &|| false,
         };
         assert!(Program::without_rg(&p.place.cwd, &job).is_ok());
         for program in programs() {
@@ -1100,6 +1103,7 @@ mod tests {
             cancel: &cancel,
             place: &p.place,
             live: &|_| {},
+            is_called: &|| false,
         };
         let start = Instant::now();
         // A pipe that nobody writes to.

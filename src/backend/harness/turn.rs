@@ -283,7 +283,7 @@ impl Turns {
         let everything = self.tools.everything();
         let mut tools = HashMap::new();
         let mut plans = HashMap::new();
-        // Of jobs: the calls, how many were started, and whether the model thinks they run.
+        // Of jobs: the calls, the last number, and whether the model thinks they run.
         let (mut jobs, mut started, mut runs) = (HashSet::new(), 0, false);
         // Helpers in the background, by their call: the task, and where they are shown.
         let mut helpers: HashMap<String, (String, ToolId)> = HashMap::new();
@@ -386,6 +386,7 @@ impl Turns {
                     }
                 }
                 Entry::Result { id, text, .. } if text.starts_with(agent::STARTED) => {
+                    started = agent::number_in(&text).unwrap_or(0).max(started);
                     if let (Some(task), Some(tool)) = (tasks.remove(&id), tools.remove(&id)) {
                         helpers.insert(id, (task, tool));
                     }
@@ -397,7 +398,7 @@ impl Turns {
                     }
                     let plan = plans.remove(&id).filter(|_| !failed);
                     if jobs.remove(&id) && !failed {
-                        started += 1;
+                        started = agent::number_in(&text).unwrap_or(0).max(started + 1);
                         runs = true;
                     }
                     if let Some(id) = tools.remove(&id) {
@@ -656,6 +657,7 @@ impl Turns {
             cancel,
             place: &self.place,
             live: &live,
+            is_called: &|| false,
         };
         let (mut text, failed) = match shell::run_for_user(command, &job) {
             Ok(output) => (output.text, output.is_stopped),
@@ -700,6 +702,7 @@ impl Turns {
                 cancel,
                 place: &self.place,
                 live: &|_| {},
+                is_called: &|| false,
             };
             // Of a dependency that was fetched: it is about work on that, not on this.
             let mut text = None;
@@ -1436,6 +1439,7 @@ impl Turns {
         let list = calls.iter().map(|(call, ..)| call.clone()).collect();
         self.record(&entry(reply, list, model), model.thoughts);
         self.publish();
+        self.helpers.round += 1;
         // Helpers work while the other calls run.
         let mut waiting = Vec::new();
         let mut others = Vec::new();
@@ -1446,19 +1450,27 @@ impl Turns {
                 others.push((call, id, known));
                 continue;
             };
+            let is_background = task.is_background;
             let started = self.helper_models(&task, model, cancel).and_then(|all| {
+                // Whether the model can go on while it works.
+                let count = all.len();
+                let may_go_on = that_can_start(model, all.clone(), true).len() == count;
                 let all = that_can_start(model, all, task.is_background);
                 if all.is_empty() {
                     return Ok(None);
                 }
-                let answer = self.start_helper(&id, &call.id, task, (all, model), cancel)?;
-                Ok(Some(answer))
+                let one = self.start_helper(&id, &call.id, task, (all, model), cancel)?;
+                Ok(Some((one, may_go_on)))
             });
             match started {
                 // In its turn, the model waits for it.
                 Ok(None) => others.push((call, id, known)),
-                Ok(Some(Some(answer))) => waiting.push((call, id, answer)),
-                Ok(Some(None)) => self.result(call, agent::STARTED.into(), false, last),
+                Ok(Some((one, _))) if is_background => {
+                    let text = agent::started(one.work.id);
+                    self.helpers.keep(one);
+                    self.result(call, text, false, last);
+                }
+                Ok(Some((one, may_go_on))) => waiting.push((call, one, may_go_on)),
                 Err(ToolError(why)) => {
                     self.ended(&id, why.clone(), true);
                     self.result(call, why, true, last);
@@ -1504,8 +1516,15 @@ impl Turns {
             }
             self.result(call, text, failed, last);
         }
-        for (call, id, answer) in waiting {
-            let (failed, mut text) = self.helped(&id, &answer);
+        for (call, one, may_go_on) in waiting {
+            let (failed, mut text) = match self.helped_or_called(one, may_go_on) {
+                Ok(said) => said,
+                Err(one) => {
+                    let text = agent::goes_on(one.work.id);
+                    self.helpers.keep(one);
+                    (false, text)
+                }
+            };
             let all = used + self.waiting();
             tools::limit(&mut text, room.next_result(all).unwrap_or(room.least()));
             used += text.len();
@@ -1661,10 +1680,8 @@ impl Turns {
             });
             let task = task.ok_or_else(|| ToolError("The task is empty.".into()))?;
             let own = self.helper_models(&task, model, cancel)?;
-            let Some(answer) = self.start_helper(id, "", task, (own, model), cancel)? else {
-                return Err(ToolError("There is no helper.".into()));
-            };
-            return match self.helped(id, &answer) {
+            let one = self.start_helper(id, "", task, (own, model), cancel)?;
+            return match self.helped(&one) {
                 (false, text) => Ok(Output::text(text)),
                 (true, text) => Err(ToolError(text)),
             };
@@ -1684,6 +1701,7 @@ impl Turns {
             cancel,
             place: &self.place,
             live: &live,
+            is_called: &|| self.session.has_steers(),
         };
         let output = tool.run(&args, &intent, &job)?;
         if FILES.contains(&tool.spec().name.as_str()) {

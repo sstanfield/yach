@@ -120,6 +120,16 @@ pub struct Tool {
     /// `None` when it ran before the session was loaded.
     pub started: Option<Instant>,
     pub ended: Option<Instant>,
+    /// The last time that something came of it, while it works.
+    pub heard: Option<Instant>,
+}
+
+impl Tool {
+    /// How long nothing has come of it, if that is long.
+    pub fn quiet(&self, now: Instant) -> Option<Duration> {
+        let quiet = now.saturating_duration_since(self.heard?);
+        (self.state == ToolState::Running && quiet >= QUIET).then_some(quiet)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +184,9 @@ fn drop_middle(text: &mut String, before: usize) -> usize {
     text.replace_range(head..tail, &note);
     gone
 }
+
+/// So long nothing may come of a tool before the user is told.
+const QUIET: Duration = Duration::from_secs(60);
 
 /// So many conversations of helpers are kept. Of others there is the answer.
 const MOST_APART: usize = 50;
@@ -394,6 +407,23 @@ impl State {
     pub fn helpers(&self) -> impl Iterator<Item = (usize, &Tool)> {
         let is_one =
             |tool: &Tool| tool.kind == Some(ToolKind::Agent) && tool.state == ToolState::Running;
+        self.active_tools().filter(move |(_, tool)| is_one(tool))
+    }
+
+    /// End the agent of this block, if it works.
+    pub fn stop_helper(&self, block: usize) -> Option<Command> {
+        let mut active = self.active_helpers();
+        active.find(|(at, _)| *at == block)?;
+        let (tool, _) = self.tools.iter().find(|(_, at)| **at == block)?;
+        Some(Command::StopHelper {
+            session: self.session.clone()?,
+            tool: tool.clone(),
+        })
+    }
+
+    /// Those that work or wait.
+    pub fn active_helpers(&self) -> impl Iterator<Item = (usize, &Tool)> {
+        let is_one = |tool: &Tool| tool.kind == Some(ToolKind::Agent);
         self.active_tools().filter(move |(_, tool)| is_one(tool))
     }
 
@@ -921,6 +951,10 @@ impl State {
                     if let Some(helper) = self.apart.get_mut(&at) {
                         helper.record(*event, now);
                     }
+                    if let Some(Kind::Tool(tool)) = self.blocks.get_mut(at).map(|b| &mut b.kind) {
+                        // Also thoughts, which the tool does not show.
+                        tool.heard = Some(now);
+                    }
                 }
             }
             AgentEvent::Title { title, .. } => self.title = title,
@@ -1119,6 +1153,7 @@ impl State {
                     locations: Vec::new(),
                     started: (!self.replay).then_some(now),
                     ended: None,
+                    heard: None,
                 };
                 if let Some(turn) = &mut self.turn {
                     turn.tools += 1;
@@ -1175,6 +1210,7 @@ impl State {
         if matches!(state, ToolState::Completed | ToolState::Failed) {
             tool.ended = tool.ended.or(Some(now));
         }
+        tool.heard = tool.started.is_some().then_some(now);
         if tool.state == ToolState::Pending && state == ToolState::Running {
             // It may have waited for an answer of the user.
             tool.started = tool.started.map(|_| now);
@@ -1295,6 +1331,7 @@ mod tests {
             load_session: true,
             list_sessions: true,
             steer: true,
+            stop_helper: true,
             side: true,
             run: true,
             all_tokens: false,

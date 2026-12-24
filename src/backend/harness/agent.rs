@@ -1,9 +1,9 @@
 //! A helper for the model: it searches with a context of its own, and only its answer comes
 //! back. What it has read does not fill the conversation.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +17,7 @@ use super::model::chat::Reply;
 use super::permission::{Decision, Rules};
 use super::session::{Call, Entry};
 use super::tools::agent::{self as tool, Pick, Task, short};
+use super::tools::work::Work;
 use super::tools::{self, Cancel, Job, Known, Output, Place, TICK, ToolError, Tools};
 use super::turn::{self, Turns};
 use crate::model::{AgentEvent, Role, Tokens, ToolContent, ToolId, ToolPatch, ToolStatus};
@@ -25,8 +26,6 @@ const INSTRUCTIONS: &str = include_str!("agent.md");
 
 /// It can only look: nobody sees each of its steps.
 pub const TOOLS: [&str; 3] = ["read", "grep", "find"];
-
-const MAX_STEPS: usize = 40;
 
 const LAST_STEP: &str = "[yach: this is your last step. Call no tool, answer with what you know, \
                          and say what is missing.]";
@@ -46,18 +45,24 @@ pub struct Helpers {
     turns: HashMap<String, usize>,
     /// Those in the background.
     running: Vec<Running>,
+    /// Counts the answers of the model.
+    pub round: usize,
+    /// Tasks that did not start because they look like another one. The second time they do.
+    doubted: HashSet<String>,
     /// Ends all of this turn.
     cancel: Option<Cancel>,
     /// What they have used, until it is counted for the turn.
     pub tokens: Tokens,
 }
 
-struct Running {
+/// One that has started.
+pub struct Running {
     /// The id of the call.
     call: String,
     task: String,
     tool: ToolId,
     answer: Receiver<Answer>,
+    pub work: Arc<Work>,
 }
 
 /// What a helper has to say, and whether that is only why it could not.
@@ -70,8 +75,14 @@ pub struct Answer {
 impl Helpers {
     /// What those in the background do, a line for each.
     pub fn tasks(&self) -> String {
-        let lines = self.running.iter().map(|one| format!("- {}", one.task));
-        lines.collect::<Vec<_>>().join("\n")
+        let line = |one: &Running| format!("- job {}: {}", one.work.id, one.task);
+        self.running.iter().map(line).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The model does not wait for it any more. The answer comes later.
+    pub fn keep(&mut self, one: Running) {
+        one.work.goes_to_background();
+        self.running.push(one);
     }
 
     fn server_of(&mut self, model: &Model) -> Arc<Server> {
@@ -234,7 +245,19 @@ impl Turns {
         }
     }
 
-    /// Start one. If the model does not want to wait there is no answer here, it comes later.
+    /// Whether another one does this already. The error is for the model.
+    fn is_new(&mut self, task: &Task) -> Result<(), ToolError> {
+        let same = self.place.jobs.same(task, self.helpers.round);
+        let Some((id, is_sure)) = same else {
+            return Ok(());
+        };
+        if !is_sure && !self.helpers.doubted.insert(task.text.clone()) {
+            return Ok(());
+        }
+        Err(ToolError(tool::is_done_already(id, is_sure)))
+    }
+
+    /// Start one. Nobody waits for it here.
     pub fn start_helper(
         &mut self,
         tool: &ToolId,
@@ -242,7 +265,7 @@ impl Turns {
         task: Task,
         (models, model): (Vec<Model>, &Model),
         cancel: &Cancel,
-    ) -> Result<Option<Receiver<Answer>>, ToolError> {
+    ) -> Result<Running, ToolError> {
         if cancel.is_cancelled() {
             return Err(ToolError(STOPPED.into()));
         }
@@ -250,6 +273,7 @@ impl Turns {
             let text = format!("Not started: {MOST} helpers have not ended yet.");
             return Err(ToolError(text));
         }
+        self.is_new(&task)?;
         // The answer has to fit for the one who asked.
         let most = room(model).result();
         let own = self.helpers.server_of(model);
@@ -276,8 +300,14 @@ impl Turns {
         }
         let has_choice = models.len() > 1;
         let whole = self.helpers.cancel.get_or_insert_with(|| cancel.part());
+        let own_cancel = whole.part();
+        let work = self
+            .place
+            .jobs
+            .begin(&task, self.helpers.round, own_cancel.clone());
+        self.session.add_helper(tool, &work);
         let helper = Helper {
-            client: self.client.apart(tool.clone(), false),
+            client: self.client.apart(tool.clone(), &work),
             place: self.place.apart(),
             tools: self.tools.only(&TOOLS),
             rules: self.rules.clone(),
@@ -286,30 +316,52 @@ impl Turns {
             has_choice,
             pool: Pool { models, pick },
             until: self.until,
-            cancel: whole.clone(),
+            cancel: own_cancel,
+            work: Arc::clone(&work),
             tokens: Tokens::default(),
         };
         let (sender, answer) = mpsc::channel();
         let (id, text) = (tool.clone(), task.text.clone());
+        let end = End(Arc::clone(&work));
         thread::spawn(move || {
+            // After the answer is there, and also after a panic.
+            let _end = end;
             let _ = sender.send(helper.work(&id, &text, most));
         });
-        if !task.is_background {
-            return Ok(Some(answer));
-        }
-        self.helpers.running.push(Running {
+        Ok(Running {
             call: call.into(),
             task: short(&task.text),
             tool: tool.clone(),
             answer,
-        });
-        Ok(None)
+            work,
+        })
+    }
+
+    /// Wait for one that the model waits for. It gets it back if the model should go on
+    /// before that: the user has said something, or another helper has its answer.
+    pub fn helped_or_called(
+        &mut self,
+        one: Running,
+        may_go_on: bool,
+    ) -> Result<(bool, String), Running> {
+        if !may_go_on {
+            return Ok(self.helped(&one));
+        }
+        loop {
+            match one.answer.recv_timeout(TICK) {
+                Err(RecvTimeoutError::Timeout) => {}
+                answer => return Ok(self.said(&one.tool, answer.ok())),
+            }
+            if self.session.has_steers() || self.place.jobs.has_answers() {
+                return Err(one);
+            }
+        }
     }
 
     /// Wait for an answer. Whether it failed, and the text.
-    pub fn helped(&mut self, tool: &ToolId, answer: &Receiver<Answer>) -> (bool, String) {
+    pub fn helped(&mut self, one: &Running) -> (bool, String) {
         // It looks at the cancel itself, so this does not take long then.
-        self.said(tool, answer.recv().ok())
+        self.said(&one.tool, one.answer.recv().ok())
     }
 
     fn said(&mut self, tool: &ToolId, answer: Option<Answer>) -> (bool, String) {
@@ -334,6 +386,7 @@ impl Turns {
                 answer => answer.ok(),
             };
             let (failed, text) = self.said(&one.tool, answer);
+            one.work.is_told();
             self.pending.push(Entry::Helper {
                 id: one.call,
                 task: one.task,
@@ -343,13 +396,14 @@ impl Turns {
         }
     }
 
-    /// The model has nothing else to do. Whether it has something new to read now: the
-    /// answers of all, or words of the user.
+    /// The model has nothing else to do. Whether it has something new to read now: an answer,
+    /// or words of the user.
     pub fn wait_for_helpers(&mut self, cancel: &Cancel) -> bool {
         if self.helpers.running.is_empty() {
             return false;
         }
-        while !self.helpers.running.is_empty() && !self.session.has_steers() {
+        let all = self.helpers.running.len();
+        while self.helpers.running.len() == all && !self.session.has_steers() {
             if cancel.is_cancelled() {
                 return false;
             }
@@ -370,6 +424,16 @@ impl Turns {
             self.collect();
             thread::sleep(TICK / 5);
         }
+        self.helpers.doubted.clear();
+    }
+}
+
+/// Says that a helper has ended, however that was.
+struct End(Arc<Work>);
+
+impl Drop for End {
+    fn drop(&mut self) {
+        self.0.end();
     }
 }
 
@@ -409,12 +473,18 @@ struct Helper {
     pool: Pool,
     until: Option<Instant>,
     cancel: Cancel,
+    /// What others see of it.
+    work: Arc<Work>,
     tokens: Tokens,
 }
 
 impl Helper {
     fn work(mut self, id: &ToolId, task: &str, most: usize) -> Answer {
         let result = self.search(id, task);
+        let result = match (result, self.work.stopped()) {
+            (Err(_), Some(why)) => Err(ToolError(why.into())),
+            (result, _) => result,
+        };
         let (failed, mut text) = match result {
             Ok(text) => (false, text),
             Err(ToolError(text)) => {
@@ -434,8 +504,10 @@ impl Helper {
 
     /// Wait for a place with one of the models that are left, and take it.
     fn next_model(&mut self, id: &ToolId, task: &str) -> Result<(Model, Slot), ToolError> {
+        self.work.has_place(false);
         let taken = self.pool.take(&self.cancel);
         let (model, slot) = taken.ok_or_else(|| ToolError(STOPPED.into()))?;
+        self.work.has_place(true);
         let title = |model| tool::title(self.name.as_deref(), Some(model), task);
         self.client.tool_event(
             id,
@@ -479,11 +551,13 @@ impl Helper {
         context.add(&Entry::Prompt(task.into()), true);
         self.client.tell(Role::User, task.into());
         let mut last = VecDeque::new();
-        for step in 1..=MAX_STEPS {
+        let most = self.client.common.helper_steps;
+        for step in 1..=most {
+            self.work.step(step);
             if self.until.is_some_and(|until| Instant::now() >= until) {
                 return Err(no_answer("the time for this turn is over"));
             }
-            if step == MAX_STEPS {
+            if step == most {
                 context.add(&Entry::Note(LAST_STEP.into()), true);
             }
             let room = room(&model);
@@ -584,7 +658,9 @@ impl Helper {
                 return Err(no_answer("it repeats the same call"));
             }
         }
-        Err(no_answer("it did not come to an end"))
+        Err(no_answer(&format!(
+            "it did not come to an end in {most} steps"
+        )))
     }
 
     /// A call, for the user who watches.
@@ -608,7 +684,9 @@ impl Helper {
             return Err(ToolError(text.into()));
         }
         // The user sees what it does.
-        let line = format!("{} {}\n", tool.spec().name, intent.title);
+        let call = format!("{} {}", tool.spec().name, intent.title);
+        let line = format!("{call}\n");
+        self.work.calls(call);
         let patch = ToolPatch {
             live_output: Some(line),
             ..ToolPatch::default()
@@ -618,6 +696,7 @@ impl Helper {
             cancel: &self.cancel,
             place: &self.place,
             live: &|_| {},
+            is_called: &|| false,
         };
         tool.run(&args, &intent, &job)
     }

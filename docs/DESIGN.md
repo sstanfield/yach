@@ -483,7 +483,8 @@ the transcript, choosing `main` goes back.
   bar. While a question waits Esc belongs to it, and the question has its usual place.
 - Folding, scrolling, browsing, selecting and `/find` work on what is shown. The main view keeps its
   place meanwhile. `/copy` and `/save` are always about the main one.
-- A prompt goes to the main agent, and the view with it. Nobody can talk to a helper.
+- A prompt goes to the main agent, and the view with it. Nobody can talk to a helper. `/stop` ends it, the bar says so.
+- If nothing came of one for a minute, not even a thought, the bar and the list say for how long. Nothing ends because of it.
 - For an agent this is its own conversation: its task, thoughts, calls with results and answer. For
   another tool, or an agent that reports nothing of it, it is the tool with its output.
 - In the model it is another `State`, fed by the event `Helper`, so the same code draws it. It is
@@ -570,6 +571,7 @@ with `i` or `n`, for insert and normal mode.
 | `/options` | Change any setting the agent has |
 | `/btw [question]` | Ask something on the side, see above. Without a question it opens the place for one. It may have several lines. |
 | `/agents` | Lists the agents of this session, to watch one |
+| `/stop` | Ends the agent that is watched, or one from a list, if the main agent can do that (`StopHelper`). The turn goes on. |
 | `/status` | What can be clicked in the status line, as a list with whole values. Choosing one does what a click does. |
 | `/copy [code]` | Copy the last answer, or the last code block |
 | `/save [file]` | Write the whole transcript as Markdown, unfolded, with mode 0600. Asks before it overwrites a file. |

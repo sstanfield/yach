@@ -8,6 +8,7 @@ use super::Common;
 use super::model::Model;
 use super::model::chat::{self, Delta, Fault, Parser, Reply};
 use super::model::http::{self, Piece};
+use super::tools::work::Work;
 use super::tools::{Cancel, TICK};
 use crate::backend::Way;
 use crate::model::{
@@ -56,21 +57,24 @@ pub struct Client {
     pub aside: Option<ToolId>,
     /// The tool is a helper: the user can also watch all it does.
     pub is_helper: bool,
+    /// Where others see that it is alive, for a helper.
+    pub work: Option<Arc<Work>>,
     /// What the user has seen of an answer that was cancelled.
     pub partial: Option<String>,
 }
 
 impl Client {
     /// Another one, for a helper that is shown in this tool.
-    pub fn apart(&self, aside: ToolId, has_worked: bool) -> Self {
+    pub fn apart(&self, aside: ToolId, work: &Arc<Work>) -> Self {
         Self {
             id: self.id.clone(),
             common: Arc::clone(&self.common),
             events: self.events.clone(),
             next_message: 0,
-            has_worked,
+            has_worked: false,
             aside: Some(aside),
             is_helper: true,
+            work: Some(Arc::clone(work)),
             partial: None,
         }
     }
@@ -131,6 +135,9 @@ impl Client {
                 || start.get_or_insert_with(Instant::now).elapsed() + pause > self.common.patience
             {
                 return Err(Failure::Final(why));
+            }
+            if let Some(work) = &self.work {
+                work.tries_again();
             }
             let text = format!("{why}. Trying again in {:.0} s", pause.as_secs_f32().ceil());
             // The user needs to know once.
@@ -203,6 +210,9 @@ impl Client {
                 None => continue,
             };
             heard = Instant::now();
+            if let Some(work) = &self.work {
+                work.heard();
+            }
             match (piece, &mut refusal) {
                 (Piece::Status(200..=299, _), _) => {}
                 (Piece::Status(status, later), _) => refusal = Some((status, later, Vec::new())),

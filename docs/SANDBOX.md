@@ -52,7 +52,7 @@ Accepted for now: `read`, `write` and `edit` say whether a file outside exists, 
 asked. A question for each file that is not there would be worse.
 
 **Without a sandbox** there is `/shell off`, or `shell: off` in the configuration. Then the model
-has the built-in tools without `shell` and `job`, and for those this table is all that they can do.
+has the built-in tools without `shell`, and for those this table is all that they can do.
 Your own `tools` and MCP servers stay, and mostly yach cannot check what they do, see
 [CONFIG.md](CONFIG.md). Commands that run in the background already go on,
 `/jobs` shows them. They also keep the sandbox that they were started with.

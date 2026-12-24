@@ -72,6 +72,7 @@ and yach does not change it.
 | `tools` | Names, each with a command that the model can use as a tool, see below | None |
 | `helpers` | Names, each with what the main model can give tasks to, see below | One with the model of the session |
 | `helper` | The name in `helpers` that gets the tasks for which the model names none | The model of the session does them |
+| `helper_steps` | The most requests of a helper for one task. It is only for one that never ends: one that repeats itself is stopped much earlier. | `200` |
 | `handover` | `ask` or `auto`, whether you are asked before a plan is built. Only with `then` in `modes`, see there. | `ask` |
 | `modes` | Modes with a model or an effort of their own, see below | All work with `model` and `effort` |
 | `mcpServers` | Names, each with a program that brings tools over MCP, see below | None |
@@ -371,7 +372,8 @@ wrong with it. Write all it has to know into the task, it does not see our conve
 Good to know:
 
 - A helper gets its task and where the project is, but not the conversation and not `AGENTS.md`.
-- `/agents` shows what each one does.
+- `/agents` shows what each one does, and `/stop` ends one of them. The others and the main model go on.
+- No helper ends because it takes long. If nothing comes from it for a minute the screen says so.
 - With several servers each has its own `parallel`. Two entries with the same server share it.
 - **Not possible yet:** a helper that changes files. [WRITERS.md](WRITERS.md) is the plan for it.
 
