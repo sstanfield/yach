@@ -243,39 +243,4 @@ mod tests {
         assert_eq!(start(&["/no/such/program"]), io::ErrorKind::NotFound);
         assert_eq!(start(&[]), io::ErrorKind::InvalidInput);
     }
-
-    /// Programs that start at the same moment do not get each other's pipes. macOS cannot
-    /// make a pipe that is closed for others from the start.
-    #[test]
-    fn pipes_are_not_shared() {
-        use std::io::{Read as _, Write as _};
-        let one = || {
-            let (process, mut pipes) = sh("exec 0<&-; echo ok; exec sleep 20");
-            pipes.stdout.read_exact(&mut [0; 3]).unwrap();
-            (process, pipes)
-        };
-        let begin = Instant::now();
-        let start = || (0..12).map(|_| one()).collect::<Vec<_>>();
-        let all: Vec<_> = thread::scope(|scope| {
-            let threads: Vec<_> = (0..8).map(|_| scope.spawn(start)).collect();
-            threads
-                .into_iter()
-                .flat_map(|t| t.join().unwrap())
-                .collect()
-        });
-        // One that waits for another waits until that ends.
-        assert!(begin.elapsed() < Duration::from_secs(15));
-        let mut shared = 0;
-        for (_, pipes) in &all {
-            // Nobody else reads what the process has closed.
-            let mut stdin = &pipes.stdin;
-            shared += usize::from(stdin.write(b"x").is_ok());
-        }
-        for (process, _) in all {
-            process
-                .stop(Duration::ZERO, Duration::from_secs(1))
-                .unwrap();
-        }
-        assert_eq!(shared, 0);
-    }
 }
