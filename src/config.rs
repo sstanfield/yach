@@ -1387,6 +1387,20 @@ write: [/a]
         }
     }
 
+    /// What people copy has to work.
+    #[test]
+    fn examples_of_the_readme() {
+        let readme = include_str!("../README.md");
+        let blocks: Vec<_> = readme.split("```yaml\n").skip(1).collect();
+        assert!(blocks.len() >= 4);
+        for block in blocks {
+            let block = block.split("```").next().unwrap();
+            let config = Config::parse(block).unwrap_or_else(|err| panic!("{err}:\n{block}"));
+            assert_eq!(config.agent, OWN_AGENT);
+            assert!(!config.models.is_empty());
+        }
+    }
+
     /// The exit condition of milestone 4: line and key.
     #[test]
     fn errors_name_the_line_and_the_key() {

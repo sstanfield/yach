@@ -12,15 +12,7 @@ left out. A change is used at the next start, and `/restart` does not read the f
 
 ## Quick start
 
-Another agent, as `yach`, or as `yach --agent opencode` when `agent` names another one:
-
-```yaml
-agent: opencode
-agents:
-  opencode: [opencode, acp]
-```
-
-yach's own agent, with a server on this machine. It asks the server which models it has:
+A server on this machine. yach asks the server which models it has:
 
 ```yaml
 agent: yach
@@ -35,6 +27,16 @@ with it the next time:
 
 ```yaml
 model: local/NAME-OF-THE-MODEL
+```
+
+The [README](../README.md#connect-a-model) has the addresses of common servers and providers.
+
+Another agent, as `yach`, or as `yach --agent opencode` when `agent` names another one:
+
+```yaml
+agent: opencode
+agents:
+  opencode: [opencode, acp]
 ```
 
 ## All keys

@@ -1,24 +1,21 @@
 # yach
 
-A terminal interface for coding agents, in Rust. Full-screen, with mouse support, few
-dependencies and no JavaScript. It runs
-
-- **its own agent**, with any server that has an OpenAI chat API, on your machine or hosted;
-- **other agents** that speak the [Agent Client Protocol](https://agentclientprotocol.com), such as
-  [goose](https://github.com/block/goose) or opencode.
+A coding agent for your terminal, in Rust. It works with the model you choose: on your own machine,
+or from a cloud provider. It reads and changes files, runs commands in a sandbox, and gives
+searches to subagents. Full-screen, with mouse support, one small program, no JavaScript.
 
 It is new, but usable.
 
-## Start
+## Quick start
 
-Needs Rust 1.97 or later.
+**1. Install.** Needs Rust 1.97 or later. On Linux also install `bubblewrap`, for the sandbox.
 
 ```
 cargo install --locked --git https://github.com/sstanfield/yach
 ```
 
-Without a configuration `yach` runs `goose acp` in the current directory, and `yach -- AGENT`
-another program. For yach's own agent write `~/.config/yach/config.yaml`:
+**2. Name your model server** in `~/.config/yach/config.yaml`. This is all it takes for one on your
+machine:
 
 ```yaml
 agent: yach
@@ -27,12 +24,92 @@ models:
     url: http://127.0.0.1:8000/v1
 ```
 
-`/model` shows what the server has. [docs/CONFIG.md](docs/CONFIG.md) describes the file, with
-several models, tools of your own, MCP servers and skills.
+**3. Start `yach`** in the directory of your project, and say what you want. If the server has
+several models, take one with `/model`. `/help` lists all commands and keys.
+
+yach asks before it changes a file or runs a command. `/mode edit` and `/mode auto` ask less,
+`/mode plan` changes nothing.
+
+## Connect a model
+
+yach speaks the OpenAI chat completions API, which most servers have. The model has to be able to
+call tools. Use one with a context of 64,000 tokens or more: an agent reads a lot.
+
+### On your machine
+
+| Server | `url` | What to know |
+|---|---|---|
+| [oMLX](https://github.com/jundot/omlx) | `http://127.0.0.1:8000/v1` | Add `key` if you have set one. |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) | `http://127.0.0.1:8080/v1` | `llama-server -m MODEL.gguf -c 65536 --port 8080` |
+| [LM Studio](https://lmstudio.ai) | `http://127.0.0.1:1234/v1` | Start its server, and load the model with a large context. |
+| [Ollama](https://ollama.com) | `http://127.0.0.1:11434/v1` | `OLLAMA_CONTEXT_LENGTH=65536 ollama serve`. The default can be as small as 4096, and it cuts off the start without an error. |
+| [vLLM](https://docs.vllm.ai) | `http://127.0.0.1:8000/v1` | Needs `--enable-auto-tool-choice` and the `--tool-call-parser` for your model. |
+
+Not all of them tell how much fits. Then write down what you started the server with, so that yach
+makes room in time:
+
+```yaml
+agent: yach
+models:
+  local:
+    url: http://127.0.0.1:11434/v1
+    model: NAME-OF-THE-MODEL    # without it, /model shows what the server has
+    context: 65536
+```
+
+### In the cloud
+
+Put the key into an environment variable and give its name in `key_env`. yach hides that variable
+from the commands that the model runs.
+
+[OpenRouter](https://openrouter.ai) has the models of most providers with one key, so it is the
+easiest start:
+
+```yaml
+agent: yach
+model: openrouter
+models:
+  openrouter:
+    url: https://openrouter.ai/api/v1
+    key_env: OPENROUTER_API_KEY
+    model: anthropic/claude-sonnet-5.6    # /model shows all of them
+```
+
+Directly from Anthropic or DeepSeek:
+
+```yaml
+agent: yach
+model: claude       # the one to start with
+models:
+  claude:
+    url: https://api.anthropic.com/v1
+    key_env: ANTHROPIC_API_KEY
+    model: claude-sonnet-5-6
+    context: 1000000
+    efforts: []     # it ignores them here
+  deepseek:
+    url: https://api.deepseek.com
+    key_env: DEEPSEEK_API_KEY
+    model: deepseek-v4-pro
+```
+
+- **Anthropic** has no prompt caching in this API, so long sessions cost more than with its own.
+- **OpenAI:** its newest models call tools only through the Responses API, which yach does not
+  speak. Use them through OpenRouter.
+- **Google:** Gemini 3 and later want data sent back with each tool call that yach does not keep
+  yet, so they do not work directly.
+
+yach is used every day with oMLX. The other settings come from the documentation of each provider.
+If one does not work, please open an issue.
+
+You can have as many entries in `models` as you like, change between them with `/model`, and give
+work to several at once. [docs/CONFIG.md](docs/CONFIG.md) describes the whole file, with thinking,
+helpers, tools of your own, MCP servers and skills, and
+[docs/config.yaml](docs/config.yaml) is an example with every key.
 
 ## Use
 
-`/help` lists all commands and keys. The ones that are not obvious:
+`/help` lists everything. What is not obvious:
 
 | | |
 |---|---|
@@ -42,8 +119,8 @@ several models, tools of your own, MCP servers and skills.
 | Ctrl-R | Search in the old prompts |
 | Ctrl-C, or Esc twice | Stop the agent |
 | Ctrl-D | Quit |
-| `/btw question` | Ask something on the side while the agent works. Esc closes it. Only with yach's own agent. |
-| `!command` | Run a command yourself, without a question or a sandbox. The agent reads its output with your next prompt. Only with yach's own agent. |
+| `/btw question` | Ask something on the side while the agent works. Esc closes it. |
+| `!command` | Run a command yourself, without a question or a sandbox. The agent reads its output with your next prompt. |
 | `/agents` | Watch a subagent |
 | `/sessions` | Go back to an old session |
 
@@ -51,10 +128,9 @@ A prompt that you send while the agent works is read at its next step. The field
 line can be clicked. Drag selects and copies; with Shift (Option in iTerm2, Fn in Terminal.app) the
 terminal selects by itself.
 
-## yach's own agent
+## What it does
 
-It reads and changes files, runs commands, gives searches to subagents and keeps its sessions.
-[docs/TOOLS.md](docs/TOOLS.md) lists its tools.
+[docs/TOOLS.md](docs/TOOLS.md) lists the tools of the model.
 
 - **Modes:** `/mode plan`, `ask` (the default), `edit` and `auto` say what needs a question.
 - **Sandbox:** commands run in one by default, with `sandbox-exec` on macOS and `bwrap` (package
@@ -68,14 +144,21 @@ It reads and changes files, runs commands, gives searches to subagents and keeps
   all projects.
 - **More:** `/project add DIR` to work in a second directory, `/compact`, `/jobs`, `/mcp`, `/shell`.
 
-Other agents have their own rules for all of this.
+## Other agents
 
-For `https` yach has `rustls`. Built with `--no-default-features` it is smaller and runs `curl`
-instead.
+yach can also be the interface for another agent that speaks the
+[Agent Client Protocol](https://agentclientprotocol.com), such as
+[goose](https://github.com/block/goose) or opencode: `yach -- opencode acp`, or `yach --agent NAME`
+for one in the configuration. Without a configuration `yach` runs `goose acp`. They bring their own
+models, tools, permissions and skills, so `/btw`, `!command`, `/sandbox` and the like are not there.
 
 ## Development
 
 `cargo run --example demo` shows the interface with a scripted agent. [docs/DESIGN.md](docs/DESIGN.md)
-is the design, [docs/HARNESS.md](docs/HARNESS.md) that of the agent.
+is the design, [docs/HARNESS.md](docs/HARNESS.md) that of the agent. `yach --version` names the
+commit it was built from, please add it to an issue.
+
+For `https` yach has `rustls`. Built with `--no-default-features` it is smaller and runs `curl`
+instead.
 
 MIT license.
