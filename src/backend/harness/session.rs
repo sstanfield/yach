@@ -20,7 +20,8 @@ use crate::model::{SessionId, SessionSummary};
 const VERSION: u64 = 1;
 
 /// How much of a file is read to find its title.
-const HEAD: u64 = 64 * 1024;
+/// Only a prompt that long needs so much.
+const HEAD: u64 = 4 * 1024 * 1024;
 
 const MAX_TITLE: usize = 80;
 

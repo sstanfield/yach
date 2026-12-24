@@ -48,6 +48,11 @@ const LAST_CALLS: usize = 10;
 const SAME_TOLD: usize = 4;
 const SAME_END: usize = 7;
 
+/// It also ends when so many calls in a row were only a few different ones, each with the
+/// same result: one that goes round in a circle does not look at what it is told.
+const CIRCLE: usize = 30;
+const CIRCLE_CALLS: usize = 4;
+
 /// How often in a row the model is told that its answer was cut off.
 const MAX_CUT: u32 = 2;
 
@@ -324,7 +329,7 @@ impl Turns {
                         self.ended(&id, text, failed);
                     }
                 }
-                Entry::Result { id, text, .. } if text == agent::STARTED => {
+                Entry::Result { id, text, .. } if text.starts_with(agent::STARTED) => {
                     if let (Some(task), Some(tool)) = (tasks.remove(&id), tools.remove(&id)) {
                         helpers.insert(id, (task, tool));
                     }
@@ -368,6 +373,10 @@ impl Turns {
             if let Some(id) = tools.remove(&id) {
                 self.ended(&id, LOST.into(), true);
             }
+        }
+        // Their results were in a line that nobody can read.
+        for id in tools.into_values() {
+            self.ended(&id, LOST.into(), true);
         }
         let model = self.common.models.get(self.session.settings().model);
         self.usage(used, model.and_then(|model| model.context));
@@ -462,9 +471,8 @@ impl Turns {
                 self.flush();
                 loop {
                     let reason = self.turn(&cancel, &mut tokens);
-                    if reason != StopReason::Done {
-                        self.stop_helpers();
-                    }
+                    // After a good end none runs. But the next turn has another cancel.
+                    self.stop_helpers();
                     let more = std::mem::take(&mut self.helpers.tokens);
                     tokens.total += more.total;
                     tokens.written += more.written;
@@ -1492,7 +1500,8 @@ pub fn entry(reply: &Reply, calls: Vec<Call>, model: &Model) -> Entry {
 }
 
 fn same(last: &VecDeque<u64>, call: &u64) -> usize {
-    last.iter().filter(|other| *other == call).count()
+    let last = last.iter().rev().take(LAST_CALLS);
+    last.filter(|other| *other == call).count()
 }
 
 /// Remember a call with its result. If it was the same too often the model is told.
@@ -1501,7 +1510,7 @@ pub fn watch(last: &mut VecDeque<u64>, call: &Call, text: &mut String) {
     (&call.name, &call.arguments, &*text).hash(&mut hasher);
     let hash = hasher.finish();
     last.push_back(hash);
-    if last.len() > LAST_CALLS {
+    if last.len() > CIRCLE {
         last.pop_front();
     }
     if same(last, &hash) >= SAME_TOLD {
@@ -1511,7 +1520,9 @@ pub fn watch(last: &mut VecDeque<u64>, call: &Call, text: &mut String) {
 
 /// It does not listen to that.
 pub fn repeats(last: &VecDeque<u64>) -> bool {
-    last.iter().any(|call| same(last, call) >= SAME_END)
+    let different: HashSet<_> = last.iter().collect();
+    let is_circle = last.len() >= CIRCLE && different.len() <= CIRCLE_CALLS;
+    is_circle || last.iter().any(|call| same(last, call) >= SAME_END)
 }
 
 /// The name and the arguments of a call as they are kept.

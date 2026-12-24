@@ -653,3 +653,45 @@ fn an_agent_that_announces_steering() {
     let mut connection = working(&json!({}));
     assert_eq!(connection.submit(steer(1)), Err(BackendError::Unsupported));
 }
+
+/// What an agent says about a session while it loads it counts, also when the answer says
+/// nothing about it.
+#[test]
+fn settings_before_the_session_is_there() {
+    let mut connection = ready(&json!({"loadSession": true}));
+    let cwd = "/".into();
+    submit(&mut connection, Command::LoadSession { id: sid(), cwd });
+    let options = json!([{"id": "model", "category": "model", "type": "select",
+        "currentValue": "a", "options": [{"value": "a"}, {"value": "b"}]}]);
+    let update = json!({"sessionUpdate": "config_option_update", "configOptions": options});
+    let params = json!({"sessionId": "s", "update": update});
+    let method = "session/update";
+    receive(
+        &mut connection,
+        &json!({"method": method, "params": params}),
+    );
+    receive(&mut connection, &json!({"id": 1, "result": null}));
+    let set = Command::SetOption {
+        session: sid(),
+        option: "model".into(),
+        value: "b".into(),
+    };
+    let sent = submit(&mut connection, set);
+    assert_eq!(sent["method"], "session/set_config_option");
+}
+
+/// Nobody would see the question, and the agent would wait for ever.
+#[test]
+fn a_permission_for_nobody_is_cancelled() {
+    let mut connection = ready(&json!({}));
+    let is_cancelled =
+        |output: &Output| sent(output)[0]["result"]["outcome"]["outcome"] == "cancelled";
+    assert!(is_cancelled(&ask(&mut connection, "p1")), "without a turn");
+    prompt(&mut connection);
+    let params = json!({"sessionId": "sub", "toolCall": {"toolCallId": "t"},
+        "options": [{"optionId": "yes", "kind": "allow_once"}]});
+    let method = "session/request_permission";
+    let other = json!({"id": "p2", "method": method, "params": params});
+    assert!(is_cancelled(&receive(&mut connection, &other)));
+    assert!(sent(&ask(&mut connection, "p3")).is_empty(), "this is one");
+}

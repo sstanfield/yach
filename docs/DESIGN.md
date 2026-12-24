@@ -134,7 +134,7 @@ pub enum Command {
     AnswerPermission { request: PermissionId, answer: PermissionAnswer },
     SetOption { session: SessionId, option: String, value: String },
     OpenSide { session: SessionId, side: SessionId }, // a question on the side
-    CloseSide { side: SessionId },
+    Close { session: SessionId },
 }
 
 pub enum AgentEvent {
@@ -505,7 +505,7 @@ side question`.
 - Ctrl-C stops its answer, then clears the prompt, then closes it. It never stops the main agent
   from here. A permission request of the main one has its usual place, and there Esc and Ctrl-C are
   about that.
-- For the backend it is another session, which `OpenSide` starts and `CloseSide` ends. The interface
+- For the backend it is another session, which `OpenSide` starts and `Close` ends. The interface
   chooses the id. An agent without the feature `side` refuses the command and yach says so. ACP has
   nothing for it.
 
@@ -561,7 +561,7 @@ with `i` or `n`, for insert and normal mode.
 | Command | Action |
 |---|---|
 | `/help` | Our commands, those of the agent, and the keys, as a list. Choosing a command types it. |
-| `/new` | An empty session |
+| `/new` | An empty session. What still runs in the background of the old one ends, as with another session from `/sessions` |
 | `/sessions [all]` | Go back to a session of this directory, or of any |
 | `/mode [name]`, `/sandbox [name]`, `/model [name]` | Change it, from a list without a name. What there is comes from the agent: for our own one also the sandboxes of the user. |
 | `/effort [name]` | Change how much the model thinks, if the agent has an option of ACP's category `thought_level` |

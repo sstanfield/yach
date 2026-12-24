@@ -25,29 +25,16 @@ pub struct PermissionId(pub u64);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Leads to `SessionStarted` or `Failed`.
-    NewSession {
-        cwd: PathBuf,
-    },
+    NewSession { cwd: PathBuf },
     /// As `NewSession`. The history comes first, as the usual events.
-    LoadSession {
-        id: SessionId,
-        cwd: PathBuf,
-    },
+    LoadSession { id: SessionId, cwd: PathBuf },
     /// Leads to `Sessions` or `Failed`.
-    ListSessions {
-        cwd: Option<PathBuf>,
-    },
+    ListSessions { cwd: Option<PathBuf> },
     /// Leads to one `Turn` with `Idle`, whatever happens.
-    Prompt {
-        session: SessionId,
-        text: String,
-    },
+    Prompt { session: SessionId, text: String },
     /// Run a command of the user, as a turn without the model. The model reads it with the
     /// next prompt. Ends as `Prompt` does.
-    Run {
-        session: SessionId,
-        command: String,
-    },
+    Run { session: SessionId, command: String },
     /// Give the agent another prompt while it works, to take it in at its next step.
     /// Leads to `Steered`, or to the end of the turn if the agent did not get to it.
     Steer {
@@ -57,18 +44,12 @@ pub enum Command {
     },
     /// Open a conversation beside this one, which knows what was said so far and changes
     /// nothing. From then on it is a session with this id, for `Prompt`, `Steer` and
-    /// `Cancel`, and lasts until `CloseSide`.
-    OpenSide {
-        session: SessionId,
-        side: SessionId,
-    },
-    CloseSide {
-        side: SessionId,
-    },
+    /// `Cancel`, and lasts until `Close`.
+    OpenSide { session: SessionId, side: SessionId },
+    /// Nobody looks at this session any more. What runs in it ends. Its history stays.
+    Close { session: SessionId },
     /// Stop the turn. Open permission requests are cancelled.
-    Cancel {
-        session: SessionId,
-    },
+    Cancel { session: SessionId },
     AnswerPermission {
         request: PermissionId,
         answer: PermissionAnswer,

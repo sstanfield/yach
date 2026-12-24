@@ -479,13 +479,33 @@ impl App {
         }
         let is_closed = matches!(event, AgentEvent::Closed(_));
         let is_failure = matches!(event, AgentEvent::Failed { .. });
+        let is_not_opened = matches!(
+            event,
+            AgentEvent::Failed {
+                request: Request::NewSession | Request::LoadSession,
+                ..
+            }
+        );
+        let before = self.state.session.clone();
         self.state.apply(event, now);
+        if before != self.state.session
+            && let Some(session) = before.filter(|_| self.state.session.is_some())
+        {
+            // What runs in it would go on where nobody sees it. An agent that is new does not
+            // know it, and others have nothing for that.
+            let _ = self.agents.submit(Command::Close { session });
+        }
         if is_closed {
             let text = "Enter starts the agent again. What you typed is kept.";
             self.state.notice(Level::Info, text);
             self.give_back = true;
         }
-        self.send_next(now);
+        if is_not_opened {
+            // They are for the session that is not there, not for the one before it.
+            self.give_back = true;
+        } else {
+            self.send_next(now);
+        }
         // Without a session they would wait forever.
         self.give_back |= is_failure && self.state.is_without_session();
     }
@@ -679,6 +699,14 @@ impl App {
 
     /// Change to another session.
     fn open(&mut self, open: Open, now: Instant) {
+        let is_open = |id: &SessionId| self.state.session.as_ref() == Some(id);
+        if let Open::Load(id, ..) = &open
+            && is_open(id)
+            && !matches!(self.state.phase, Phase::Closed(_))
+        {
+            self.ui.say("this is the session that you are in", now);
+            return;
+        }
         if self.state.turn.is_some() {
             self.ui
                 .say("the agent is working, stop it first with Ctrl-C", now);

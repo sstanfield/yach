@@ -345,7 +345,8 @@ prompt -> context -> model stream -> text and thought events
 - **Every call gets a result**, also when cancelled, refused or lost in a crash. Model
   servers refuse a history in which one is missing.
 - A turn stops after 100 steps, except in `auto`, and sooner in a loop. When 4 of the last 10 calls were the
-  same with the same result, the model is told. At 7 the turn ends.
+  same with the same result, the model is told. At 7 the turn ends. It also ends when the last 30 calls
+  were only 4 different ones or fewer, each with the same result: a model can go round in a circle.
   Section 4.6 has what happens then.
 - Calls in an answer that was cut off do not run, each gets an error as its result. If such an answer
   is empty the model is told, twice in a row at most. With only text the turn ends.

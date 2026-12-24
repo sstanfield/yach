@@ -98,7 +98,7 @@ impl Backend for ScriptBackend {
             | Command::Steer { .. }
             | Command::Run { .. }
             | Command::OpenSide { .. }
-            | Command::CloseSide { .. }
+            | Command::Close { .. }
             | Command::SetOption { .. } => return Err(BackendError::Unsupported),
         }
         self.commands

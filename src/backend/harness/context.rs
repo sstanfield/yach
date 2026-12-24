@@ -192,11 +192,7 @@ impl Context {
 
     /// Whether the model was told this, and still has it.
     pub fn has(&self, text: &str) -> bool {
-        let is_in = |message: &Value| {
-            message["content"]
-                .as_str()
-                .is_some_and(|c| c.contains(text))
-        };
+        let is_in = |message: &Value| text_in(&message["content"]).contains(text);
         self.system.contains(text) || self.messages.iter().any(is_in)
     }
 
@@ -283,15 +279,12 @@ impl Context {
     /// How many messages keep their results when just enough of the old ones are left out,
     /// or `None` if that is not enough. The model may not have used the last ones yet.
     pub fn clear_some(&self, room: Room) -> Option<usize> {
+        // Those of the last answer can be larger than what stays.
+        let old = self.tail(room.keep()).min(self.last_answer());
         let most = room.limit() / 3 * 2;
         let (all, before) = (self.messages.len(), self.size());
         let mut freed = 0;
-        for (at, message) in self
-            .messages
-            .iter()
-            .enumerate()
-            .take(self.tail(room.keep()))
-        {
+        for (at, message) in self.messages.iter().enumerate().take(old) {
             if let Some(short) = cleared(message) {
                 freed += size(message) - size(&short);
                 if before.saturating_sub(self.share(freed)) <= most {

@@ -163,6 +163,8 @@ pub struct Ui {
     picker: Option<Picker>,
     /// The transcript that the view belongs to.
     epoch: u32,
+    /// The same of what is watched apart.
+    watched_epoch: u32,
     commands: Vec<&'static str>,
     browse: Option<Browse>,
     /// The status line shows the numbers for the context.
@@ -208,6 +210,7 @@ impl Ui {
             begun: None,
             picker: None,
             epoch: 0,
+            watched_epoch: 0,
             commands: Vec::new(),
             browse: None,
             numbers: false,
@@ -284,6 +287,13 @@ impl Ui {
         } else if self.watched_state(state).is_none() {
             // Too much else has happened since, so it was dropped.
             self.watch(state, None);
+        } else if self.watched.is_some()
+            && let Some(one) = self.watched_state(state)
+            && one.epoch != self.watched_epoch
+        {
+            // The helper has started, and its conversation is not the tool.
+            self.watched_epoch = one.epoch;
+            self.view = self.new_view();
         }
     }
 
@@ -312,6 +322,10 @@ impl Ui {
         }
         if let Some(what) = what {
             let mut view = self.new_view();
+            self.watched_epoch = match what {
+                Watched::Block(block) => state.apart(block).map_or(0, |one| one.epoch),
+                Watched::Side => 0,
+            };
             if let Watched::Block(block) = what
                 && let Some([one]) = state.apart(block).map(|apart| &apart.blocks[..])
                 && matches!(one.kind, Kind::Tool(_))

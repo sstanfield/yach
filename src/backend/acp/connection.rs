@@ -207,7 +207,7 @@ impl Connection {
                     output.lines.push(self.steer(session, id, &text));
                 }
             }
-            Command::OpenSide { .. } | Command::CloseSide { .. } | Command::Run { .. } => {
+            Command::OpenSide { .. } | Command::Close { .. } | Command::Run { .. } => {
                 return Err(BackendError::Unsupported);
             }
             Command::Cancel { session } => {
@@ -355,13 +355,19 @@ impl Connection {
             let log = "a permission request without session or tool".into();
             return refuse(-32602, "Invalid params", log);
         };
-        let cancelled = self.sessions.get(&session).is_some_and(|s| s.cancelled);
-        if cancelled {
-            // It was sent before the agent knew.
+        let state = self.sessions.get(&session);
+        let was_cancelled = state.is_some_and(|s| s.cancelled);
+        let is_working = state.is_some_and(|s| s.running) && !was_cancelled;
+        if !is_working {
+            // It was sent before the agent knew of a cancel. Or it is for a session that is
+            // not on the screen: nobody would see the question, and the agent would wait.
             let outcome = json!({"outcome": {"outcome": "cancelled"}});
+            let log = "a permission request outside of a turn is cancelled";
+            let log = (!was_cancelled).then(|| AgentEvent::Log(log.into()));
             return Output {
                 lines: vec![rpc::response(&id, outcome)],
-                ..Output::default()
+                events: log.into_iter().collect(),
+                fail: None,
             };
         }
         let request = PermissionId(self.next_permission);
@@ -417,9 +423,9 @@ impl Connection {
                         ..Output::default()
                     };
                 }
-                if let AgentEvent::Options { options, .. } = &event
-                    && let Some(state) = self.sessions.get_mut(&session)
-                {
+                if let AgentEvent::Options { options, .. } = &event {
+                    // Also while it is loaded, then nothing else is known of it.
+                    let state = self.sessions.entry(session).or_default();
                     state.options.clone_from(options);
                     state.only_modes = false;
                 }
@@ -597,9 +603,11 @@ impl Connection {
     fn session_started(&mut self, session: SessionId, result: &Value) -> Output {
         let state = self.sessions.entry(session.clone()).or_default();
         // Agents send both for older clients.
-        let (options, only_modes) = match decode::options(result) {
-            Some(options) => (options, false),
-            None => (decode::modes(result).into_iter().collect(), true),
+        let (options, only_modes) = match (decode::options(result), decode::modes(result)) {
+            (Some(options), _) => (options, false),
+            (None, Some(modes)) => (vec![modes], true),
+            // They may have come before this answer.
+            (None, None) => (state.options.clone(), state.only_modes),
         };
         state.options.clone_from(&options);
         state.only_modes = only_modes;

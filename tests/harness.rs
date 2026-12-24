@@ -3303,7 +3303,9 @@ fn a_question_on_the_side() {
     // Closing it stops what it does, and only that.
     ask(&mut agent, "And then?").unwrap();
     agent.wait_for(|event| matches!(event, AgentEvent::Text { .. }));
-    agent.submit(Command::CloseSide { side: side.clone() });
+    agent.submit(Command::Close {
+        session: side.clone(),
+    });
     let ended = |agent: &Agent| {
         let events = agent.wait_for(is_idle);
         let Some(AgentEvent::Turn { state, .. }) = events.last().cloned() else {
@@ -3784,4 +3786,223 @@ fn an_active_command_turns_in_a_terminal() {
     t.wait_for("an answer");
     let screen = t.wait_for("idle");
     assert!(!screen.contains(marks), "{screen}");
+}
+
+/// H3, also in the turns after one that had a helper and ended well.
+#[test]
+fn a_cancel_stops_the_helper_of_a_later_turn() {
+    let project = Project::new();
+    let next = AtomicUsize::new(0);
+    let server = ModelServer::start(move |request| {
+        if is_helper(&request.to_string()) {
+            return match next.fetch_add(1, Ordering::SeqCst) {
+                0 => vec![Say::Text("found")],
+                _ => vec![Say::Text("I look"), Say::Hang],
+            };
+        }
+        match last(request).0 {
+            "tool" => vec![Say::Text("end")],
+            _ => vec![helper("x")],
+        }
+    });
+    let mut agent = project.agent(server.settings());
+    assert_eq!(work(&mut agent, "yes").1, StopReason::Done);
+    agent.prompt("again").unwrap();
+    agent.wait_for(|event| format!("{event:?}").contains("I look"));
+    let start = Instant::now();
+    agent.cancel();
+    agent.wait_for(is_idle);
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+/// Results that no answer has followed stay, even if they are larger than what usually does.
+/// And a model that goes round in a circle is stopped, also in `auto`.
+#[test]
+fn results_are_read_before_they_go() {
+    let project = Project::new();
+    let line = "    let value = \"text\";\tcall(x);\n";
+    for name in ["a.txt", "b.txt"] {
+        fs::write(project.cwd().join(name), line.repeat(1400)).unwrap();
+    }
+    fs::write(project.cwd().join("AGENTS.md"), "Be kind. ".repeat(2200)).unwrap();
+    // It asks for the files until it sees them, a summary of them is not enough for it.
+    let server = ModelServer::start(|request| {
+        let bytes = request["messages"].to_string().len() + request["tools"].to_string().len();
+        vec![read("a.txt"), read("b.txt"), Say::Count(bytes / 3)]
+    });
+    let mut settings = server.settings();
+    settings.models[0].context = Some(32_000);
+    let mut agent = project.agent(settings);
+    set_mode(&mut agent, "auto");
+    agent.prompt("go").unwrap();
+    agent.wait_for(is_idle);
+    let bodies = server.bodies();
+    let has_files = |body: &String| body.matches("let value").count() > 1000;
+    assert!(bodies.iter().any(has_files), "never seen");
+    assert!(bodies.len() < 80, "{}", bodies.len());
+}
+
+/// The user is there: they have just changed the mode.
+#[test]
+fn an_old_question_when_the_mode_changes() {
+    let project = Project::new();
+    let server = steps(vec![vec![shell("echo hi")]]);
+    let mut settings = server.settings();
+    settings.answer_time = Duration::from_millis(1500);
+    let mut agent = project.agent(settings);
+    agent.prompt("go").unwrap();
+    let asked = agent.wait_for(is_question);
+    let Some(AgentEvent::Permission { request, .. }) = asked.last() else {
+        panic!("a question");
+    };
+    std::thread::sleep(Duration::from_millis(1700));
+    set_mode(&mut agent, "auto");
+    std::thread::sleep(Duration::from_millis(300));
+    agent.submit(Command::AnswerPermission {
+        request: *request,
+        answer: PermissionAnswer::Option("yes".into()),
+    });
+    agent.wait_for(is_idle);
+    assert!(results(&server)[0].contains("hi"), "{:?}", results(&server));
+}
+
+/// All events of loading a session.
+fn loaded(project: &Project, server: &ModelServer, id: SessionId) -> State {
+    let mut settings = server.settings();
+    settings.sessions = Some(project.0.join("sessions"));
+    let mut agent = project.agent(settings);
+    let cwd = project.cwd();
+    agent.submit(Command::LoadSession {
+        id,
+        cwd: cwd.clone(),
+    });
+    let mut state = State::new(cwd);
+    // The one that the test helper has started comes before it.
+    let is_it = |event: &AgentEvent| matches!(event, AgentEvent::SessionStarted { .. });
+    for event in agent.wait_for(is_it) {
+        // As if it was about the one session that this state knows.
+        if !matches!(event, AgentEvent::SessionStarted { .. }) {
+            state.apply(event, Instant::now());
+        }
+    }
+    state
+}
+
+#[test]
+fn a_result_that_cannot_be_read() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a.txt"), "x\n").unwrap();
+    let server = steps(vec![vec![read("a.txt")]]);
+    let mut settings = server.settings();
+    settings.sessions = Some(project.0.join("sessions"));
+    let mut agent = project.agent(settings);
+    let _ = work(&mut agent, "yes");
+    let id = agent.session.clone();
+    agent.shutdown();
+    let path = project.0.join(format!("sessions/{}.jsonl", id.0));
+    let text = fs::read_to_string(&path).unwrap();
+    let damaged = text.replace("{\"failed\"", "#\"failed\"");
+    assert_ne!(text, damaged);
+    fs::write(&path, damaged).unwrap();
+    let state = loaded(&project, &server, id);
+    assert!(state.blocks.iter().any(|b| matches!(b.kind, Kind::Tool(_))));
+    assert_eq!(state.active_tools().count(), 0);
+}
+
+#[test]
+fn the_title_of_a_long_prompt() {
+    let project = Project::new();
+    let server = steps(vec![]);
+    let mut settings = server.settings();
+    settings.sessions = Some(project.0.join("sessions"));
+    let mut agent = project.agent(settings);
+    let prompt = format!("Fix this:\n{}", "x".repeat(70_000));
+    agent.prompt(&prompt).unwrap();
+    agent.wait_for(is_idle);
+    agent.submit(Command::ListSessions { cwd: None });
+    let events = agent.wait_for(|e| matches!(e, AgentEvent::Sessions(_)));
+    let Some(AgentEvent::Sessions(sessions)) = events.last() else {
+        panic!("sessions");
+    };
+    let title = sessions[0].title.as_deref().unwrap();
+    assert!(title.starts_with("Fix this"), "{title}");
+}
+
+/// A session that nobody can see any more keeps nothing running.
+#[test]
+fn a_closed_session_ends_its_jobs() {
+    let project = Project::new();
+    let args = json!({"command": "echo $$ > pid; exec sleep 100", "background": true});
+    let server = steps(vec![vec![Say::call("shell", &args.to_string())]]);
+    let mut agent = project.agent(server.settings());
+    let _ = work(&mut agent, "yes");
+    let pid = fs::read_to_string(project.cwd().join("pid")).unwrap();
+    assert!(common::is_running(pid.trim()));
+    agent.submit(Command::Close {
+        session: agent.session.clone(),
+    });
+    let start = Instant::now();
+    while common::is_running(pid.trim()) {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// At the fourth time the model is told more than that the helper has started. The user
+/// still sees its answer when the session is loaded.
+#[test]
+fn answers_of_repeated_helpers() {
+    let project = Project::new();
+    let next = AtomicUsize::new(0);
+    let server = ModelServer::start(move |request| {
+        if is_helper(&request.to_string()) {
+            return vec![Say::Text("found it")];
+        }
+        match next.fetch_add(1, Ordering::SeqCst) {
+            0 => (0..4).map(|_| in_background("a")).collect(),
+            _ => vec![Say::Text("end")],
+        }
+    });
+    let mut settings = server.settings();
+    settings.sessions = Some(project.0.join("sessions"));
+    let mut agent = project.agent(settings);
+    let _ = work(&mut agent, "yes");
+    let id = agent.session.clone();
+    agent.shutdown();
+    let state = loaded(&project, &server, id);
+    let answers = state.blocks.iter().filter_map(|b| match &b.kind {
+        Kind::Tool(tool) => Some(format!("{:?}", tool.content)),
+        _ => None,
+    });
+    let answers: Vec<_> = answers.collect();
+    assert_eq!(answers.len(), 4);
+    assert!(
+        answers.iter().all(|a| a.contains("found it")),
+        "{answers:?}"
+    );
+}
+
+/// What the interface does with the session that it leaves, and with the one that it is in.
+#[test]
+fn a_new_session_in_a_terminal() {
+    skip_without_tmux!();
+    let project = Project::new();
+    let args = json!({"command": "echo $$ > pid; exec sleep 100", "background": true});
+    let server = steps(vec![vec![Say::call("shell", &args.to_string())]]);
+    let t = Tmux::new((70, 16), &in_shell(&project, &server));
+    t.wait_for("idle");
+    t.prompt("/mode auto");
+    t.wait_for("auto");
+    t.prompt("go");
+    t.wait_for("end");
+    t.wait_for("idle");
+    let pid = fs::read_to_string(project.cwd().join("pid")).unwrap();
+    assert!(common::is_running(pid.trim()));
+    t.prompt("/new");
+    let start = Instant::now();
+    while common::is_running(pid.trim()) {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    t.wait_for("idle");
 }

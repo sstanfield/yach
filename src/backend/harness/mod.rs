@@ -309,9 +309,13 @@ impl Session {
 
     /// Only `auto` has a limit for it: in the other modes the user is there.
     fn wait_for_answer(&self, cancel: &Cancel, limit: Duration) -> Answered {
-        let start = Instant::now();
+        let mut start = Instant::now();
         let mut state = self.lock();
         loop {
+            if state.chosen.mode != Mode::Auto {
+                // Who changes to it with a question open is there.
+                start = Instant::now();
+            }
             if cancel.is_cancelled() || state.is_closed {
                 state.open = None;
                 return Answered::By(PermissionAnswer::Cancelled);
@@ -319,7 +323,7 @@ impl Session {
             if let Some(answer) = state.answer.take() {
                 return Answered::By(answer);
             }
-            if state.chosen.mode == Mode::Auto && start.elapsed() >= limit {
+            if start.elapsed() >= limit {
                 state.open = None;
                 state.is_away = true;
                 return Answered::Nobody;
@@ -998,9 +1002,9 @@ impl Backend for HarnessBackend {
                 });
             }
             Command::OpenSide { session, side } => self.open_side(&session, side, events)?,
-            Command::CloseSide { side } => {
-                let side = self.sessions.remove(&side).ok_or(BackendError::Closed)?;
-                side.close();
+            Command::Close { session } => {
+                let session = self.sessions.remove(&session);
+                session.ok_or(BackendError::Closed)?.close();
             }
             Command::Cancel { session } => {
                 let session = find(&session)?;

@@ -98,6 +98,7 @@ struct Body {
 impl Body {
     fn update(&mut self, block: &Block, width: usize, is_new: bool, look: Look) {
         let mut wrapped = self.last_line();
+        let mut is_current = true;
         if is_new || self.revision != block.revision() || block.text().len() < self.taken {
             self.text.clear();
             self.marks.clear();
@@ -108,14 +109,16 @@ impl Body {
             compose(block, &mut self.text, &mut self.marks);
             self.lines = newlines(&self.text);
             wrapped = 0;
+            is_current = false;
         }
         let is_other_width = self.width != width;
         if is_other_width {
             self.width = width;
             wrapped = 0;
+            is_current = false;
         }
         let new = block.text().get(self.taken..).unwrap_or_default();
-        if new.is_empty() && wrapped != 0 {
+        if new.is_empty() && is_current {
             return;
         }
         let safe = if is_exact(&block.kind) {
