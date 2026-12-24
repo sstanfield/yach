@@ -205,8 +205,9 @@ impl Work {
 const LEAST_WORDS: usize = 20;
 
 /// Most words of the shorter one are in the longer one: the second time a model often writes
-/// less.
+/// less. In other words it may be only half of them, but then it still names the same files.
 fn are_alike(a: &str, b: &str) -> bool {
+    let has_files = have_same_files(a, b);
     let words = |text: &str| -> std::collections::HashSet<String> {
         let words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
         words
@@ -216,7 +217,34 @@ fn are_alike(a: &str, b: &str) -> bool {
     };
     let (a, b) = (words(a), words(b));
     let least = a.len().min(b.len());
-    least >= LEAST_WORDS && a.intersection(&b).count() * 4 >= least * 3
+    let same = a.intersection(&b).count();
+    let is_enough = same * 4 >= least * 3 || (has_files && same * 5 >= least * 2);
+    least >= LEAST_WORDS && is_enough
+}
+
+/// All files that the one with fewer names are in the other one, and there is more than one.
+fn have_same_files(a: &str, b: &str) -> bool {
+    let files = |text: &str| -> std::collections::HashSet<String> {
+        let words = text.split(|c: char| !c.is_alphanumeric() && !"_-./".contains(c));
+        let words = words.map(|word| word.trim_matches(['.', '/']));
+        let is_file = |word: &&str| {
+            let name = word.rsplit('/').next().unwrap_or_default();
+            name.rsplit_once('.')
+                .is_some_and(|(name, end)| name.len() > 1 && end.chars().all(char::is_alphabetic))
+        };
+        words.filter(is_file).map(str::to_string).collect()
+    };
+    let (a, b) = (files(a), files(b));
+    let (few, more) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    // One may have the whole path.
+    let is_in = |file: &String| {
+        let mut more = more.iter();
+        more.any(|other| {
+            std::path::Path::new(other).ends_with(file)
+                || std::path::Path::new(file).ends_with(other)
+        })
+    };
+    few.len() > 1 && few.iter().all(is_in)
 }
 
 #[cfg(test)]
@@ -256,6 +284,29 @@ mod tests {
             ..task(LONG)
         };
         assert!(!work.is_same(&architect) && !work.is_alike(&architect, 2));
+    }
+
+    /// What a model wrote when it had to give one task twice, and two different ones of a real
+    /// session.
+    #[test]
+    fn the_same_in_other_words() {
+        let one = "Read these three files completely, from line 1 to the last line: src/turn.rs, \
+                   src/compact.rs, and src/context.rs. Then list every place where something is \
+                   added to the conversation the model sees. For each place give: file, line \
+                   number, what is added, and the reason or trigger for it. Be exhaustive.";
+        let two = "Go through /work/p/src/turn.rs, /work/p/src/compact.rs and \
+                   /work/p/src/context.rs line by line, reading each one fully to the end. Find \
+                   every single spot where content enters the conversation that the model reads. \
+                   For each spot report the file, the line number, what is added, and why.";
+        assert!(are_alike(one, two) && are_alike(two, one));
+        let other = "Read src/client.rs and src/turn.rs completely, line by line. For each place \
+                     where a request to the server can fail give the file, the line number, what \
+                     is tried again, and the reason for it. Be exhaustive.";
+        assert!(!are_alike(one, other));
+        assert!(!have_same_files(
+            "in a.rs, e.g. 1.5 times",
+            "in a.rs, e.g. 1.5 times"
+        ));
     }
 
     #[test]

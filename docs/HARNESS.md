@@ -290,8 +290,10 @@ All of it is built. This was the order, by what they give for the work, by my ju
 - **Who waits for a helper at its call is called too**: then the call ends with "goes on in the background". Not
   if the helper needs the server of the model and that does one thing at a time.
 - **No task twice.** While a helper works the same task, word by word, is refused. If three of four words of the
-  shorter one are in the other (from 20 words on, for the same helper) it is refused once: the model may have
-  forgotten the first, and if not it calls again. Not within one answer, where similar tasks for
+  shorter one are in the other (from 20 words on, for the same helper), or two of five and all of its files (two or
+  more), it is refused once: the model may have forgotten the first, and if not it calls again.
+  Where these limits lie comes from few real tasks: the same one had 99% and 52% of the words, others 41 to 54%
+  but no files in common. Not within one answer, where similar tasks for
   different files are on purpose.
 - **One can be stopped alone**, by the model with `job`, by the user with `/stop`. The model reads who it was. This is
   a command of the interface (`StopHelper`), since commands of the harness wait for the end of the turn.
@@ -1031,6 +1033,17 @@ needs shorter texts elsewhere, or a decision about the limit.**
 - **Helpers at the same time**: two in the background with different settings of this model,
   a command meanwhile, and one answer about all three, in 58 s. Not measured: how much faster it is
   with two servers, since there was only one.
+
+- **Waiting for a helper**, on 2026-12-24, with a copy of the real session that went wrong, at 235,000 tokens: the
+  model started one verifier in the background, called `job` with `wait` once, and sent nothing for the next 6.5
+  minutes, until the test was ended. Another time it waited at the call, for 9 minutes. The verifier did not come to
+  its end in either.
+- **`hand_over`**: `:high` planned a small change, called the tool without a reminder, and `:low` built and tested it,
+  in 69 s, with `handover: auto`.
+- **The same task again, on request:** the second one was not recognized, it had half of the words. Since then the
+  files count too. The next time it was refused, the model waited for the first one, and started the second after it.
+- oMLX sends something every 10 s while it reads a request, which takes 9 minutes for 235,000 new tokens. So that
+  is no silence. A server that sends nothing meanwhile would be asked again after 10 minutes.
 
 Not tried: a server that refuses an image (only the one of the tests does), other models that see,
 and a helper in a large project.
