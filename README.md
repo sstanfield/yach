@@ -1,24 +1,74 @@
 # yach
 
-A terminal interface for coding agents, in Rust. It will run agents such as
-[goose](https://github.com/block/goose) over the
-[Agent Client Protocol](https://agentclientprotocol.com), in a full-screen
-interface with few dependencies.
+A terminal interface for coding agents, in Rust. Full-screen, with mouse support, few
+dependencies and no JavaScript. It runs
 
-Early work, but usable: `yach` runs `goose acp` in the current directory, `yach --
-AGENT` another agent. `/help` lists the commands, [docs/CONFIG.md](docs/CONFIG.md) describes
-the configuration file. `cargo run --example demo` shows the
-interface with a scripted agent. The plan is in [docs/DESIGN.md](docs/DESIGN.md).
+- **its own agent**, with any server that has an OpenAI chat API, on your machine or hosted;
+- **other agents** that speak the [Agent Client Protocol](https://agentclientprotocol.com), such as
+  [goose](https://github.com/block/goose) or opencode.
 
-The keys that are not obvious: Ctrl-J for a new line, Ctrl-O to fold, copy and
-select with the keyboard, Ctrl-C to stop the agent, Ctrl-D to quit. A prompt that you send while the agent works is read at
-its next step. The fields of the
-status line can be clicked. Drag selects and copies; with Shift (Option in iTerm2, Fn
-in Terminal.app) the terminal selects by itself.
+It is new, but usable.
 
-yach has an agent of its own as well, `yach --agent yach`. It is new. It reads
-and changes files, runs commands and keeps its sessions. It talks to any server with an OpenAI chat API, such as a local one:
-[docs/CONFIG.md](docs/CONFIG.md) shows how to set it up. For `https` it has `rustls`; built with
-`--no-default-features` it is smaller and runs `curl` instead.
+## Start
 
-Needs Rust 1.97 or later. MIT license.
+Needs Rust 1.97 or later.
+
+```
+cargo install --locked --git https://github.com/sstanfield/yach
+```
+
+Without a configuration `yach` runs `goose acp` in the current directory, and `yach -- AGENT`
+another program. For yach's own agent write `~/.config/yach/config.yaml`:
+
+```yaml
+agent: yach
+models:
+  local:
+    url: http://127.0.0.1:8000/v1
+```
+
+`/model` shows what the server has. [docs/CONFIG.md](docs/CONFIG.md) describes the file, with
+several models, tools of your own, MCP servers and skills.
+
+## Use
+
+`/help` lists all commands and keys. The ones that are not obvious:
+
+| | |
+|---|---|
+| Ctrl-J | A new line |
+| Ctrl-O | Fold, copy and select with the keyboard |
+| Ctrl-C, or Esc twice | Stop the agent |
+| Ctrl-D | Quit |
+| `/btw question` | Ask something on the side while the agent works. Esc closes it. |
+| `/agents` | Watch a subagent |
+| `/sessions` | Go back to an old session |
+
+A prompt that you send while the agent works is read at its next step. The fields of the status
+line can be clicked. Drag selects and copies; with Shift (Option in iTerm2, Fn in Terminal.app) the
+terminal selects by itself.
+
+## yach's own agent
+
+It reads and changes files, runs commands, gives searches to subagents and keeps its sessions.
+
+- **Modes:** `/mode plan`, `ask` (the default), `edit` and `auto` say what needs a question.
+- **Sandbox:** commands run in one by default, with `sandbox-exec` on macOS and `bwrap` (package
+  `bubblewrap`) on Linux. They can change only the project, temporary files and caches, but read
+  all of your files. `/sandbox` shows and changes it, and you can define your own.
+  [docs/SANDBOX.md](docs/SANDBOX.md) says what it does and what it does not.
+- **Skills:** `/skills` lists them, from `.agents/skills` in the project, `~/.agents/skills` and
+  `~/.claude/skills`.
+- **More:** `/project add DIR` to work in a second directory, `/compact`, `/jobs`, `/mcp`, `/shell`.
+
+Other agents have their own rules for all of this.
+
+For `https` yach has `rustls`. Built with `--no-default-features` it is smaller and runs `curl`
+instead.
+
+## Development
+
+`cargo run --example demo` shows the interface with a scripted agent. [docs/DESIGN.md](docs/DESIGN.md)
+is the design, [docs/HARNESS.md](docs/HARNESS.md) that of the agent.
+
+MIT license.

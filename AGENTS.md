@@ -1,8 +1,10 @@
 # yach: instructions for agents
 
-yach is a terminal interface for coding agents, in Rust. It drives goose over
-ACP now and will grow its own small harness later. Read `docs/DESIGN.md` before
+yach is a terminal interface for coding agents, in Rust. It drives other agents such
+as goose over ACP, and has a small harness of its own. Read `docs/DESIGN.md` before
 changing structure or behavior; it has the requirements and their ids.
+`docs/HARNESS.md` and `docs/SANDBOX.md` are about the harness, `docs/CONFIG.md` and
+`docs/config.yaml` are for users.
 
 ## Preferences
 

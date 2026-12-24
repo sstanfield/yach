@@ -1,12 +1,13 @@
 # yach design
 
-Status, 2026-12-22: milestones 1 and 4 are done, 0 except for CI. 2 and 3 are built
-and tested. Missing are a look at 2 in Terminal.app, and a day of real work with 3.
+Status, 2026-12-24: milestones 0, 1 and 4 are done. 2 and 3 are built and tested. Missing are
+a look at 2 in Terminal.app, and a day of real work with 3. Of what came after, 6 (MCP) and 7
+(an agent of its own) are built, see [HARNESS.md](HARNESS.md).
 
-yach is a terminal interface for coding agents, written in Rust (MIT license). The first
-version drives an external agent (goose) over the
-[Agent Client Protocol](https://agentclientprotocol.com). The agent sits behind
-an interface, so a small built-in harness can replace it later.
+yach is a terminal interface for coding agents, written in Rust (MIT license). It drives an
+external agent such as goose over the
+[Agent Client Protocol](https://agentclientprotocol.com), or its own small harness. Both sit
+behind one interface. For users there are [CONFIG.md](CONFIG.md) and [SANDBOX.md](SANDBOX.md).
 
 Contents: [Goals](#1-goals) · [Decisions](#2-decisions) ·
 [Architecture](#3-architecture) · [Backend interface](#4-backend-interface) ·
@@ -16,7 +17,7 @@ Contents: [Goals](#1-goals) · [Decisions](#2-decisions) ·
 
 ## 1. Goals
 
-1. Be a pleasant daily interface to goose, with no JavaScript anywhere.
+1. Be a pleasant daily interface to goose and to an agent of its own, with no JavaScript anywhere.
 2. Keep the agent replaceable. The UI must not know whether it is talking to
    goose, another ACP agent, or yach's own harness.
 3. Stay small: few dependencies, fast start, one binary.
@@ -40,7 +41,7 @@ Contents: [Goals](#1-goals) · [Decisions](#2-decisions) ·
 | D2 | Threads and `std::sync::mpsc`. No async runtime. | There are about five blocking byte streams. Threads handle that without tokio. |
 | D3 | Write our own JSON-RPC and ACP code. | The official SDK resolves to 75 crates (section 7). We need a small part of it, and MCP over stdio uses the same framing, so the code is used twice. |
 | D4 | `serde_json` for JSON, without `serde` derive. Decode `Value` into our own types by hand. | See section 7. |
-| D5 | Speak ACP v1 first, but shape the internal events like v2. | goose 1.64 only speaks v1. v2 is in preview and reports turn state as events, which also suits a built-in harness. |
+| D5 | Speak ACP v1 first, but shape the internal events like v2. | goose 1.64 only speaks v1. v2 is in preview and reports turn state as events, which also suits our own harness. |
 | D6 | Do not offer ACP's client file system or terminal methods. | They are optional in v1 and removed in v2. goose runs its own tools. |
 | D7 | One package with a library and a binary. Module boundaries are checked by a test. | Workspaces add ceremony this size does not need. |
 | D8 | Edition 2024, `rust-version = "1.97"`. | Matches sl-liner and sl-console, and is just inside the six month window. |
@@ -128,6 +129,8 @@ pub enum Command {
     Cancel { session: SessionId },
     AnswerPermission { request: PermissionId, answer: PermissionAnswer },
     SetOption { session: SessionId, option: String, value: String },
+    OpenSide { session: SessionId, side: SessionId }, // a question on the side
+    CloseSide { side: SessionId },
 }
 
 pub enum AgentEvent {
@@ -139,7 +142,8 @@ pub enum AgentEvent {
     Tool { session: SessionId, id: ToolId, patch: ToolPatch },
     Plan { session: SessionId, entries: Vec<PlanEntry> },
     Permission { session: SessionId, request: PermissionId, ask: PermissionAsk },
-    Options { .. }, Commands { .. }, Usage { .. }, Title { .. },
+    Options { .. }, Commands { .. }, Usage { .. }, Tokens { .. }, Title { .. },
+    Helper { session: SessionId, tool: ToolId, event: Box<AgentEvent> }, // of a subagent
     Steered { session: SessionId, id: SteerId, fate: Fate }, // Refused | Kept | Taken
     Failed { request: Request, message: String },    // all but prompts
     Warning(String),
@@ -166,10 +170,10 @@ must follow:
 The same set of contract tests runs against every backend. Only the crash of an agent
 is not tested with our own one: it cannot crash alone, its server can.
 
-**How the later backends fit.** A built-in harness runs its model loop on its
-own thread and sends these same events. Tools, permissions and MCP clients live
-behind it. The UI needs no changes, and that is the test of whether this
-interface is right.
+**Our own agent** is a backend as well. It runs its model loop on a thread for each
+session and sends these same events. Tools, permissions, the sandbox and MCP clients live
+behind it. What the UI had to learn for it (`Helper`, `OpenSide`, a question that is no
+permission) is there for any agent. HARNESS.md, H1, has the list.
 
 ## 5. ACP backend
 
@@ -534,7 +538,7 @@ with `i` or `n`, for insert and normal mode.
 | `/help` | Our commands, those of the agent, and the keys, as a list. Choosing a command types it. |
 | `/new` | An empty session |
 | `/sessions [all]` | Go back to a session of this directory, or of any |
-| `/mode [name]`, `/sandbox [name]`, `/model [name]` | Change it, from a list without a name |
+| `/mode [name]`, `/sandbox [name]`, `/model [name]` | Change it, from a list without a name. What there is comes from the agent: for our own one also the sandboxes of the user. |
 | `/effort [name]` | Change how much the model thinks, if the agent has an option of ACP's category `thought_level` |
 | `/thinking [on\|off]` | Show thoughts or hide them; without a word the other way round |
 | `/options` | Change any setting the agent has |
@@ -547,7 +551,11 @@ with `i` or `n`, for insert and normal mode.
 | `/quit` | Leave |
 | `/find text` | Go through the places with this text, from the last one up. Unfolds what it is in. Capitals count only if there are some. |
 
-Commands do not write to the transcript: that is for the work. They use the place of the
+**Commands of the agent** come from it, and `/help` and Tab show them too. Our own one has `/project`,
+`/compact`, `/shell`, `/jobs`, `/mcp` and `/skills` (HARNESS.md, SANDBOX.md). Their answers are in
+the transcript, and no model is asked for them.
+
+Our own commands do not write to the transcript: that is for the work. They use the place of the
 editor or the message in the status line.
 
 With a space in front a command goes to the agent, for one of the same name. Lists
@@ -784,13 +792,12 @@ Repository, package, lints and CI on macOS and Linux.
 
 - [x] sl-liner has what yach needs (pull request 25, `9c6002f`).
 - [x] sl-console has what yach needs (pull request 7, `9812b36`).
-- [ ] fmt, clippy with warnings denied, tests and docs run in CI on 1.97 and
-      stable. (The workflow is written but has not run, that needs a GitHub
-      repository. By hand on macOS its steps pass on stable, and on 1.97 except
-      clippy, which was not installed there.)
+- [x] fmt, clippy with warnings denied, tests and docs run in CI on 1.97 and
+      stable, on macOS and Linux. (Format only on stable. Sometimes GitHub has no
+      macOS machine for a run, then only the Linux ones count.)
 - [x] X1, X3 and X5 are enforced by `cargo test`, and were seen to fail when
       broken.
-- [ ] X4 is enforced by CI.
+- [x] X4 is enforced by CI.
 
 ### 1. ACP without a UI
 
@@ -852,15 +859,15 @@ configured.
 
 ### Later
 
-Each gets its own design first. The plan for 6 and 7, with a survey of what other
+Each gets its own design first. The one for 6 and 7, with a survey of what other
 harnesses do, is in [HARNESS.md](HARNESS.md).
 
 - **5. ACP v2**, once goose supports it or v2 leaves preview.
 - **6. MCP client** over stdio, on the same `rpc` and `process` code. Built, for
   yach's own agent. Other agents have their own configuration for servers.
 - **7. Built-in harness:** a model loop, read/edit/shell tools, permission
-  policy, saved sessions. Starts with a local model server over plain HTTP.
-  Exit condition: no changes in `ui`.
+  policy, sandbox, saved sessions. Built, steps 0 to 7 of its plan. The exit condition
+  was: no changes in `ui`. It held for the first version, H1 lists what came after.
 
 ## 10. Testing
 
