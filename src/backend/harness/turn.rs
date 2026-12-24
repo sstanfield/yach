@@ -5,13 +5,15 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use super::compact::{self, Reason};
 use super::context::{self, Context, LOST};
+use super::mcp;
 use super::model::Model;
 use super::model::chat::{self, Delta, Parser, RawCall, Reply};
 use super::model::http::{self, Piece};
@@ -31,6 +33,12 @@ use crate::model::{
 /// A server that sends nothing for so long is gone. Some send a call only when it is
 /// complete, and a long one takes minutes.
 const SILENCE: Duration = Duration::from_secs(10 * 60);
+
+/// How long to wait for MCP servers without a word about it.
+const SERVER_PATIENCE: Duration = Duration::from_secs(2);
+
+/// Tokens of their tools from which the user should know about it.
+const MANY_TOKENS: usize = 5000;
 
 /// The longest pause before the next try.
 const MAX_PAUSE: Duration = Duration::from_secs(60);
@@ -109,17 +117,25 @@ pub struct Turns {
     pub tools: Tools,
     /// The model thinks that it has the shell.
     pub knows_shell: bool,
+    /// MCP servers that nobody has asked yet how it went.
+    pub starting: Vec<(mcp::Entry, Receiver<Listed>)>,
+    /// Those that are there, and what to say about them.
+    pub servers: Vec<String>,
     /// Entries that wait until they can follow a prompt or the results of all calls.
     pub pending: Vec<Entry>,
     /// Where an answer is shown that is not for the user.
     pub aside: Option<ToolId>,
 }
 
+/// The tools of a server.
+pub type Listed = Result<Vec<mcp::Described>, mcp::Failure>;
+
 /// A command that a session does itself, with what follows it.
 pub enum Own<'a> {
     Project(&'a str),
     Compact(&'a str),
     Shell(&'a str),
+    Mcp,
 }
 
 /// The command in a prompt, if it is one. In the transcript it is the user's.
@@ -132,6 +148,7 @@ pub fn own_command(prompt: &str) -> Option<Own<'_>> {
         super::PROJECT => Some(Own::Project(rest)),
         super::COMPACT => Some(Own::Compact(rest)),
         super::SHELL => Some(Own::Shell(rest)),
+        super::MCP if rest.is_empty() => Some(Own::Mcp),
         _ => None,
     }
 }
@@ -331,9 +348,14 @@ impl Turns {
             });
             let mut tokens = Tokens::default();
             self.take(before);
-            let reason = if let Some(command) = own_command(&text) {
+            let command = own_command(&text);
+            if !matches!(command, Some(Own::Project(_) | Own::Shell(_))) {
+                self.wait_for_servers(&cancel);
+            }
+            let reason = if let Some(command) = command {
                 let (said, reason) = match command {
                     Own::Project(rest) => (self.project(rest), StopReason::Done),
+                    Own::Mcp => (self.about_servers(), StopReason::Done),
                     Own::Shell(what) => (self.shell(what), StopReason::Done),
                     Own::Compact(focus) => self.compact_now(focus, &cancel, &mut tokens),
                 };
@@ -396,6 +418,89 @@ impl Turns {
             }
             Err(why) => (String::new(), why.into()),
         }
+    }
+
+    // ----- MCP servers -----
+
+    /// All at once, each in a thread of its own.
+    pub fn start_servers(&mut self, entries: Vec<mcp::Entry>) {
+        for entry in entries {
+            let (sender, listed) = mpsc::channel();
+            let servers = Arc::clone(&self.common.servers);
+            let (one, place) = (entry.clone(), self.place.for_server());
+            thread::spawn(move || {
+                // Nobody has to cancel it: it has a limit, and ends when the servers do.
+                let _ = sender.send(servers.list(&one, &place, &Cancel::default()));
+            });
+            self.starting.push((entry, listed));
+        }
+    }
+
+    /// The tools are at the start of a request, so all of them have to be known before the
+    /// first one.
+    fn wait_for_servers(&mut self, cancel: &Cancel) {
+        if self.starting.is_empty() {
+            return;
+        }
+        let start = Instant::now();
+        let mut has_told = false;
+        let mut size = 0;
+        while let Some((entry, listed)) = self.starting.first() {
+            let listed = match listed.recv_timeout(TICK) {
+                Ok(listed) => listed,
+                Err(RecvTimeoutError::Disconnected) => Err(mcp::Failure::Cancelled),
+                Err(RecvTimeoutError::Timeout) => {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    if !has_told && start.elapsed() > SERVER_PATIENCE {
+                        has_told = true;
+                        let text = format!("waiting for the MCP server {:?}", entry.name);
+                        self.send(AgentEvent::Warning(text));
+                    }
+                    continue;
+                }
+            };
+            let (entry, _) = self.starting.remove(0);
+            let name = &entry.name;
+            match listed {
+                Ok(described) => {
+                    let all = described.len();
+                    let (tools, warnings) =
+                        tools::mcp::tools(&entry, described, &self.common.servers);
+                    for text in warnings {
+                        self.send(AgentEvent::Warning(text));
+                    }
+                    let names: Vec<_> = tools.iter().map(tools::mcp::Remote::name).collect();
+                    let names = names.join(", ");
+                    self.servers
+                        .push(format!("- {name}, {} of {all} tools: {names}", tools.len()));
+                    size += tools.iter().map(tools::mcp::Remote::size).sum::<usize>();
+                    self.tools.add(tools);
+                }
+                Err(why) => {
+                    let why = why.to_string();
+                    self.servers.push(format!("- {name}: not used, {why}"));
+                    let text = format!("the MCP server {name:?} is not used: {why}");
+                    self.send(AgentEvent::Warning(text));
+                }
+            }
+        }
+        if size / 4 > MANY_TOKENS {
+            self.send(AgentEvent::Warning(format!(
+                "the tools of the MCP servers take about {} tokens of every request. \"tools\" of \
+                 a server in the configuration says which ones to use",
+                size / 4
+            )));
+        }
+        self.context.set_tools(self.tools.declared());
+    }
+
+    fn about_servers(&self) -> String {
+        if self.servers.is_empty() {
+            return "There is no MCP server. \"mcpServers\" in the configuration has them.".into();
+        }
+        self.servers.join("\n")
     }
 
     // ----- the shell -----

@@ -9,6 +9,7 @@
 
 mod compact;
 mod context;
+pub mod mcp;
 pub mod model;
 mod models;
 mod permission;
@@ -32,6 +33,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use self::context::Context;
+use self::mcp::Servers;
 use self::model::Model;
 use self::models::Models;
 pub use self::permission::Mode;
@@ -53,7 +55,15 @@ const KEEP_OUTPUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How long the work may take to stop when nobody said how long.
 const DROP_GRACE: Duration = Duration::from_secs(2);
 
-pub type ProjectTools = Box<dyn Fn(&Path) -> (Vec<ToolEntry>, Vec<String>) + Send + Sync>;
+/// What a project brings that runs something, and what the user should know about it.
+#[derive(Default)]
+pub struct Brought {
+    pub tools: Vec<ToolEntry>,
+    pub servers: Vec<mcp::Entry>,
+    pub warnings: Vec<String>,
+}
+
+pub type FindBrought = Box<dyn Fn(&Path) -> Brought + Send + Sync>;
 
 /// What the agent needs to know.
 pub struct Settings {
@@ -82,9 +92,10 @@ pub struct Settings {
     pub skills: Vec<PathBuf>,
     /// Commands that are tools too.
     pub tools: Vec<ToolEntry>,
-    /// Finds those of a project, and what the user should know about them. Only for one that
-    /// the user trusts.
-    pub project_tools: Option<ProjectTools>,
+    /// Programs that bring tools.
+    pub servers: Vec<mcp::Entry>,
+    /// Finds those of a project. Only for one that the user trusts.
+    pub find_brought: Option<FindBrought>,
     /// Requests to the model in a turn, while the user is there to go on.
     pub max_steps: u32,
     /// The same for the mode `auto`, and how long a turn may take. `None` is no limit.
@@ -115,7 +126,8 @@ impl Settings {
             shell: true,
             skills: Vec::new(),
             tools: Vec::new(),
-            project_tools: None,
+            servers: Vec::new(),
+            find_brought: None,
             max_steps: 100,
             auto_steps: None,
             auto_time: None,
@@ -142,7 +154,9 @@ struct Common {
     shell: bool,
     skills: Vec<PathBuf>,
     tools: Vec<ToolEntry>,
-    project_tools: Option<ProjectTools>,
+    server_entries: Vec<mcp::Entry>,
+    servers: Arc<Servers>,
+    find_brought: Option<FindBrought>,
     max_steps: u32,
     auto_steps: Option<u32>,
     auto_time: Option<Duration>,
@@ -327,7 +341,8 @@ impl HarnessBackend {
             shell,
             skills,
             tools,
-            project_tools,
+            servers,
+            find_brought,
             max_steps,
             auto_steps,
             auto_time,
@@ -385,7 +400,9 @@ impl HarnessBackend {
                 shell,
                 skills,
                 tools,
-                project_tools,
+                server_entries: servers,
+                servers: Arc::new(Servers::new()),
+                find_brought,
                 max_steps,
                 auto_steps,
                 auto_time,
@@ -476,7 +493,7 @@ impl HarnessBackend {
                 ));
             }
             let (others, readable) = open_directories(&common, &cwd, &mut warnings);
-            let commands = commands(&common, &cwd, &mut warnings);
+            let (commands, servers) = brought(&common, &cwd, &mut warnings);
             let tools = Tools::new(common.shell, &commands);
             let mut turns = Turns {
                 place: Place {
@@ -502,6 +519,8 @@ impl HarnessBackend {
                 has_planned: false,
                 tools,
                 knows_shell: true,
+                starting: Vec::new(),
+                servers: Vec::new(),
                 pending: Vec::new(),
                 aside: None,
                 id: id.clone(),
@@ -509,6 +528,8 @@ impl HarnessBackend {
                 common,
                 events: events.clone(),
             };
+            // Meanwhile the user can write. The first request waits for them.
+            turns.start_servers(servers);
             warnings.extend(turns.replay(entries, keep_thoughts));
             turns.send(AgentEvent::SessionStarted {
                 session: id.clone(),
@@ -532,6 +553,11 @@ impl HarnessBackend {
                         description: "whether the model can run commands".into(),
                         hint: Some("[on|off]".into()),
                     },
+                    AgentCommand {
+                        name: MCP.into(),
+                        description: "the MCP servers and their tools".into(),
+                        hint: None,
+                    },
                 ],
             });
             warnings
@@ -550,7 +576,12 @@ impl HarnessBackend {
             session.close();
         }
         // Nobody sends anything: this waits for the last thread.
+        let start = Instant::now();
         let _ = self.ended.recv_timeout(grace);
+        let left = grace.saturating_sub(start.elapsed());
+        self.common
+            .servers
+            .stop(left.min(Duration::from_millis(500)));
         // Only if it is empty: the user may want what is in there. The system clears it.
         if let Some(dir) = &self.common.temp {
             let _ = fs::remove_dir(dir);
@@ -562,6 +593,7 @@ impl HarnessBackend {
 const PROJECT: &str = "project";
 const COMPACT: &str = "compact";
 const SHELL: &str = "shell";
+const MCP: &str = "mcp";
 
 /// The other projects and what may be read: from the configuration, and what yach knows.
 fn open_directories(
@@ -590,25 +622,39 @@ fn open_directories(
     (others, readable)
 }
 
-/// The commands that are tools, of the user and of the project.
-fn commands(common: &Common, cwd: &Path, warnings: &mut Vec<String>) -> Vec<ToolEntry> {
-    let mut all = common.tools.clone();
-    if let Some(find) = &common.project_tools {
-        let (tools, problems) = find(cwd);
-        warnings.extend(problems);
-        for tool in tools {
-            // The user's own one has the name.
-            if all.iter().any(|other| other.name == tool.name) {
-                let name = &tool.name;
-                warnings.push(format!(
-                    "the tool {name:?} of the project is not used, yours has the same name"
-                ));
-            } else {
-                all.push(tool);
-            }
+/// The commands that are tools and the servers, of the user and of the project.
+fn brought(
+    common: &Common,
+    cwd: &Path,
+    warnings: &mut Vec<String>,
+) -> (Vec<ToolEntry>, Vec<mcp::Entry>) {
+    let (mut tools, mut servers) = (common.tools.clone(), common.server_entries.clone());
+    let Some(find) = &common.find_brought else {
+        return (tools, servers);
+    };
+    let found = find(cwd);
+    warnings.extend(found.warnings);
+    // The user's own ones have their names.
+    let mut taken = |what: &str, name: &str| {
+        warnings.push(format!(
+            "the {what} {name:?} of the project is not used, yours has the same name"
+        ));
+    };
+    for tool in found.tools {
+        if tools.iter().any(|other| other.name == tool.name) {
+            taken("tool", &tool.name);
+        } else {
+            tools.push(tool);
         }
     }
-    all
+    for server in found.servers {
+        if servers.iter().any(|other| other.name == server.name) {
+            taken("MCP server", &server.name);
+        } else {
+            servers.push(server);
+        }
+    }
+    (tools, servers)
 }
 
 /// Open the file of a session that belongs to this directory.

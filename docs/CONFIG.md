@@ -62,7 +62,8 @@ and yach does not change it.
 | `read` | A list of directories that may be read without a question | Only what [SANDBOX.md](SANDBOX.md) lists |
 | `write` | A list of directories that count as projects, besides the one yach starts in | None |
 | `tools` | Names, each with a command that the model can use as a tool, see below | None |
-| `trusted` | A list of directories. Projects in them may bring tools of their own. | None |
+| `mcpServers` | Names, each with a program that brings tools over MCP, see below | None |
+| `trusted` | A list of directories. Projects in them may bring tools and MCP servers of their own. | None |
 | `auto` | `steps` and `minutes`, limits of a turn in the mode `auto` | No limits |
 
 What a session starts with can be changed in it: `/model`, `/mode`, `/effort`, `/sandbox` and
@@ -169,10 +170,50 @@ tools:
 - The tools stay when the shell is off, with `/shell off`. Think about what they run: a test runs
   code that the model has written.
 
+### MCP servers
+
+A server is a program that brings tools. The form is the one of other clients, so an entry can be
+copied, also as JSON:
+
+```yaml
+mcpServers:
+  tickets:
+    command: tickets-mcp
+    args: [--project, yach]
+    env: {TICKETS_TOKEN: "..."}
+    allow: [search, show]
+```
+
+| Key | Value | Without it |
+|---|---|---|
+| `command` | The program, a single word | It has to be there |
+| `args` | A list of its arguments | None |
+| `env` | More environment variables | It has yours, without the keys of models |
+| `tools` | A list of its tools to use. Each one is in every request, so with many it is good to choose. | All |
+| `allow` | A list of its tools that need no question, in every mode | All ask, as `shell` does |
+| `sandbox` | `false`: it runs outside of the sandbox | `true` |
+| `timeout` | Seconds for one call, at most 3600 | `120` |
+| `protocol` | `2026-07-28` for a server that speaks only this version, and says nothing to an older client. `2025-11-25` changes nothing. | yach finds out |
+| `type` | Only `stdio`. Servers with a `url` cannot be used yet. | `stdio` |
+
+- `/mcp` shows the servers and their tools. The model sees them as `mcp__SERVER__TOOL`.
+- A server starts with the session, in the directory of the project. The first prompt waits for
+  it, up to a minute. One that does not work gives a warning, and the rest goes on without it.
+- yach checks no paths in the arguments, since it cannot know what they mean. What limits a server
+  is the sandbox: it can change files only in the project, `$TMPDIR` and caches. One that keeps
+  its data elsewhere needs that directory in `write`, or `sandbox: false`.
+- It starts again at the next call if it has ended, and if you change the sandbox or the projects
+  of the session. What it has remembered is gone then.
+- New tools of a server count from the next session on: the list is at the start of each request.
+- It is not stopped by `/shell off`.
+
+### What a project brings
+
 **Tools of a project** are in its `.agents/yach.yaml` (or `.yml`, `.json`), in the same form under
-`tools:`. yach uses them only if the directory, or one above it, is in `trusted`. Without that it
+`tools:` and `mcpServers:`. yach uses them only if the directory, or one above it, is in `trusted`. Without that it
 says that there are some. There `ask` and `sandbox` cannot be `false`, since the model could change
-this file for the next session. If a name is in both files, yours counts. Tools of a project that
+this file for the next session. For the same reason a server cannot have `allow` there, and runs
+only in a sandbox, never without one. If a name is in both files, yours counts. Tools of a project that
 came with `/project add` are not used.
 
 ## The format

@@ -5,6 +5,7 @@ mod command;
 mod edit;
 pub mod files;
 mod glob;
+pub mod mcp;
 pub mod plan;
 mod read;
 mod search;
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 
 pub use self::command::Entry;
 pub use self::files::Seen;
+pub use self::shell::environment;
 use super::repair;
 use super::sandbox::{Sandbox, State};
 use crate::model::{Diff, Location, ToolKind};
@@ -73,6 +75,22 @@ pub struct Place {
 }
 
 impl Place {
+    /// For the start of a server, which happens in another thread.
+    pub fn for_server(&self) -> Self {
+        Self {
+            cwd: self.cwd.clone(),
+            is_home: self.is_home,
+            others: self.others.clone(),
+            readable: self.readable.clone(),
+            outputs: self.outputs.clone(),
+            temp: self.temp.clone(),
+            hidden: self.hidden.clone(),
+            sandbox: Arc::clone(&self.sandbox),
+            sandboxed: self.sandboxed,
+            seen: Seen::default(),
+        }
+    }
+
     /// The directories that the work is in.
     pub fn projects(&self) -> impl Iterator<Item = &Path> {
         let first = (!self.is_home).then_some(&self.cwd);
@@ -95,6 +113,8 @@ pub struct Spec {
 pub enum Need {
     Nothing,
     Run,
+    /// A tool that somebody else has made.
+    Use,
     /// And what is wrong with the path.
     ReadOutside(String),
     /// To change a file of the project.
@@ -210,6 +230,14 @@ impl Tools {
         tools
     }
 
+    /// More at the end.
+    pub fn add(&mut self, tools: Vec<mcp::Remote>) {
+        let tools = tools
+            .into_iter()
+            .map(|tool| Arc::new(tool) as Arc<dyn Tool>);
+        self.all.extend(tools);
+    }
+
     /// The same with what is turned off.
     pub fn everything(&self) -> Self {
         Self {
@@ -268,6 +296,18 @@ pub fn limit(text: &mut String, room: usize) {
         let note = "\n[The middle was cut out, it is too long. Ask for less at once.]\n";
         text.replace_range(start..end, note);
     }
+}
+
+/// Arguments as the user is shown them.
+fn fields(args: &Value) -> Vec<(String, String)> {
+    let text = |value: &Value| match value {
+        Value::String(text) => text.clone(),
+        value => value.to_string(),
+    };
+    let fields = args.as_object().into_iter().flatten();
+    fields
+        .map(|(name, value)| (name.clone(), text(value)))
+        .collect()
 }
 
 /// An argument that is a text. The schema was checked before.

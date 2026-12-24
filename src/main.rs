@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use yach::app;
 use yach::backend::acp::AcpBackend;
-use yach::backend::harness::{HarnessBackend, Mode, Settings, ToolEntry, model, sandbox};
+use yach::backend::harness::{
+    Brought, HarnessBackend, Mode, Settings, ToolEntry, mcp, model, sandbox,
+};
 use yach::backend::{Backend, Tap, Way};
 use yach::cli::{self, Action, Agent};
 use yach::config::{self, Config, Sandbox, Word};
@@ -176,7 +178,8 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
         .into();
     settings.tools = config.tools.iter().map(tool_entry).collect();
     let trusted = trusted(config);
-    settings.project_tools = Some(Box::new(move |cwd| project_tools(cwd, &trusted)));
+    settings.find_brought = Some(Box::new(move |cwd| brought(cwd, &trusted)));
+    settings.servers = config.servers.iter().map(server_entry).collect();
     settings.read.clone_from(&config.read);
     settings.write.clone_from(&config.write);
     settings.auto_steps = config.auto_steps;
@@ -219,12 +222,26 @@ fn trusted(config: &Config) -> Vec<PathBuf> {
     dirs.filter_map(|dir| dir.canonicalize().ok()).collect()
 }
 
-/// The tools that a project brings, if the user trusts it, and what the user should know.
-fn project_tools(cwd: &Path, trusted: &[PathBuf]) -> (Vec<ToolEntry>, Vec<String>) {
-    let nothing = |why| (Vec::new(), vec![why]);
+fn server_entry((name, server): (&String, &config::Server)) -> mcp::Entry {
+    let mut entry = mcp::Entry::new(name, server.command.clone());
+    entry.env.clone_from(&server.env);
+    entry.tools.clone_from(&server.tools);
+    entry.allow.clone_from(&server.allow);
+    entry.in_sandbox = server.sandbox;
+    entry.timeout = server.timeout.map_or(entry.timeout, Duration::from_secs);
+    entry.is_new = server.is_new;
+    entry
+}
+
+/// What a project brings, if the user trusts it.
+fn brought(cwd: &Path, trusted: &[PathBuf]) -> Brought {
+    let nothing = |why| Brought {
+        warnings: vec![why],
+        ..Brought::default()
+    };
     let (file, dir) = match config::project_file(cwd) {
         Ok(Some(found)) => found,
-        Ok(None) => return (Vec::new(), Vec::new()),
+        Ok(None) => return Brought::default(),
         Err(why) => return nothing(why),
     };
     if !trusted.iter().any(|known| dir.starts_with(known)) {
@@ -235,9 +252,18 @@ fn project_tools(cwd: &Path, trusted: &[PathBuf]) -> (Vec<ToolEntry>, Vec<String
             dir.display()
         ));
     }
-    match config::project_tools(&file) {
-        Ok(tools) => (tools.iter().map(tool_entry).collect(), Vec::new()),
-        Err(why) => nothing(why),
+    let brought = match config::brought(&file) {
+        Ok(brought) => brought,
+        Err(why) => return nothing(why),
+    };
+    let mut servers: Vec<_> = brought.servers.iter().map(server_entry).collect();
+    for server in &mut servers {
+        server.is_from_project = true;
+    }
+    Brought {
+        tools: brought.tools.iter().map(tool_entry).collect(),
+        servers,
+        warnings: Vec::new(),
     }
 }
 

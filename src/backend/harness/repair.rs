@@ -218,10 +218,20 @@ fn fit(value: &mut Value, schema: &Value, path: &str) -> Result<(), String> {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
+            // Tools of others can say that they take more.
+            let more = schema.get("additionalProperties");
+            let takes_more = more.is_some_and(|more| *more != Value::Bool(false));
             for (name, value) in fields.iter_mut() {
-                let schema = known.get(name).ok_or_else(|| {
-                    format!("There is no argument {}, only: {}.", within(name), names())
-                })?;
+                let Some(schema) = known.get(name) else {
+                    if takes_more {
+                        continue;
+                    }
+                    let names = names();
+                    return Err(format!(
+                        "There is no argument {}, only: {names}.",
+                        within(name)
+                    ));
+                };
                 fit(value, schema, &within(name))?;
             }
             let missing = known

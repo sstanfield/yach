@@ -108,6 +108,7 @@ fn group(need: &Need) -> Option<&'static str> {
     Some(match need {
         Need::Nothing => return None,
         Need::Run => "run",
+        Need::Use => "use",
         Need::ReadOutside(_) => "read outside",
         Need::Write => "write",
         Need::WriteOutside(_) => "write outside",
@@ -126,7 +127,7 @@ impl Rules {
                 "Not allowed: the user wants a plan first, so no file is changed. Say what you \
                  would change. The user switches the mode when it is good.",
             ),
-            (Need::Nothing | Need::Run | Need::Write, Mode::Auto) => Decision::Run,
+            (Need::Nothing | Need::Run | Need::Use | Need::Write, Mode::Auto) => Decision::Run,
             (Need::Write, Mode::Edit) => Decision::Run,
             _ if allowed() => Decision::Run,
             _ => Decision::Ask,
@@ -162,6 +163,8 @@ pub fn options(intent: &Intent) -> Vec<PermissionOption> {
     let dir = dir.filter(|_| !is_secret);
     let (same, all) = match intent.need {
         Need::Run => ("Allow exactly this command", Some("Allow every command")),
+        // Not all of them: each can do something else.
+        Need::Use => ("Allow every use of this tool", None),
         Need::Write => (
             "Allow changes to this file",
             Some("Allow changes to all files of the project"),
@@ -216,6 +219,7 @@ mod tests {
         for (need, all) in [
             (Need::Nothing, ["run", "run", "run", "run"]),
             (Need::Run, ["ask", "ask", "ask", "run"]),
+            (Need::Use, ["ask", "ask", "ask", "run"]),
             (Need::Write, ["refuse", "ask", "run", "run"]),
             (Need::ReadOutside(why()), ["ask", "ask", "ask", "ask"]),
             (Need::WriteOutside(why()), ["refuse", "ask", "ask", "ask"]),

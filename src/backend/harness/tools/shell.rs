@@ -283,6 +283,13 @@ impl Fresh {
     }
 }
 
+/// A text within the limits: all of it, or its end with the name of a file that has all.
+pub fn kept(text: &str, place: &Place) -> String {
+    let mut kept = Kept::new(place.outputs.as_deref());
+    kept.add(text.as_bytes());
+    kept.finish()
+}
+
 /// The end of the output, and a file with all of it if that is too long.
 struct Kept<'a> {
     dir: Option<&'a Path>,

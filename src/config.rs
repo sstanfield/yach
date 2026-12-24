@@ -91,6 +91,33 @@ pub struct Tool {
     pub paths: Vec<String>,
 }
 
+/// A program that brings tools over MCP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Server {
+    /// The program and its arguments.
+    pub command: Vec<String>,
+    pub env: Vec<(String, String)>,
+    /// The tools to use. `None` is all of them.
+    pub tools: Option<Vec<String>>,
+    /// Those that run without a question.
+    pub allow: Vec<String>,
+    pub sandbox: bool,
+    /// In seconds.
+    pub timeout: Option<u64>,
+    /// It speaks only the protocol of 2026-07-28.
+    pub is_new: bool,
+}
+
+/// What a project brings that runs something.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Brought {
+    pub tools: BTreeMap<String, Tool>,
+    pub servers: BTreeMap<String, Server>,
+}
+
+/// The versions of MCP that a server can be said to speak.
+const PROTOCOLS: [&str; 2] = ["2025-11-25", "2026-07-28"];
+
 /// What a tool can do, for the interface and the rules about paths.
 pub const KINDS: [&str; 8] = [
     "read", "search", "edit", "delete", "move", "execute", "fetch", "other",
@@ -118,6 +145,7 @@ pub struct Config {
     /// Whether its model can run any command.
     pub shell: bool,
     pub tools: BTreeMap<String, Tool>,
+    pub servers: BTreeMap<String, Server>,
     /// Directories whose own tools may be used.
     pub trusted: Vec<String>,
     /// Directories that the agent that is built in may read, and those it works in too.
@@ -146,6 +174,7 @@ impl Default for Config {
             sandbox: None,
             shell: true,
             tools: BTreeMap::new(),
+            servers: BTreeMap::new(),
             trusted: Vec::new(),
             read: Vec::new(),
             write: Vec::new(),
@@ -256,6 +285,7 @@ impl Config {
                     config.sandbox = Some(sandbox.ok_or_else(|| wrong(what))?);
                 }
                 "tools" => config.tools = parse_tools(key, value)?,
+                "mcpServers" => config.servers = parse_servers(key, value)?,
                 "read" | "write" | "trusted" => {
                     // One from here would be another one for each project.
                     let is_whole =
@@ -331,9 +361,23 @@ impl Config {
 }
 
 /// All keys of the file, and those of a model.
-const KEYS: [&str; 15] = [
-    "agent", "agents", "auto", "editor", "effort", "mode", "model", "models", "read", "sandbox",
-    "shell", "thinking", "tools", "trusted", "write",
+const KEYS: [&str; 16] = [
+    "agent",
+    "agents",
+    "auto",
+    "editor",
+    "effort",
+    "mcpServers",
+    "mode",
+    "model",
+    "models",
+    "read",
+    "sandbox",
+    "shell",
+    "thinking",
+    "tools",
+    "trusted",
+    "write",
 ];
 const MODEL_KEYS: [&str; 8] = [
     "context", "efforts", "key", "key_env", "model", "request", "thoughts", "url",
@@ -348,6 +392,10 @@ const TOOL_KEYS: [&str; 8] = [
     "paths",
     "sandbox",
     "timeout",
+];
+
+const SERVER_KEYS: [&str; 9] = [
+    "allow", "args", "command", "env", "protocol", "sandbox", "timeout", "tools", "type",
 ];
 
 fn error(line: usize, message: impl Into<String>) -> ConfigError {
@@ -469,11 +517,7 @@ fn parse_tool(name: &Key, value: &Node) -> Result<Tool, ConfigError> {
             }
             "ask" => tool.ask = bool()?,
             "sandbox" => tool.sandbox = bool()?,
-            "timeout" => {
-                let seconds = value.count().filter(|seconds| *seconds <= MAX_TIMEOUT);
-                let what = format!("from 1 to {MAX_TIMEOUT} seconds");
-                tool.timeout = Some(seconds.ok_or_else(|| wrong(&what))?);
-            }
+            "timeout" => tool.timeout = Some(parse_timeout(key, value)?),
             "paths" => {
                 let what = "a list of names in \"input\"";
                 tool.paths = words_of(value).ok_or_else(|| wrong(what))?;
@@ -503,6 +547,85 @@ fn parse_tool(name: &Key, value: &Node) -> Result<Tool, ConfigError> {
     Ok(tool)
 }
 
+fn parse_servers(key: &Key, value: &Node) -> Result<BTreeMap<String, Server>, ConfigError> {
+    let servers = value.map();
+    let servers = servers.ok_or_else(|| wrong(key, "names of servers and what they are"))?;
+    let server = |(name, one): &(Key, Node)| Ok((name.name.clone(), parse_server(name, one)?));
+    servers.iter().map(server).collect()
+}
+
+fn parse_server(name: &Key, value: &Node) -> Result<Server, ConfigError> {
+    // It is a part of the names of its tools.
+    let is_part = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if name.name.is_empty() || name.name.len() > 32 || !name.name.chars().all(is_part) {
+        let text = "the name of a server can have up to 32 letters, digits, _ and -";
+        return Err(error(name.line, format!("{:?}: {text}", name.name)));
+    }
+    let mut server = Server {
+        command: Vec::new(),
+        env: Vec::new(),
+        tools: None,
+        allow: Vec::new(),
+        sandbox: true,
+        timeout: None,
+        is_new: false,
+    };
+    let mut args = Vec::new();
+    let what = "a \"command\", and \"args\" if it has some";
+    for (key, value) in value.map().ok_or_else(|| wrong(name, what))? {
+        let wrong = |what: &str| wrong(key, what);
+        let names = || words_of(value).ok_or_else(|| wrong("a list of names of its tools"));
+        match key.name.as_str() {
+            "command" => {
+                let program = value.text();
+                let what = "a program. Its arguments are in \"args\"";
+                server.command = vec![program.ok_or_else(|| wrong(what))?.into()];
+            }
+            "args" => args = words_of(value).ok_or_else(|| wrong("a list of arguments"))?,
+            "env" => {
+                let text = |(name, value): &(Key, Node)| {
+                    let value = match &value.kind {
+                        Kind::Text(text) => text.as_str(),
+                        _ => value.text()?,
+                    };
+                    let is_name = !name.name.is_empty() && !name.name.contains(['=', '\0']);
+                    (is_name && !value.contains('\0')).then(|| (name.name.clone(), value.into()))
+                };
+                let env = value.map().and_then(|env| env.iter().map(text).collect());
+                server.env = env.ok_or_else(|| wrong("names of variables and their texts"))?;
+            }
+            "tools" => server.tools = Some(names()?),
+            "allow" => server.allow = names()?,
+            "sandbox" => {
+                server.sandbox = value.bool().ok_or_else(|| wrong("true or false"))?;
+            }
+            "timeout" => server.timeout = Some(parse_timeout(key, value)?),
+            "protocol" => {
+                let version = value.text().filter(|version| PROTOCOLS.contains(version));
+                let version = version.ok_or_else(|| wrong(&PROTOCOLS.join(" or ")))?;
+                server.is_new = version == "2026-07-28";
+            }
+            // Other clients have it.
+            "type" if value.text() == Some("stdio") => {}
+            "type" | "url" | "headers" => {
+                let text = "yach can use only servers that it starts itself, with \"command\"";
+                return Err(error(key.line, text));
+            }
+            _ => return Err(unknown(key, &SERVER_KEYS)),
+        }
+    }
+    if server.command.is_empty() {
+        return Err(wrong(name, what));
+    }
+    server.command.append(&mut args);
+    Ok(server)
+}
+
+fn parse_timeout(key: &Key, value: &Node) -> Result<u64, ConfigError> {
+    let seconds = value.count().filter(|seconds| *seconds <= MAX_TIMEOUT);
+    seconds.ok_or_else(|| wrong(key, &format!("from 1 to {MAX_TIMEOUT} seconds")))
+}
+
 /// The names in `{name}`.
 fn marks(word: &str) -> impl Iterator<Item = &str> {
     let is_part = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
@@ -524,29 +647,41 @@ pub fn project_file(cwd: &Path) -> Result<Option<(PathBuf, PathBuf)>, String> {
     Ok(None)
 }
 
-/// The tools in it. What takes a protection away is up to the user's own file: the model
+/// The tools and servers in it. What takes a protection away is up to the user's own file: the model
 /// could write this one for the next session.
-pub fn project_tools(file: &Path) -> Result<BTreeMap<String, Tool>, String> {
+pub fn brought(file: &Path) -> Result<Brought, String> {
     let failed = |why: &dyn fmt::Display| format!("{}: {why}", file.display());
     let text = std::fs::read_to_string(file).map_err(|err| failed(&err))?;
     parse_project(&text).map_err(|err| failed(&err))
 }
 
-fn parse_project(text: &str) -> Result<BTreeMap<String, Tool>, ConfigError> {
+fn parse_project(text: &str) -> Result<Brought, ConfigError> {
     let root = yaml::parse(text)?;
-    let mut tools = BTreeMap::new();
+    let mut brought = Brought::default();
     for (key, value) in root.map().unwrap_or_default() {
-        if key.name != "tools" {
-            return Err(unknown(key, &["tools"]));
-        }
-        tools = parse_tools(key, value)?;
-        let open = tools.iter().find(|(_, tool)| !tool.ask || !tool.sandbox);
-        if let Some((name, _)) = open {
-            let text = "\"ask\" and \"sandbox\" can be off only in your own configuration";
-            return Err(error(key.line, format!("{name:?}: {text}")));
+        let (open, text) = match key.name.as_str() {
+            "tools" => {
+                brought.tools = parse_tools(key, value)?;
+                let mut tools = brought.tools.iter();
+                let open = tools.find(|(_, tool)| !tool.ask || !tool.sandbox);
+                let text = "\"ask\" and \"sandbox\" can be off";
+                (open.map(|(name, _)| name), text)
+            }
+            "mcpServers" => {
+                brought.servers = parse_servers(key, value)?;
+                let mut servers = brought.servers.iter();
+                let open = servers.find(|(_, one)| !one.allow.is_empty() || !one.sandbox);
+                let text = "\"allow\" can be there and \"sandbox\" off";
+                (open.map(|(name, _)| name), text)
+            }
+            _ => return Err(unknown(key, &["mcpServers", "tools"])),
+        };
+        if let Some(name) = open {
+            let text = format!("{name:?}: {text} only in your own configuration");
+            return Err(error(key.line, text));
         }
     }
-    Ok(tools)
+    Ok(brought)
 }
 
 /// Names that the server knows, or names with what they add to a request.
@@ -810,7 +945,12 @@ write: [/a]
         let config = Config::parse(example).unwrap();
         assert_eq!(config.model.as_deref(), Some("local"));
         let docs = include_str!("../docs/CONFIG.md");
-        for key in KEYS.iter().chain(&MODEL_KEYS).chain(&TOOL_KEYS) {
+        for key in KEYS
+            .iter()
+            .chain(&MODEL_KEYS)
+            .chain(&TOOL_KEYS)
+            .chain(&SERVER_KEYS)
+        {
             assert!(
                 docs.contains(&format!("\n| `{key}` |")),
                 "{key} in CONFIG.md"
@@ -881,13 +1021,55 @@ write: [/a]
     }
 
     #[test]
+    fn servers() {
+        let parse = |text: &str| Config::parse(&format!("mcpServers: {{x: {text}}}"));
+        // As other programs have it, in JSON.
+        let json = r#"{"command": "npx", "args": ["-y", "x"], "env": {"A": "1", "B": ""}, "type": "stdio"}"#;
+        let server = parse(json).unwrap().servers.remove("x").unwrap();
+        assert_eq!(server.command, ["npx", "-y", "x"]);
+        assert_eq!(
+            server.env,
+            [("A".into(), "1".into()), ("B".into(), String::new())]
+        );
+        assert!(server.sandbox && !server.is_new && server.tools.is_none());
+        let text = "{args: [b], command: a, protocol: 2026-07-28, tools: [], allow: [t], \
+                    sandbox: off, timeout: 9}";
+        let server = parse(text).unwrap().servers.remove("x").unwrap();
+        assert_eq!(
+            (server.command.join(" "), server.timeout),
+            ("a b".into(), Some(9))
+        );
+        assert!(!server.sandbox && server.is_new && server.tools == Some(Vec::new()));
+        for (text, part) in [
+            ("{args: [a]}", "a \"command\""),
+            ("{command: [a, b]}", "in \"args\""),
+            ("{command: a, url: b}", "starts itself"),
+            ("{type: http, command: a}", "starts itself"),
+            ("{command: a, env: {A: true}}", "names of variables"),
+            (
+                "{command: a, protocol: 2024-11-05}",
+                "2025-11-25 or 2026-07-28",
+            ),
+            ("{command: a, allow: b}", "names of its tools"),
+        ] {
+            let message = parse(text).unwrap_err().message;
+            assert!(message.contains(part), "{text}: {message}");
+        }
+        assert!(Config::parse("mcpServers: {a.b: {command: a}}").is_err());
+    }
+
+    #[test]
     fn tools_of_a_project() {
         let tool = "tools: {x: {description: d, command: [a]}}";
-        assert_eq!(parse_project(tool).unwrap().len(), 1);
-        assert!(parse_project("# nothing").unwrap().is_empty());
+        assert_eq!(parse_project(tool).unwrap().tools.len(), 1);
+        let server = "mcpServers: {x: {command: a, tools: [b]}}";
+        assert_eq!(parse_project(server).unwrap().servers.len(), 1);
+        assert_eq!(parse_project("# nothing").unwrap(), Brought::default());
         for text in [
             "tools: {x: {description: d, command: [a], ask: false}}",
             "tools: {x: {description: d, command: [a], sandbox: false}}",
+            "mcpServers: {x: {command: a, sandbox: false}}",
+            "mcpServers: {x: {command: a, allow: [b]}}",
         ] {
             let message = parse_project(text).unwrap_err().message;
             assert!(message.contains("only in your own"), "{message}");

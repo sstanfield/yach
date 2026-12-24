@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::{Map, Value, json};
 
 use super::shell::execute;
-use super::{Intent, Job, Need, Output, Place, Spec, Tool, ToolError, files};
+use super::{Intent, Job, Need, Output, Place, Spec, Tool, ToolError, fields, files};
 use crate::backend::harness::sandbox::State;
 use crate::model::ToolKind;
 
@@ -152,15 +152,8 @@ impl Tool for Command {
         } else {
             words.join(" ")
         };
-        let text = |value: &Value| match value {
-            Value::String(text) => text.clone(),
-            value => value.to_string(),
-        };
-        let fields = args.as_object().into_iter().flatten();
         Intent {
-            input: fields
-                .map(|(name, value)| (name.clone(), text(value)))
-                .collect(),
+            input: fields(args),
             ..Intent::new(title, Need::Run)
         }
     }

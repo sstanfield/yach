@@ -27,7 +27,7 @@ Contents: [Goals](#1-goals) · [Decisions](#2-decisions) ·
 
 ### Not goals for the first version
 
-- Our own model calls, tools or MCP client (planned for, see milestones 6 and 7).
+- Our own model calls, tools or MCP client. (They came later, see milestones 6 and 7.)
 - Themes, images, split panes.
 - Windows. Do not break it for no reason, but nothing is tested there.
 - Being an ACP *agent* (letting an editor drive yach).
@@ -74,7 +74,7 @@ src/
   backend/acp/     ACP over a child process
   backend/harness/   yach's own agent, see HARNESS.md
   backend/script.rs  replays a scripted session (tests, UI work)
-  rpc.rs           JSON-RPC 2.0: framing, ids, pending requests (ACP, later MCP)
+  rpc.rs           JSON-RPC 2.0: framing, ids, pending requests (ACP and MCP)
   process.rs       start, watch and stop a child process and all it started
   ui/mod.rs        layout, frames, and what keys and the mouse do
   ui/              transcript (view, folding, selection), text (wrapping), line,
@@ -791,9 +791,8 @@ Each gets its own design first. The plan for 6 and 7, with a survey of what othe
 harnesses do, is in [HARNESS.md](HARNESS.md).
 
 - **5. ACP v2**, once goose supports it or v2 leaves preview.
-- **6. MCP client** over stdio, on the same `rpc` and `process` code. Before
-  that, configured MCP servers can simply be passed to the wrapped agent in
-  `session/new`.
+- **6. MCP client** over stdio, on the same `rpc` and `process` code. Built, for
+  yach's own agent. Other agents have their own configuration for servers.
 - **7. Built-in harness:** a model loop, read/edit/shell tools, permission
   policy, saved sessions. Starts with a local model server over plain HTTP.
   Exit condition: no changes in `ui`.

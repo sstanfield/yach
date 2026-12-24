@@ -249,6 +249,9 @@ configuration gets no command without it.
   which branch it belongs to is not saved, and git says so. For those: `/sandbox off`, or do it
   yourself.
 - If a command fails and it looks like the sandbox, the model is told what the limits are.
+- **MCP servers and commands of the configuration** run in it too, unless their entry says
+  `sandbox: false`. A server starts again at its next call when the sandbox or the list of
+  projects has changed. One that a project brings does not run without a sandbox.
 - With it, commands do not see the tmux of the user. They could start programs in there.
 
 Known limits:

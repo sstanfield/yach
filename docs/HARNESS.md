@@ -1,6 +1,6 @@
 # yach: plan for the built-in harness and its tools
 
-Status: steps 0 to 2 of section 7 are built, the rest is a plan. It expands milestones 6 (MCP) and 7 (built-in
+Status: steps 0 to 6 of section 7 are built, the rest is a plan. It expands milestones 6 (MCP) and 7 (built-in
 harness) of [DESIGN.md](DESIGN.md), section 9. Requirement ids here start with H.
 
 Facts about other programs come from reading their source on 2026-12-22 and 23, at the
@@ -147,7 +147,7 @@ Rules:
   resolves and checks them, also on a system without a sandbox. That holds for the built-in
   tools. For commands from the configuration only arguments declared as paths can be checked, and
   the program can still do anything: they need the sandbox. For MCP servers nothing can be
-  checked: a local one can run in the sandbox, for one elsewhere there is only the question.
+  checked: a local one runs in the sandbox, and there is the question.
 - **read** puts the number and a tab before each line. `edit` accepts a text that was copied
   with them.
 - **read:** at most 2,000 lines or 50 KiB, the note gives the next `offset`. One line that
@@ -393,8 +393,7 @@ The sandbox is what protects. The modes only say how often yach asks. They are o
 **The sandbox is a program that exists already**, put in front of each command. yach brings the
 command for `sandbox-exec` and `bwrap`, and uses it by default. **The network is a matter of the
 sandbox** too. What it allows, the setting and its limits are in [SANDBOX.md](SANDBOX.md), section
-5. Commands from the configuration and MCP servers over stdio will get it too, unless their entry
-says no.
+5. Commands from the configuration and MCP servers get it too, unless their entry says no.
 
 Candidates, from their own pages on 2026-12-23. yach has the first two built in, the others can
 be configured and were not tried:
@@ -517,7 +516,17 @@ So:
   error, until `ask` is there.
 - With more than about 20 tools their schemas fill a small context. Others load them on
   demand through a search. First version: a field for the tools to use, and a warning with
-  the estimated tokens.
+  the estimated tokens, from 5,000 on.
+- **"Always" is for one tool**, with any arguments. "All commands" does not cover it, since a
+  server can do things that no sandbox limits, such as closing a ticket.
+- **The tools are fixed when the session has started** (H11): the first request waits for the
+  servers. `/project` and `/shell` do not wait. News of a server about its list are ignored.
+- Sessions in the same directory share a server. It starts again if it has ended, and if the
+  sandbox or the projects of the session change, since a sandbox cannot be changed from outside.
+- A server that hangs costs one call its time limit. One that floods is stopped after 64 MiB
+  without an answer, or 16 MiB in one message. After a call without a result the model is told
+  that nobody knows what was done, as after a crash (H2).
+- One from a project never runs without a sandbox, and `allow` counts only in the user's own file.
 
 **D. Built in.**
 
@@ -571,7 +580,8 @@ backend/
       read.rs write.rs edit.rs shell.rs plan.rs
       search.rs     grep and find, and glob.rs for the patterns of names
       command.rs  from the configuration
-      mcp.rs      MCP servers
+      mcp.rs      tools of MCP servers
+    mcp.rs        the servers: start, both protocols, calls, stop
 ```
 
 `harness` does not know `acp`, and the other way round. `tests/architecture.rs` checks this.
@@ -616,7 +626,7 @@ owner, for some safety on a machine without a sandbox; section 3 has how it work
 commands stay then. They can run code that the model has changed, so it is for accidents too.
 
 **Step 6. MCP** over stdio, both versions. Exit: works with a server of each version, and with
-one that hangs, floods or dies.
+one that hangs, floods or dies. *Done on 2026-12-23*, see section 9.
 
 **Step 7. Layer 2, second half:** background commands, `ask`, images, `agent`. Each on
 its own, when missed in daily use.
@@ -789,6 +799,24 @@ Without its filter, `git -c core.fsmonitor=false` or `-e`, that test fails.
 
 Not tried: other models, a task that is so long that the reminders of 4.6 matter, and a system
 whose `grep` is neither GNU nor BSD.
+
+### Step 6, on 2026-12-23
+
+With servers made with the official Python SDK, in the sandbox of macOS, and the same model at
+`low`. The task was to read a note, save one, and read it back:
+
+| SDK | Protocol | |
+|---|---|---|
+| 1.30.0 | 2025-11-25, found out | right |
+| 2.4.1 | 2025-11-25, found out: it speaks both | right |
+| 2.4.1 | 2026-07-28, from the configuration | right |
+
+The bad ones are in `examples/mcp_server.rs`, which the tests use: dead or silent at the start, a
+flood before and in a call, a line without an end, no answer, one that stops reading, an unknown
+version, and one with a child that ignores `SIGTERM`.
+
+Not tried: servers in other languages, those that `npx` or `uvx` download first, and one with many
+tools.
 
 ## 10. Sources
 
