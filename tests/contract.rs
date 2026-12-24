@@ -40,6 +40,7 @@ fn script(sink: EventSink) -> Box<dyn Backend> {
         "hello" => vec![text("hello "), text("there")],
         "ask" => vec![
             Step::Ask(PermissionAsk {
+                question: None,
                 tool: ToolId("t".into()),
                 details: ToolPatch::default(),
                 options: vec![

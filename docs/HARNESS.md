@@ -198,7 +198,7 @@ In the order of what they give for the work, by my judgement:
 | 4 | Commands from the configuration as tools | A tool without Rust and without a server | small |
 | 5 | MCP client over stdio | All other tools of the world. `rpc.rs` and `process.rs` are used again. | medium |
 | 6 | Background commands: `shell` with `background`, and `job` to read, wait and stop | Servers, watchers, long builds. Rules below. | medium |
-| 7 | `ask` | A question with choices. Needs a new event and a new dialog: **the first change in `ui`**. | medium |
+| 7 | `ask` | A question with up to 6 choices, or an answer in own words. The event and the panel of a permission do it with one more field: **the first change in `ui`**. Rules below. | medium |
 | 8 | Images in `read` | Screenshots, for models that can see. Base64 by hand is short. Rules below. | small |
 | 9 | `agent` | A subagent with an empty context, for searches. Read-only at first. The local server may do one request at a time, so it saves context and not time. | medium |
 
@@ -238,6 +238,14 @@ In the order of what they give for the work, by my judgement:
   goes too, and what runs goes on.
 - After `--resume` the model is told that they are gone, and numbers are not used again.
 - One keeps the sandbox that it was started with, also after `/sandbox`.
+
+**Rules for `ask`:**
+
+- It allows nothing. A permission is asked by yach and only by yach, and has another title.
+- In `auto` it waits as long as any question (10 min by default). Then, and for each one after it
+  until the user is back, the model is told to decide itself and to say what it assumed (H15). The
+  same with `--print`.
+- The description says when not to ask, since small models ask a lot.
 
 **Rules for images:**
 
@@ -540,7 +548,8 @@ So:
   way round: `initialize` first, because older Python servers stop answering after a request
   they do not know. **Do as pi**, with a field in the configuration for the new one only.
 - Tools only: no resources, prompts, Sampling or Roots. A result `input_required` becomes an
-  error, until `ask` is there.
+  error. `ask` could show it now, but that is a step of its own: a server sends a form with a
+  schema.
 - With more than about 20 tools their schemas fill a small context. Others load them on
   demand through a search. First version: a field for the tools to use, and a warning with
   the estimated tokens, from 5,000 on.

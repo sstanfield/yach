@@ -108,7 +108,12 @@ impl<W: Write> Printer<'_, W> {
                 ..
             } => self.print(message, &text),
             AgentEvent::Permission { request, ask, .. } => {
-                note(&format!("not allowed: {}", title(&ask)));
+                let what = if ask.question.is_some() {
+                    "answered"
+                } else {
+                    "allowed"
+                };
+                note(&format!("not {what}: {}", title(&ask)));
                 let answer = reject(&ask);
                 self.submit(Command::AnswerPermission { request, answer })
             }
@@ -214,6 +219,7 @@ mod tests {
     #[test]
     fn never_allows_anything() {
         let ask = |kinds: &[PermissionKind]| PermissionAsk {
+            question: None,
             tool: ToolId("t".into()),
             details: ToolPatch::default(),
             options: kinds

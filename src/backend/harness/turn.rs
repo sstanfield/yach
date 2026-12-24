@@ -24,13 +24,14 @@ use super::places;
 use super::repair;
 use super::session::{self, Call, Entry, Journal};
 use super::tools::{
-    self, Cancel, Intent, Job, Known, Output, Place, TICK, ToolError, Tools, plan, shell,
+    self, Cancel, Intent, Job, Known, Output, Place, TICK, ToolError, Tools, ask, plan, shell,
 };
-use super::{Answered, Common, Prompt, Session};
+use super::{Answered, Common, Open, Prompt, Session};
 use crate::backend::Way;
 use crate::model::{
-    AgentEvent, Fate, MessageId, PermissionAsk, PlanEntry, Role, SessionId, SteerId, StopReason,
-    Tokens, ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState, Usage,
+    AgentEvent, Fate, MessageId, PermissionAnswer, PermissionAsk, PlanEntry, Role, SessionId,
+    SteerId, StopReason, Tokens, ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState,
+    Usage,
 };
 
 /// A server that sends nothing for so long is gone. Some send a call only when it is
@@ -1117,6 +1118,50 @@ impl Turns {
         self.flush();
     }
 
+    /// Show a question and wait for its answer.
+    fn ask_user(&self, ask: PermissionAsk, cancel: &Cancel) -> Answered {
+        let request = self.common.next_permission();
+        self.session.open(Open {
+            request,
+            options: ask.options.iter().map(|option| option.id.clone()).collect(),
+            takes_text: ask.question.is_some(),
+        });
+        self.send(AgentEvent::Permission {
+            session: self.id.clone(),
+            request,
+            ask: Box::new(ask),
+        });
+        self.session
+            .wait_for_answer(cancel, self.common.answer_time)
+    }
+
+    /// What the model wants to know from the user.
+    fn question(
+        &self,
+        id: &ToolId,
+        args: &Value,
+        intent: &Intent,
+        cancel: &Cancel,
+    ) -> Result<Output, ToolError> {
+        if self.session.is_nobody_there() {
+            return Ok(Output::text(ask::NOBODY.into()));
+        }
+        let question = PermissionAsk {
+            tool: id.clone(),
+            details: details(ToolKind::Other, intent),
+            options: ask::options(args),
+            question: Some(ask::question(args)),
+        };
+        let answer = self.ask_user(question, cancel);
+        if cancel.is_cancelled() {
+            return Err(ToolError("No answer: the user stopped the turn.".into()));
+        }
+        Ok(Output::text(match answer {
+            Answered::By(answer) => ask::result(args, answer),
+            Answered::Nobody => ask::NOBODY.into(),
+        }))
+    }
+
     /// Ask if needed, and run it.
     fn call(
         &mut self,
@@ -1143,28 +1188,25 @@ impl Turns {
                     return Err(ToolError(text.into()));
                 }
                 let options = permission::options(&intent);
-                let ids = options.iter().map(|option| option.id.clone()).collect();
-                let request = self.common.next_permission();
-                self.session.open(request, ids);
-                self.send(AgentEvent::Permission {
-                    session: self.id.clone(),
-                    request,
-                    ask: Box::new(PermissionAsk {
-                        tool: id.clone(),
-                        details,
-                        options,
-                    }),
-                });
-                let limit = self.common.answer_time;
-                let answer = self.session.wait_for_answer(cancel, limit);
+                let question = PermissionAsk {
+                    tool: id.clone(),
+                    details,
+                    options,
+                    question: None,
+                };
+                let answer = self.ask_user(question, cancel);
                 if cancel.is_cancelled() {
                     return Err(stopped());
                 }
-                let Answered::Option(answer) = answer else {
+                let Answered::By(answer) = answer else {
                     let text = "Not allowed: this needs a yes, and nobody answered in time. It \
                                 did not run. Go on without it, and say at the end what is \
                                 missing.";
                     return Err(ToolError(text.into()));
+                };
+                let answer = match answer {
+                    PermissionAnswer::Option(option) => Some(option),
+                    PermissionAnswer::Text(_) | PermissionAnswer::Cancelled => None,
                 };
                 if !self.rules.answer(answer.as_deref(), &intent) {
                     let text = "The user did not allow this. It did not run.";
@@ -1188,6 +1230,9 @@ impl Turns {
                 ..ToolPatch::default()
             },
         );
+        if tool.spec().name == ask::NAME {
+            return self.question(id, &args, &intent, cancel);
+        }
         // As it is now, also if the user changed it while the question was open.
         self.place.sandboxed = self.session.settings().sandbox;
         let live = |text| {

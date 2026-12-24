@@ -832,7 +832,7 @@ fn without_the_shell() {
     let bodies = server.bodies();
     assert_eq!(
         offered(&bodies[0]),
-        ["read", "write", "edit", "grep", "find", "plan"]
+        ["read", "write", "edit", "grep", "find", "plan", "ask"]
     );
     let last = messages(&bodies[0]).pop().unwrap();
     assert!(
@@ -2168,6 +2168,24 @@ fn killed_in_the_middle() {
     );
 }
 
+/// A shell command that runs the real program with this server. It keeps what it writes in
+/// the project.
+fn in_shell(project: &Project, server: &ModelServer) -> String {
+    let config = project.0.join("yach");
+    fs::create_dir_all(&config).unwrap();
+    let models = json!({"models": {
+        "tiny": {"url": server.url(), "model": "x", "context": 1000}}});
+    fs::write(config.join("config.json"), models.to_string()).unwrap();
+    format!(
+        "cd {}; export XDG_CONFIG_HOME={} XDG_STATE_HOME={}/state; {} --agent yach; \
+         echo code $?; sleep 60",
+        project.cwd().display(),
+        project.0.display(),
+        project.0.display(),
+        env!("CARGO_BIN_EXE_yach")
+    )
+}
+
 /// The whole program: a question in the interface, and its answer.
 #[test]
 fn in_a_terminal() {
@@ -2177,19 +2195,7 @@ fn in_a_terminal() {
         Say::Text("I run it."),
         shell("echo from-$((40+2))"),
     ]]);
-    let config = project.0.join("yach");
-    fs::create_dir_all(&config).unwrap();
-    let models = json!({"models": {
-        "tiny": {"url": server.url(), "model": "x", "context": 1000}}});
-    fs::write(config.join("config.json"), models.to_string()).unwrap();
-    let command = format!(
-        "cd {}; export XDG_CONFIG_HOME={} XDG_STATE_HOME={}/state; {} --agent yach; \
-         echo code $?; sleep 60",
-        project.cwd().display(),
-        project.0.display(),
-        project.0.display(),
-        env!("CARGO_BIN_EXE_yach")
-    );
+    let command = in_shell(&project, &server);
     let t = Tmux::new((80, 24), &command);
     t.wait_for("idle");
     t.prompt("go");
@@ -2394,4 +2400,129 @@ fn images() {
     assert_eq!(count(&events, is_told), 1);
     let (events, _) = work(&mut agent, "yes");
     assert_eq!(count(&events, is_told), 0, "it is gone for good");
+}
+
+fn question(text: &str, choices: &[&str]) -> Say {
+    let args = json!({"question": text, "choices": choices});
+    Say::call("ask", &args.to_string())
+}
+
+/// The model gets what the user says, and goes on alone if nobody is there.
+#[test]
+fn questions_of_the_model() {
+    let project = Project::new();
+    let ask = || vec![question("Which one?", &["a", "b"])];
+    let server = steps(vec![
+        ask(),
+        vec![],
+        ask(),
+        vec![],
+        ask(),
+        vec![],
+        [ask(), ask()].concat(),
+    ]);
+    let mut settings = server.settings();
+    settings.answer_time = Duration::from_millis(300);
+    let mut agent = project.agent(settings);
+    let answers = [
+        (PermissionAnswer::Option("1".into()), "The user answers: b"),
+        (
+            PermissionAnswer::Text("c, not\nd".into()),
+            "The user answers: c, not\nd",
+        ),
+        (PermissionAnswer::Cancelled, "The user gave no answer."),
+    ];
+    for (answer, expected) in answers {
+        agent.prompt("go").unwrap();
+        let events = agent.wait_for(is_question);
+        let Some(AgentEvent::Permission { request, ask, .. }) = events.last() else {
+            unreachable!()
+        };
+        assert_eq!(ask.question.as_deref(), Some("Which one?"));
+        assert_eq!(
+            agent.answer(*request, "7"),
+            Err(BackendError::UnknownOption)
+        );
+        let request = *request;
+        agent.submit(Command::AnswerPermission { request, answer });
+        agent.wait_for(is_idle);
+        let results = results(&server);
+        assert!(results.last().unwrap().starts_with(expected), "{results:?}");
+    }
+    // H15
+    set_mode(&mut agent, "auto");
+    let (events, reason) = {
+        agent.prompt("go").unwrap();
+        agent.turn()
+    };
+    assert_eq!((count(&events, is_question), reason), (1, StopReason::Done));
+    let results = results(&server);
+    let [.., first, second] = &results[..] else {
+        unreachable!()
+    };
+    assert!(first.starts_with("Nobody answered") && first == second);
+}
+
+/// S2: a text is no answer to a permission.
+#[test]
+fn words_allow_nothing() {
+    let project = Project::new();
+    let server = steps(vec![vec![shell("touch ran")]]);
+    let mut agent = project.agent(server.settings());
+    let request = agent.ask();
+    let mut answer = |answer| {
+        let command = Command::AnswerPermission { request, answer };
+        agent.backend.submit(command)
+    };
+    let refused = Err(BackendError::UnknownOption);
+    assert_eq!(answer(PermissionAnswer::Text("yes".into())), refused);
+    assert_eq!(answer(PermissionAnswer::Cancelled), Ok(()));
+    agent.wait_for(is_idle);
+    assert!(!project.cwd().join("ran").exists());
+}
+
+/// The question on the screen, with an answer in the user's own words.
+#[test]
+fn a_question_in_a_terminal() {
+    skip_without_tmux!();
+    let project = Project::new();
+    let long = "Which of the two formats should the new file have? ".repeat(3);
+    let server = steps(vec![
+        vec![question(&long, &["YAML", "JSON"])],
+        vec![],
+        vec![question("And now?", &["stop"])],
+    ]);
+    let t = Tmux::new((60, 16), &in_shell(&project, &server));
+    t.wait_for("idle");
+    t.prompt("go");
+    // Typed before the question was there: neither an answer nor lost.
+    t.typed("maybe");
+    let screen = t.wait_for("3. Write an answer");
+    assert!(screen.contains("The agent has a question") && screen.contains("has a question"));
+    assert!(
+        screen.contains("1. YAML") && !screen.contains("Allow"),
+        "{screen}"
+    );
+    std::thread::sleep(Duration::from_millis(800));
+    t.keys(&["3"]);
+    let screen = t.wait_for("Enter sends the answer");
+    assert!(screen.contains("? Which of the two"), "{screen}");
+    // Back to the choices, and again.
+    t.keys(&["Escape"]);
+    t.wait_for("2. JSON");
+    std::thread::sleep(Duration::from_millis(800));
+    t.keys(&["3"]);
+    t.wait_for("Enter sends the answer");
+    t.keys(&["C-u"]);
+    t.typed("/toml please");
+    t.keys(&["Enter"]);
+    t.wait_for("idle");
+    assert_eq!(results(&server), ["The user answers: /toml please"]);
+    // The editor is empty, and the next one starts with its choices.
+    t.prompt("go");
+    t.wait_for("2. Write an answer");
+    std::thread::sleep(Duration::from_millis(800));
+    t.keys(&["1"]);
+    t.wait_for("idle");
+    assert_eq!(results(&server)[1], "The user answers: stop");
 }

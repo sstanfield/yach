@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use sl_console::event::{Event, Key, KeyCode, KeyMod, MouseButton, MouseEvent};
 
-use crate::model::PermissionAnswer;
-use crate::model::state::{Activity, Kind, Offer, State, ToolState};
+use crate::model::state::{Activity, Ask, Kind, Offer, State, ToolState};
+use crate::model::{PermissionAnswer, PermissionId};
 
 pub mod clipboard;
 pub mod diff;
@@ -24,7 +24,7 @@ mod text;
 mod transcript;
 
 use editor::{Completions, Drawing, EditorBox};
-use line::{Line, Look, Style};
+use line::{Color, Line, Look, Style};
 use permission::Panel;
 use picker::Picker;
 pub use status::Field;
@@ -57,6 +57,7 @@ const WHEEL: isize = 3;
 const BROWSE_HINT: &str = "Up/Down block, Enter fold, y copy, v select, Esc back";
 const FIND_HINT: &str = "n up, N down, Enter fold, y copy, Esc back";
 const PICK_HINT: &str = "Up/Down and Enter choose, Esc goes back";
+const WRITE_HINT: &str = "Enter sends the answer, Esc goes back";
 const CARET_HINT: &str = "arrows move, Space marks the start, Enter copies, Esc back";
 
 /// What the user wants, for the event loop.
@@ -127,6 +128,8 @@ pub struct Ui {
     size: (usize, usize),
     view: Transcript,
     panel: Panel,
+    /// The question that the user writes an answer to, in the editor.
+    writing: Option<PermissionId>,
     picker: Option<Picker>,
     /// The transcript that the view belongs to.
     epoch: u32,
@@ -168,6 +171,7 @@ impl Ui {
             size: (0, 0),
             view: Transcript::new(look),
             panel: Panel::default(),
+            writing: None,
             picker: None,
             epoch: 0,
             commands: Vec::new(),
@@ -284,6 +288,19 @@ impl Ui {
         None
     }
 
+    /// The question that has the panel.
+    fn asked<'a>(&self, state: &'a State) -> Option<&'a Ask> {
+        let first = state.asks.front();
+        first.filter(|ask| self.writing != Some(ask.request))
+    }
+
+    /// The question that the editor has an answer to.
+    fn answered<'a>(&self, state: &'a State) -> Option<&'a str> {
+        let first = state.asks.front();
+        let ask = first.filter(|ask| self.writing == Some(ask.request))?;
+        ask.ask.question.as_deref()
+    }
+
     /// Nothing on the screen can be trusted.
     pub fn redraw(&mut self) {
         self.shown.clear();
@@ -341,7 +358,7 @@ impl Ui {
         // The transcript keeps some rows, the rest is for the editor or panel.
         let mut most = (height - 2 - MIN_TRANSCRIPT).max(1);
         self.reserved = height - most;
-        let (panel, drawing) = match (state.asks.front(), &mut self.picker) {
+        let (panel, drawing) = match (self.asked(state), &mut self.picker) {
             (Some(ask), _) => {
                 let waiting = state.asks.len();
                 // It may take more than the editor: nobody can answer what they
@@ -426,7 +443,9 @@ impl Ui {
                 }
                 (None, None) => BROWSE_HINT.to_string(),
             });
-        let is_list = self.picker.is_some() && state.asks.is_empty();
+        let is_list = self.picker.is_some() && self.asked(state).is_none();
+        let writes = self.answered(state).is_some();
+        let hint = hint.or_else(|| writes.then(|| WRITE_HINT.to_string()));
         let hint = hint.or_else(|| is_list.then(|| PICK_HINT.to_string()));
         let message = self.message.as_ref().map(|(text, _)| text.as_str());
         let (status, places) = status::draw(
@@ -447,10 +466,19 @@ impl Ui {
         Ok(frame(out, cursor))
     }
 
-    /// The prompts that the agent has not taken in, as far as there is room.
+    /// What the editor answers, and the prompts that the agent has not taken in, as far as
+    /// there is room.
     fn waiting(&self, state: &State, width: usize) -> Vec<String> {
         let count = state.queue.len();
         let room = self.view_rows.saturating_sub(MIN_TRANSCRIPT);
+        let question = self.answered(state).filter(|_| room > 0);
+        let question = question.map(|text| {
+            let mut line = Line::new(width, self.look);
+            let text = format!("? {}", sanitize::SafeText::one_line(text));
+            line.text(&text, Style::color(Color::Yellow));
+            line.finish()
+        });
+        let room = room - usize::from(question.is_some());
         let room = room.min(MOST_WAITING).min(count);
         // The last row says how many are left out.
         let shown = if room < count {
@@ -479,6 +507,8 @@ impl Ui {
         if shown < room {
             rows.push(row(&format!("  and {} more", count - shown)));
         }
+        // Next to the editor.
+        rows.extend(question);
         rows
     }
 
@@ -552,7 +582,7 @@ impl Ui {
                 return Ok(None);
             }
             let paste = self.paste.take().unwrap_or_default();
-            if state.asks.is_empty() && self.browse.is_none() && self.picker.is_none() {
+            if self.asked(state).is_none() && self.browse.is_none() && self.picker.is_none() {
                 editor.paste(&pasted(&paste))?;
             }
             return Ok(None);
@@ -595,7 +625,9 @@ impl Ui {
                 return Ok(None);
             }
             (KeyCode::PageUp | KeyCode::PageDown, _)
-                if state.asks.is_empty() && self.browse.is_none() && self.picker.is_some() =>
+                if self.asked(state).is_none()
+                    && self.browse.is_none()
+                    && self.picker.is_some() =>
             {
                 if let Some(picker) = &mut self.picker {
                     let page = picker.page();
@@ -608,12 +640,15 @@ impl Ui {
             (KeyCode::Home, CTRL) => self.view.show_start(state),
             (KeyCode::End, CTRL) => self.view.show_end(),
             _ if self.browse.is_some() => return Ok(self.browse_key(key, state, now)),
+            (KeyCode::Esc, None) if self.answered(state).is_some() && !editor.needs_escape() => {
+                self.writing = None;
+            }
             // The one for a list closes it, the one for vi is for the editor.
             (KeyCode::Esc, None)
                 if matches!(
                     state.activity(),
                     Activity::Working | Activity::NeedsApproval
-                ) && (!state.asks.is_empty()
+                ) && (self.asked(state).is_some()
                     || (self.picker.is_none() && !editor.needs_escape())) =>
             {
                 self.last_key = Some(now);
@@ -621,7 +656,7 @@ impl Ui {
                     self.again(twice, Twice::Stop, "press Esc again to stop the agent", now);
                 return Ok(again.then_some(Action::Cancel));
             }
-            _ if !state.asks.is_empty() => return Ok(self.panel_key(key, state, now)),
+            _ if self.asked(state).is_some() => return Ok(self.panel_key(key, state, now)),
             _ if self.picker.is_some() => return Ok(self.picker_key(key)),
             (KeyCode::Char('d'), CTRL) if editor.is_empty() => return Ok(Some(Action::Quit)),
             // Without marks for a paste, keys that come right after are one.
@@ -646,7 +681,11 @@ impl Ui {
                 let from = editor.text();
                 if editor.key(key, completions)? {
                     self.view.show_end();
-                    return Ok(Some(Action::Submit(editor.text())));
+                    let text = editor.text();
+                    return Ok(Some(match self.answered(state) {
+                        Some(_) => Action::Answer(PermissionAnswer::Text(text)),
+                        None => Action::Submit(text),
+                    }));
                 }
                 let to = editor.text();
                 let is_history = match (key.code, key.mods) {
@@ -734,7 +773,7 @@ impl Ui {
                 let last = self.last_key.replace(now);
                 let number = c.to_digit(10).and_then(|n| usize::try_from(n).ok());
                 let option = number.and_then(|n| n.checked_sub(1));
-                if let Some(option) = option.filter(|o| *o < ask.ask.options.len())
+                if let Some(option) = option.filter(|o| *o < permission::answers(ask))
                     && self.panel.may_answer_by_key(ask, last, now)
                 {
                     return self.choose(option, state, now);
@@ -749,7 +788,6 @@ impl Ui {
     /// Answer the oldest permission request with one of its options.
     fn choose(&mut self, index: usize, state: &State, now: Instant) -> Option<Action> {
         let ask = state.asks.front()?;
-        let option = ask.ask.options.get(index)?;
         if !self.panel.may_answer(ask, now) {
             return None;
         }
@@ -757,6 +795,12 @@ impl Ui {
             self.say("make the window larger to see all answers", now);
             return None;
         }
+        let Some(option) = ask.ask.options.get(index) else {
+            // The one after them: the user's own words.
+            self.writing = ask.ask.question.is_some().then_some(ask.request);
+            self.picker = None;
+            return None;
+        };
         let answer = PermissionAnswer::Option(option.id.clone());
         Some(Action::Answer(answer))
     }
@@ -874,7 +918,7 @@ impl Ui {
                 usize::from(y).saturating_sub(1),
             )
         };
-        let asks = !state.asks.is_empty();
+        let asks = self.asked(state).is_some();
         let input_row = self.input_row;
         let on_list = !asks && self.picker.is_some();
         let on_panel = |y: usize| (asks || on_list) && y >= input_row;

@@ -30,6 +30,14 @@ pub struct Panel {
     options: (usize, usize),
 }
 
+/// The answer to a question that the user writes, after the options of the agent.
+const WRITE: &str = "Write an answer";
+
+/// How many answers there are to choose from.
+pub fn answers(ask: &Ask) -> usize {
+    ask.ask.options.len() + usize::from(ask.ask.question.is_some())
+}
+
 /// The details of a request as text, and the style from a byte on.
 fn details(ask: &Ask) -> (String, Marks) {
     let details = &ask.ask.details;
@@ -90,36 +98,48 @@ impl Panel {
             line.text(text, style);
             line.finish()
         };
+        let question = ask.ask.question.as_deref();
         let title = ask.ask.details.title.as_deref().unwrap_or("a tool");
         let more = match waiting {
             0 | 1 => String::new(),
             n => format!(" (1 of {n})"),
         };
-        let mut rows = vec![row(
-            &format!(
+        let title = match question {
+            // It must not look like a permission.
+            Some(_) => format!("The agent has a question{more}"),
+            None => format!(
                 "Allow this?{more}  The agent calls it: {}",
                 SafeText::one_line(title)
             ),
+        };
+        let mut rows = vec![row(
+            &title,
             Style {
                 bold: true,
                 ..Style::color(Color::Yellow)
             },
         )];
 
-        let (text, marks) = details(ask);
+        let (text, marks) = match question {
+            Some(text) => (SafeText::new(text).as_str().into(), Marks::default()),
+            None => details(ask),
+        };
         let mut wrapped: Vec<Row> = Vec::new();
         text::wrap(
             &text,
             0,
             Layout {
                 width: width.saturating_sub(2),
-                wrap: Wrap::Anywhere,
+                wrap: match question {
+                    Some(_) => Wrap::Words,
+                    None => Wrap::Anywhere,
+                },
                 cover: text::Cover::default(),
                 margins: &[],
             },
             &mut wrapped,
         );
-        let options = ask.ask.options.len();
+        let options = answers(ask);
         // One row for the title and one that says how to scroll.
         let room = height.saturating_sub(options + 2).max(1);
         self.most = wrapped.len().saturating_sub(room);
@@ -139,8 +159,9 @@ impl Panel {
             rows.push(row(&hint, Style::DIM));
         }
         self.options = (rows.len(), options);
-        for (index, option) in ask.ask.options.iter().enumerate() {
-            let name = SafeText::one_line(&option.name);
+        let names = ask.ask.options.iter().map(|option| option.name.as_str());
+        for (index, name) in names.chain(question.map(|_| WRITE)).enumerate() {
+            let name = SafeText::one_line(name);
             rows.push(row(&format!("  {}. {name}", index + 1), Style::PLAIN));
         }
         rows.truncate(height.max(1));
@@ -151,7 +172,7 @@ impl Panel {
     /// The rows it needs to show something of everything.
     pub fn least(ask: &Ask) -> usize {
         // The title, details and how to scroll them.
-        ask.ask.options.len() + 3
+        answers(ask) + 3
     }
 
     /// Whether the option is on the screen. Others cannot be chosen.
@@ -203,6 +224,7 @@ mod tests {
         Ask {
             request: PermissionId(id),
             ask: PermissionAsk {
+                question: None,
                 tool: ToolId("t".into()),
                 details: ToolPatch {
                     title: Some("shell".into()),
@@ -291,5 +313,20 @@ mod tests {
             seen.contains("\u{fffd}\u{fffd}[2Jend\u{fffd}"),
             "nothing is hidden"
         );
+    }
+
+    /// A question does not look like a permission, and has one more answer.
+    #[test]
+    fn a_question() {
+        let mut ask = ask(1, "ls");
+        ask.ask.question = Some("Which\x1b[2J one of them?\nThey differ.".into());
+        let mut panel = Panel::default();
+        let rows = panel.draw(&ask, 1, Instant::now(), (30, 12), LOOK).concat();
+        assert!(rows.contains("The agent has a question") && !rows.contains("Allow"));
+        assert!(rows.contains("They differ.") && !rows.contains("command: ls"));
+        assert!(rows.contains("  3. Write an answer") && !rows.contains("\x1b[2J"));
+        assert!(panel.shows(2) && !panel.shows(3));
+        panel.draw(&ask, 1, Instant::now(), (30, Panel::least(&ask)), LOOK);
+        assert!(panel.shows(2));
     }
 }

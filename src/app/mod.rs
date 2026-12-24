@@ -14,7 +14,8 @@ use crate::config;
 use crate::log::{self, Log};
 use crate::model::state::{Kind, Level, Open, Phase, State};
 use crate::model::{
-    AgentEvent, CloseReason, Command, Request, SessionId, SessionOption, SessionSummary,
+    AgentEvent, CloseReason, Command, PermissionAnswer, Request, SessionId, SessionOption,
+    SessionSummary,
 };
 use crate::sys;
 use crate::ui::clipboard::Copy;
@@ -375,7 +376,10 @@ impl App {
                         for (event, more) in Ui::input(input) {
                             let action =
                                 self.ui.event(event, more, &self.state, &mut editor, now)?;
-                            let used = matches!(action, Some(Action::Submit(_)));
+                            let used = matches!(
+                                action,
+                                Some(Action::Submit(_) | Action::Answer(PermissionAnswer::Text(_)))
+                            );
                             if used || action == Some(Action::ClearPrompt) {
                                 drop(editor);
                                 if let Some(Action::Submit(text)) = &action {

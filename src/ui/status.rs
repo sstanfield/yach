@@ -49,7 +49,16 @@ pub fn draw(
         Activity::NoSession => ("no session", "!", Style::color(Color::Red)),
         Activity::Idle => ("idle", look.symbol("●", "*"), Style::color(Color::Green)),
         Activity::Working => ("working", look.symbol("◐", "~"), Style::color(Color::Cyan)),
-        Activity::NeedsApproval => ("needs approval", "?", Style::color(Color::Yellow)),
+        Activity::NeedsApproval => {
+            let first = state.asks.front();
+            let is_question = first.is_some_and(|ask| ask.ask.question.is_some());
+            let name = if is_question {
+                "has a question"
+            } else {
+                "needs approval"
+            };
+            (name, "?", Style::color(Color::Yellow))
+        }
         Activity::Cancelling => (
             "cancelling",
             look.symbol("◐", "~"),

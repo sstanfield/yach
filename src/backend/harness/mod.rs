@@ -201,18 +201,25 @@ struct State {
     prompt: Option<Prompt>,
     steers: Vec<(SteerId, String)>,
     chosen: Chosen,
-    /// The open permission request and the ids of its options.
-    open: Option<(PermissionId, Vec<String>)>,
-    /// The answer to it: an option, or none.
-    answer: Option<Option<String>>,
+    open: Option<Open>,
+    /// The answer to it.
+    answer: Option<PermissionAnswer>,
     /// A question got no answer in time, and the user has done nothing since.
     is_away: bool,
 }
 
+/// A question that waits for its answer.
+struct Open {
+    request: PermissionId,
+    /// The ids of its options.
+    options: Vec<String>,
+    /// The user may write something else.
+    takes_text: bool,
+}
+
 /// How a question ended.
 enum Answered {
-    /// The option that the user took, `None` if none of them.
-    Option(Option<String>),
+    By(PermissionAnswer),
     /// There was no answer in time.
     Nobody,
 }
@@ -268,10 +275,10 @@ impl Session {
         true
     }
 
-    fn open(&self, request: PermissionId, options: Vec<String>) {
+    fn open(&self, open: Open) {
         let mut state = self.lock();
         state.answer = None;
-        state.open = Some((request, options));
+        state.open = Some(open);
     }
 
     /// Only `auto` has a limit for it: in the other modes the user is there.
@@ -281,10 +288,10 @@ impl Session {
         loop {
             if cancel.is_cancelled() || state.is_closed {
                 state.open = None;
-                return Answered::Option(None);
+                return Answered::By(PermissionAnswer::Cancelled);
             }
             if let Some(answer) = state.answer.take() {
-                return Answered::Option(answer);
+                return Answered::By(answer);
             }
             if state.chosen.mode == Mode::Auto && start.elapsed() >= limit {
                 state.open = None;
@@ -857,24 +864,24 @@ impl Backend for HarnessBackend {
                 session.changed.notify_all();
             }
             Command::AnswerPermission { request, answer } => {
-                let is_it =
-                    |state: &State| state.open.as_ref().is_some_and(|(id, _)| *id == request);
+                let is_it = |state: &State| {
+                    let open = state.open.as_ref();
+                    open.is_some_and(|open| open.request == request)
+                };
                 let session = self
                     .sessions
                     .values()
                     .find(|session| is_it(&session.lock()));
                 let session = session.ok_or(BackendError::UnknownRequest)?;
                 let mut state = session.lock();
-                let answer = match answer {
-                    PermissionAnswer::Option(id) => {
-                        let mut options = state.open.iter().flat_map(|(_, options)| options);
-                        if !options.any(|option| *option == id) {
-                            return Err(BackendError::UnknownOption);
-                        }
-                        Some(id)
-                    }
-                    PermissionAnswer::Cancelled => None,
-                };
+                let is_known = state.open.as_ref().is_some_and(|open| match &answer {
+                    PermissionAnswer::Option(id) => open.options.contains(id),
+                    PermissionAnswer::Text(_) => open.takes_text,
+                    PermissionAnswer::Cancelled => true,
+                });
+                if !is_known {
+                    return Err(BackendError::UnknownOption);
+                }
                 state.open = None;
                 state.answer = Some(answer);
                 session.changed.notify_all();

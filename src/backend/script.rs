@@ -35,8 +35,9 @@ struct State {
     running: bool,
     closed: bool,
     next_permission: u64,
-    /// The open permission request and the ids of its options.
     open: Option<(PermissionId, Vec<String>)>,
+    /// That one is a question, which takes any text.
+    is_question: bool,
 }
 
 /// An agent that plays a [`Script`].
@@ -81,9 +82,12 @@ impl Backend for ScriptBackend {
             Command::AnswerPermission { request, answer } => {
                 let open = state.open.as_ref().filter(|(id, _)| id == request);
                 let (_, options) = open.ok_or(BackendError::UnknownRequest)?;
-                if let PermissionAnswer::Option(id) = answer
-                    && !options.contains(id)
-                {
+                let is_known = match answer {
+                    PermissionAnswer::Option(id) => options.contains(id),
+                    PermissionAnswer::Text(_) => state.is_question,
+                    PermissionAnswer::Cancelled => true,
+                };
+                if !is_known {
                     return Err(BackendError::UnknownOption);
                 }
                 state.open = None;
@@ -191,6 +195,7 @@ impl Player {
                         state.next_permission += 1;
                         let options = ask.options.iter().map(|o| o.id.clone()).collect();
                         state.open = Some((request, options));
+                        state.is_question = ask.question.is_some();
                         request
                     };
                     (self.sink)(AgentEvent::Permission {

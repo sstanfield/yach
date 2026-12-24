@@ -316,13 +316,16 @@ pub enum PlanState {
     Completed,
 }
 
-/// A question to the user: may this tool run?
+/// A question to the user: may this tool run? Or something that the agent wants to know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionAsk {
     pub tool: ToolId,
     /// What the agent says about the tool call here.
     pub details: ToolPatch,
     pub options: Vec<PermissionOption>,
+    /// What the agent wants to know. The options are answers then, and the user can also
+    /// write one. `None` for a permission, which takes nothing but its options.
+    pub question: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,6 +350,8 @@ pub enum PermissionKind {
 pub enum PermissionAnswer {
     /// The id of one of the options.
     Option(String),
+    /// The user's own words, only for a question.
+    Text(String),
     Cancelled,
 }
 

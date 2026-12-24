@@ -226,7 +226,9 @@ impl Connection {
                     PermissionAnswer::Option(id) if open.options.contains(&id) => {
                         json!({"outcome": "selected", "optionId": id})
                     }
-                    PermissionAnswer::Option(_) => return Err(BackendError::UnknownOption),
+                    PermissionAnswer::Option(_) | PermissionAnswer::Text(_) => {
+                        return Err(BackendError::UnknownOption);
+                    }
                     PermissionAnswer::Cancelled => json!({"outcome": "cancelled"}),
                 };
                 let line = rpc::response(&open.id, json!({"outcome": outcome}));

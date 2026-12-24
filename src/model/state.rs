@@ -1182,6 +1182,7 @@ mod tests {
         use crate::model::PermissionKind::*;
         let options = [Unknown, RejectAlways, AllowAlways, RejectOnce, AllowOnce];
         let ask = PermissionAsk {
+            question: None,
             tool: ToolId("t".into()),
             details: ToolPatch::default(),
             options: options.map(option).into(),
@@ -1201,6 +1202,7 @@ mod tests {
         let mut state = state();
         for (n, id) in ["a", "b"].iter().enumerate() {
             let ask = PermissionAsk {
+                question: None,
                 tool: ToolId((*id).into()),
                 details: ToolPatch::default(),
                 options: Vec::new(),

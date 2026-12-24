@@ -591,6 +591,12 @@ request has been visible for 300 ms are ignored. And a number counts only 700 ms
 after the key before it: a trial with goose showed that a request can appear while
 somebody types a prompt, and the number in it was taken as an answer.
 
+**A question that is no permission** uses the same panel: the agent wants to know something, and
+the options are its suggestions. Its title says so and never "Allow". There is always one answer
+more, "Write an answer": then the editor takes the place of the panel, with the question above it.
+Enter sends the text, Esc goes back. A text is refused as the answer to a permission. The two rules
+above hold here too, and a prompt that was half typed stays and is not sent by the question.
+
 In a small window the panel may take all rows. An option that still is not on the
 screen cannot be chosen.
 

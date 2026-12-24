@@ -1,6 +1,7 @@
 //! What the model can do. A tool says what it would do, and the loop decides whether it
 //! may: a tool never asks.
 
+pub mod ask;
 pub mod background;
 mod command;
 mod edit;
@@ -185,7 +186,7 @@ pub struct Output {
 }
 
 impl Output {
-    fn text(text: String) -> Self {
+    pub fn text(text: String) -> Self {
         Self {
             text,
             is_stopped: false,
@@ -234,6 +235,7 @@ impl Tools {
                 Arc::new(search::Search::grep()),
                 Arc::new(search::Search::find()),
                 Arc::new(plan::Plan::new()),
+                Arc::new(ask::Ask::new()),
                 Arc::new(shell::Shell::new()),
                 Arc::new(background::JobTool::new()),
             ],
