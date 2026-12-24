@@ -378,17 +378,27 @@ fn grep_command(program: &Program, args: &Value, target: &str) -> Vec<String> {
     command
 }
 
-/// A pattern with something else for some of its escapes.
+/// A pattern with something else for some of its escapes. For a place in the text that is only
+/// outside of `[]`.
 fn with_escapes(pattern: &str, others: &[(char, &str)]) -> String {
+    let (mut is_class, mut is_start) = (false, false);
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
+        let was_start = std::mem::take(&mut is_start);
         match (c, chars.as_str().chars().next()) {
             ('\\', Some(next)) => match others.iter().find(|(escape, _)| *escape == next) {
-                Some((_, other)) => out.push_str(other),
-                None => out.extend([c, next]),
+                Some((_, other)) if !is_class || other.len() == 1 => out.push_str(other),
+                _ => out.extend([c, next]),
             },
             _ => {
+                match c {
+                    '[' if !is_class => (is_class, is_start) = (true, true),
+                    // As the first one it is a letter.
+                    '^' => is_start = was_start,
+                    ']' if !was_start => is_class = false,
+                    _ => {}
+                }
                 out.push(c);
                 continue;
             }
@@ -946,6 +956,18 @@ mod tests {
     }
 
     /// What is written in a pattern means the same with each program, or is an error.
+    #[test]
+    fn escapes_in_classes() {
+        let words = [('<', "START"), ('t', "\t")];
+        for (pattern, expected) in [
+            (r"\<a\t", "STARTa\t"),
+            (r"[\<(]\<[^]\<]\<", r"[\<(]START[^]\<]START"),
+            (r"[]\<\t]\\<\[\<", "[]\\<\t]\\\\<\\[START"),
+        ] {
+            assert_eq!(with_escapes(pattern, &words), expected, "{pattern}");
+        }
+    }
+
     #[test]
     fn classes_in_patterns() {
         let p = project();

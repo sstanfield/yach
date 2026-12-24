@@ -205,7 +205,8 @@ pub fn list(entry: &Model, is_over: impl Fn() -> bool) -> Option<Result<Vec<List
         }
     }
     if status != 200 {
-        let said = chat::error_message(&body);
+        let body = entry.hide_key(&String::from_utf8_lossy(&body));
+        let said = entry.hide_key(&chat::error_message(body.as_bytes()));
         let why = format!("{server} does not list its models: status {status} {said}");
         return Some(Err(why.trim_end().into()));
     }

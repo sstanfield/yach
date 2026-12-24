@@ -263,8 +263,8 @@ configuration gets no command without it.
   worktree or a submodule that says itself that it belongs to this directory. For another one, such
   as after `git init --separate-git-dir`, or where `.git` is a link, put the real directory in
   `write`. Then commands can change its `hooks` and `config` too.
-- On macOS a command cannot open the terminals that are there when it starts: it could draw over a
-  question of yach, or read what you type.
+- On macOS a command cannot open the terminal that yach runs in: it could draw over a question, or
+  read what you type. It can open your other ones.
 - `sandbox: on`, `offline`, `off` or the name of your own in the configuration is what a session
   starts with.
 - On Linux it needs the package `bubblewrap`. Ubuntu since 24.04 may also forbid what it does, see
@@ -360,7 +360,7 @@ For one without the network as well, add another name with `--unshare-net` befor
 (allow default)
 (deny file-write*)
 (allow file-write* (subpath "/dev") (subpath (param "TMP")))
-; Not the terminals of others. Programs cannot make their own with this either.
+; No terminals. Programs cannot make their own with this either.
 (deny file-read-data file-write* (regex #"^/dev/ttys[0-9]+$"))
 ; A rule for each PROJECT1, PROJECT2 and so on that there is. The last rule that fits counts.
 (define (each name rule)

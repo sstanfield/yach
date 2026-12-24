@@ -313,10 +313,16 @@ fn git_directories(cwd: &Path) -> Vec<PathBuf> {
     let Some(dir) = dir.filter(|dir| dir.join("HEAD").is_file()) else {
         return Vec::new();
     };
+    if dir.starts_with(&root) {
+        // Nothing new is free, but git runs what is in there.
+        return vec![dir];
+    }
     if path_in(&dir.join("gitdir"), &dir).as_ref() == Some(&git) {
         // A worktree is in `worktrees/NAME` of its repository.
         let all = dir.parent().filter(|all| all.ends_with("worktrees"));
-        let common = all.and_then(Path::parent).map(Path::to_path_buf);
+        let is_one = |dir: &&Path| dir.join("HEAD").is_file() && dir.join("objects").is_dir();
+        let common = all.and_then(Path::parent).filter(is_one);
+        let common = common.map(Path::to_path_buf);
         return common.map(|common| vec![dir, common]).unwrap_or_default();
     }
     let is_ours = |name: &str| {
@@ -325,7 +331,10 @@ fn git_directories(cwd: &Path) -> Vec<PathBuf> {
             let value = line
                 .split_once('=')
                 .filter(|(key, _)| key.trim() == "worktree");
-            let place = value.map(|(_, place)| dir.join(place.trim().trim_matches('"')));
+            let place = value.map(|(_, place)| {
+                let place = place.trim().trim_matches('"');
+                dir.join(place.replace("\\\"", "\"").replace("\\\\", "\\"))
+            });
             place.and_then(|place| place.canonicalize().ok()).as_ref() == Some(&root)
         })
     };
@@ -440,18 +449,35 @@ mod builtin {
                          (allow process-exec* (literal \"/bin/ps\") (with no-sandbox))\n\
                          (allow file-write* (subpath \"/dev\"))\n";
 
-    /// Not the terminals that are open now: a command could draw over a question there and read
-    /// what the user types. It can still open one of its own.
+    /// Not the terminal of yach: a command could draw over a question there and read what the user
+    /// types. Not the others that are open now: when one closes, the next that a command opens
+    /// for itself may get its name.
     fn no_terminals() -> String {
-        let names = std::fs::read_dir("/dev").into_iter().flatten().flatten();
-        let names = names.filter_map(|entry| entry.file_name().into_string().ok());
-        let is_one = |name: &String| {
-            let number = name.strip_prefix("tty");
-            number.is_some_and(|rest| {
-                rest.starts_with('s') && rest.bytes().all(|b| b.is_ascii_alphanumeric())
-            })
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let device = |fd: std::os::fd::BorrowedFd| {
+            let data = std::fs::File::from(fd.try_clone_to_owned().ok()?).metadata();
+            let data = data.ok().filter(|data| data.file_type().is_char_device());
+            data.map(|data| data.rdev())
         };
-        let names = names.filter(is_one);
+        let ours = [
+            device(std::io::stdin().as_fd()),
+            device(std::io::stdout().as_fd()),
+            device(std::io::stderr().as_fd()),
+        ];
+        let names = std::fs::read_dir("/dev").into_iter().flatten().flatten();
+        let names = names.filter(|entry| {
+            let data = entry
+                .metadata()
+                .ok()
+                .filter(|data| data.file_type().is_char_device());
+            data.is_some_and(|data| ours.contains(&Some(data.rdev())))
+        });
+        let names = names.filter_map(|entry| entry.file_name().into_string().ok());
+        // Not `null`.
+        let names = names.filter(|name| {
+            name.starts_with("tty") && name.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
         names
             .map(|name| format!("(deny file-read-data file-write* (literal \"/dev/{name}\"))\n"))
             .collect()
@@ -699,13 +725,6 @@ mod tests {
                 "{command}: {text}"
             );
         }
-        if cfg!(target_os = "macos") {
-            // Those of others, not one of its own.
-            let text = sh(&p.place, "echo a > /dev/ttys0; cat /dev/ttys0");
-            assert_eq!(text.matches("not permitted").count(), 2, "{text}");
-            let text = sh(&p.place, "script -q /dev/null echo own < /dev/null");
-            assert!(text.contains("own"), "{text}");
-        }
         let config = fs::read_to_string(p.place.cwd.join(".git/config")).unwrap();
         assert!(!config.contains("fsmonitor"), "{config}");
         sh(&p.place, "mv .agents x");
@@ -802,6 +821,11 @@ mod tests {
         let module = common.join("modules/sub");
         fs::create_dir_all(&module).unwrap();
         fs::write(module.join("HEAD"), "").unwrap();
+        fs::create_dir(main.join("a \"b")).unwrap();
+        fs::write(main.join("a \"b/.git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        let config = "[core]\n\tworktree = \"../../../a \\\"b\"\n";
+        fs::write(module.join("config"), config).unwrap();
+        assert_eq!(git_directories(&main.join("a \"b")), [module.as_path()]);
         let config = "[core]\n\tbare = false\n\tworktree = ../../../sub\n";
         fs::write(module.join("config"), config).unwrap();
         assert_eq!(git_directories(&main.join("sub")), [module]);
@@ -821,7 +845,14 @@ mod tests {
         fs::write(cwd.join("f/gitdir"), "../.git").unwrap();
         fs::write(cwd.join("f/commondir"), "../../main/.git").unwrap();
         fs::write(cwd.join(".git"), "gitdir: f\n").unwrap();
-        assert_eq!(git_directories(cwd), none);
+        assert_eq!(git_directories(cwd), [cwd.join("f")]);
+        // It looks like the worktree of whatever is above it.
+        let fake = p.base.join("worktrees/x");
+        fs::create_dir_all(&fake).unwrap();
+        for (name, text) in [(".git", "gitdir: ."), ("gitdir", ".git"), ("HEAD", "x")] {
+            fs::write(fake.join(name), text).unwrap();
+        }
+        assert_eq!(git_directories(&fake), [fake.as_path()]);
         fs::remove_file(cwd.join(".git")).unwrap();
         std::os::unix::fs::symlink("../main/.git", cwd.join(".git")).unwrap();
         assert_eq!(git_directories(cwd), none);

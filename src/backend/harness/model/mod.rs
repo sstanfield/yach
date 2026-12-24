@@ -66,6 +66,16 @@ impl Model {
         })
     }
 
+    /// What a server says, without its key: some repeat it in their errors. Those go to the
+    /// screen, into the session, and as the result of a helper to another server.
+    pub fn hide_key(&self, text: &str) -> String {
+        match self.key.as_deref() {
+            // A shorter one is no secret, but may be in any word.
+            Some(key) if key.len() >= 4 => text.replace(key, "[the key]"),
+            _ => text.into(),
+        }
+    }
+
     /// Whether the user wrote it down, and not only its server.
     pub fn is_entry(&self) -> bool {
         self.name == self.server

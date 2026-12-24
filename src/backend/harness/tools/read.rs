@@ -133,9 +133,9 @@ impl Tool for Read {
                 )));
             }
             file.rewind().map_err(failed)?;
-            let (text, next) = lines(BufReader::new(file), offset, limit, job)?;
+            let (text, next, is_cut) = lines(BufReader::new(file), offset, limit, job)?;
             // One that a call of its own shows is not too long.
-            let is_long = next == Some(offset) && !job.place.is_shared;
+            let is_long = is_cut && next == Some(offset) && !job.place.is_shared;
             job.place.seen.read(path, stamp, offset, next, is_long);
             text
         } else {
@@ -168,9 +168,13 @@ fn picture(file: File, intent: &Intent, job: &Job) -> io::Result<Result<Output, 
 }
 
 /// The most bytes of text. What does not fit into the context must not count as seen.
+/// The most that a result can need.
+pub const MOST: usize = MAX_BYTES + NOTE;
+
+/// For the note at the end.
+const NOTE: usize = 200;
+
 fn most(job: &Job) -> usize {
-    // For the note at the end.
-    const NOTE: usize = 200;
     MAX_BYTES.min(job.place.room.saturating_sub(NOTE))
 }
 
@@ -242,12 +246,12 @@ fn lines(
     offset: usize,
     limit: usize,
     job: &Job,
-) -> Result<(String, Option<usize>), ToolError> {
+) -> Result<(String, Option<usize>, bool), ToolError> {
     let failed = |err: io::Error| ToolError(format!("Cannot read it: {err}."));
     let mut out = Vec::new();
     let mut number = 1;
     let mut note = String::new();
-    let mut is_all = false;
+    let (mut is_all, mut is_cut) = (false, false);
     let most = most(job);
     while !job.cancel.is_cancelled() {
         if number < offset {
@@ -281,6 +285,7 @@ fn lines(
         // Models cannot count: without these they name wrong lines.
         out.extend_from_slice(label.as_bytes());
         out.extend_from_slice(&line);
+        is_cut = !is_whole;
         if !is_whole && job.place.is_shared {
             note = format!(
                 "[There was no room for the rest of line {number} after the other results. Read it \
@@ -319,7 +324,7 @@ fn lines(
                 offset - 1
             )));
         }
-        return Ok(("[The file is empty.]".into(), None));
+        return Ok(("[The file is empty.]".into(), None, false));
     }
     if !note.is_empty() {
         if !text.ends_with('\n') {
@@ -329,9 +334,9 @@ fn lines(
     }
     if text.len() > most.saturating_add(note.len() + 1) {
         // Bytes that are not UTF-8 got longer, and the middle will be cut out.
-        return Ok((text, Some(offset)));
+        return Ok((text, Some(offset), false));
     }
-    Ok((text, (!is_all).then_some(number)))
+    Ok((text, (!is_all).then_some(number), is_cut))
 }
 
 #[cfg(test)]

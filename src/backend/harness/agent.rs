@@ -388,7 +388,7 @@ impl Helper {
             for (call, known) in calls {
                 let most = room.next_result(used);
                 self.place.room = most.unwrap_or(room.least());
-                self.place.is_shared = self.place.room < room.result();
+                self.place.is_shared = self.place.room < room.result().min(tools::read::MOST);
                 self.shown(&call.id, with_status(ToolStatus::Running));
                 let known = match most {
                     Some(_) => known,

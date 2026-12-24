@@ -162,7 +162,17 @@ impl Client {
             model.key.as_deref(),
             body.to_vec(),
         );
-        let mut parser = Parser::new(self.common.tap.clone());
+        let tap = self.common.tap.clone().map(|tap| {
+            let model = model.clone();
+            let tap: crate::backend::Tap = Arc::new(move |way, bytes| {
+                tap(
+                    way,
+                    model.hide_key(&String::from_utf8_lossy(bytes)).as_bytes(),
+                );
+            });
+            tap
+        });
+        let mut parser = Parser::new(tap);
         let mut refusal: Option<(u16, Option<Duration>, Vec<u8>)> = None;
         let mut heard = Instant::now();
         loop {
@@ -195,13 +205,13 @@ impl Client {
                     text.extend(part.into_iter().take(room));
                 }
                 (Piece::Data(part), None) => {
-                    let deltas = parser.feed(&part).map_err(failure)?;
+                    let deltas = parser.feed(&part).map_err(|fault| failure(model, fault))?;
                     self.show(deltas);
                     if parser.is_done() {
-                        return self.complete(parser);
+                        return self.complete(model, parser);
                     }
                 }
-                (Piece::End, None) => return self.complete(parser),
+                (Piece::End, None) => return self.complete(model, parser),
                 (Piece::End, Some((status, later, text))) => {
                     return Err(refused(model, *status, *later, text));
                 }
@@ -209,8 +219,8 @@ impl Client {
         }
     }
 
-    fn complete(&self, parser: Parser) -> Result<Reply, Failure> {
-        let (reply, deltas) = parser.finish().map_err(failure)?;
+    fn complete(&self, model: &Model, parser: Parser) -> Result<Reply, Failure> {
+        let (reply, deltas) = parser.finish().map_err(|fault| failure(model, fault))?;
         self.show(deltas);
         Ok(reply)
     }
@@ -265,7 +275,15 @@ impl Client {
 }
 
 /// An answer that began well, and whether another try can help.
-fn failure(fault: Fault) -> Failure {
+fn failure(model: &Model, fault: Fault) -> Failure {
+    let fault = match fault {
+        Fault::Server(why, status) => {
+            let why = model.hide_key(&why).chars().take(500).collect();
+            Fault::Server(why, status)
+        }
+        Fault::Useless(why) => Fault::Useless(model.hide_key(&why)),
+        Fault::Cut(why) => Fault::Cut(model.hide_key(&why)),
+    };
     match fault {
         Fault::Server(why, _) if chat::is_too_long(&why) => Failure::TooLong(why),
         Fault::Server(why, Some(400..=407 | 409..=428 | 430..=499)) | Fault::Useless(why) => {
@@ -277,7 +295,8 @@ fn failure(fault: Fault) -> Failure {
 
 /// An error status, and whether another try can help.
 fn refused(model: &Model, status: u16, later: Option<Duration>, body: &[u8]) -> Failure {
-    let said = match chat::error_message(body) {
+    let body = model.hide_key(&String::from_utf8_lossy(body));
+    let said = match model.hide_key(&chat::error_message(body.as_bytes())) {
         text if text.is_empty() => format!("status {status}"),
         text => format!("status {status}, {text}"),
     };
@@ -308,6 +327,8 @@ mod tests {
     /// What to do about it: make room, try again, or stop.
     #[test]
     fn what_can_help() {
+        let model = Model::new("m", "http://a/v1", "x", None).unwrap();
+        let failure = |fault| failure(&model, fault);
         let server = |why: &str, status| failure(Fault::Server(why.into(), status));
         assert!(matches!(
             server("maximum context length is 8", Some(400)),

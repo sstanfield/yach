@@ -215,8 +215,12 @@ impl Plain {
     /// Every place of a text, also those that overlap: then nobody knows which is meant.
     /// No more than a few, for the message.
     fn places(&self, part: &[u8]) -> Vec<usize> {
+        self.places_if(part, |_| true)
+    }
+
+    fn places_if(&self, part: &[u8], is_right: impl Fn(usize) -> bool) -> Vec<usize> {
         let windows = self.text.windows(part.len().max(1)).enumerate();
-        let found = windows.filter(|(_, window)| *window == part);
+        let found = windows.filter(|(at, window)| *window == part && is_right(*at));
         found.map(|(at, _)| at).take(10).collect()
     }
 
@@ -298,8 +302,10 @@ fn apply(file: &[u8], edits: &[(&str, &str)]) -> Result<(Vec<u8>, Vec<usize>), S
         if places.is_empty()
             && let Some(text) = without_numbers(&old)
         {
-            // Copied with the numbers that `read` puts in front.
-            places = plain.places(text.as_bytes());
+            // Copied with the numbers that `read` puts in front of whole lines.
+            places = plain.places_if(text.as_bytes(), |at| {
+                at == 0 || plain.text.get(at - 1) == Some(&b'\n')
+            });
             old = text;
             new = match without_numbers(&new) {
                 Some(text) => text,
@@ -542,6 +548,10 @@ mod tests {
         let file = "a\nb\nc\n";
         let error = apply(file.as_bytes(), &[("b\n", "2\tb\n3\tnew\n")]).unwrap_err();
         assert!(error.contains("new has the line numbers"), "{error}");
+        // The number is a part of the text here, of a line that is not there.
+        for (file, old) in [("1\t100\n2\t200\n", "3\t200"), ("xfoo();\n", "9\tfoo();")] {
+            assert!(apply(file.as_bytes(), &[(old, "new")]).is_err(), "{old}");
+        }
         // These are no numbers of lines.
         assert!(apply(file.as_bytes(), &[("b\n", "7\tb\n")]).is_ok());
         for (old, new) in [

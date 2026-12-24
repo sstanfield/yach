@@ -184,8 +184,8 @@ pub fn describe(
 
 /// The file of the skill with this name, in the first directory that has one. The error is for
 /// the user.
-pub fn named(name: &str, dirs: &[PathBuf]) -> Result<PathBuf, String> {
-    let mut all = find(dirs, &|_| None);
+pub fn named(name: &str, dirs: &[PathBuf], why_not: WhyNot) -> Result<PathBuf, String> {
+    let mut all = find(dirs, why_not);
     all.retain(|found| !matches!(found.fate, Fate::Again(_)));
     let is_good = |found: &&Found| !matches!(found.fate, Fate::Bad(_));
     let mut named = all.iter().filter(|found| found.name == name);

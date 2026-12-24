@@ -351,7 +351,7 @@ prompt -> context -> model stream -> text and thought events
 - A turn stops after 100 steps, except in `auto`, and sooner in a loop. When 4 of the last 10 calls were the
   same with the same result, the model is told. At 7 the turn ends. It also ends when the last 30 calls
   were only 4 different ones or fewer, each with the same result: a model can go round in a circle. The same for up to 40 calls that came three
-  times in the same order.
+  times in the same order, and before that the model is told.
   Section 4.6 has what happens then.
 - Calls in an answer that was cut off do not run, each gets an error as its result. If such an answer
   is empty the model is told, twice in a row at most. With only text the turn ends.
@@ -441,7 +441,7 @@ command or a path is never repaired.**
   their instructions, that a plan is wanted, and what runs in the background: commands and helpers.
 - After it `write` does not replace a file that the model has not read again.
 - **If the server says that it is too long,** the window is smaller than we were told, or nobody
-  told us. Then the same, once for each request, and the session remembers the size that was refused:
+  told us. Then the same, once for each request, and until the end of the turn yach remembers the size that was refused:
   results are smaller from then on. Every server has other words for this, so yach
   looks for words such as "context" and "exceed". Ollama says nothing and cuts the start off: there
   `context` has to be right.
@@ -784,7 +784,7 @@ read" cannot be promised, and nothing needs it. Open:
 | H7 | A file that changed after it was read is not overwritten. | test |
 | H8 | Any bytes from the model or a tool give an error for the model or the user, never a panic or endless memory. | random bytes at the stream, the arguments and the output |
 | H9 | A result is at most 50 KiB in the context, and a short note. All output of a command or an MCP tool is in a file, up to 256 MiB, of an MCP tool up to 16 MiB. | test with 100 MB of output |
-| H10 | The key of a server is never in arguments of a process, the log, the session or the environment of a tool. | test that looks for it |
+| H10 | The key of a server is never in arguments of a process, the log, the session or the environment of a tool. Also not if the server repeats it in an error: `[the key]` stands there then. | test that looks for it |
 | H11 | The start of the request stays the same bytes for the whole session, except where room is made (4.4) and when the shell is turned on or off. | test that compares requests, also after a session was opened again |
 | H12 | The instructions and all built-in tools, of both layers, are at most 1,500 tokens (estimated as bytes / 4). | test |
 | H13 | A project that is not trusted starts nothing by itself. | test |

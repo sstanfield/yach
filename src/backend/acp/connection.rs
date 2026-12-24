@@ -488,9 +488,13 @@ impl Connection {
     }
 
     fn explain(&self, error: &RpcError) -> String {
-        if error.code == AUTH_REQUIRED {
-            let help = &self.sign_in_help;
-            return format!("the agent is not signed in. {help}");
+        let help = &self.sign_in_help;
+        // Others use this number for anything.
+        if error.code == AUTH_REQUIRED && !help.is_empty() {
+            return format!(
+                "the agent is not signed in. {help}. It says: {}",
+                error.message
+            );
         }
         match &error.data {
             Some(data) if *data != error.message => format!("{}: {data}", error.message),

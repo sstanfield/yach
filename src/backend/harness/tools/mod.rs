@@ -10,7 +10,7 @@ pub mod files;
 mod glob;
 pub mod mcp;
 pub mod plan;
-mod read;
+pub mod read;
 pub mod search;
 pub mod shell;
 mod write;

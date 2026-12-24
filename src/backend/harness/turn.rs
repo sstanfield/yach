@@ -65,7 +65,8 @@ const CUT: &str = "[yach: your answer reached the limit of tokens before anythin
 pub const CUT_CALL: &str = "Not run: your answer reached the limit of tokens, this call may not be \
                             complete. Do it in smaller steps.";
 const IN_TEXT: &str = "[yach: you wrote a tool call as text, nothing ran. Call the tool itself.]";
-const LOOP: &str = "[yach: this call gave the same result several times. Do something else.]";
+const LOOP: &str = "[yach: this call gave the same result several times. Do something else, or \
+                    the turn ends.]";
 
 pub const PLAN: &str = "[yach: the user wants a plan first. Look at what you need, change nothing, and \
                     end with the plan.]";
@@ -524,23 +525,18 @@ impl Turns {
             dirs.extend(context::skill_dirs(project));
         }
         dirs.extend_from_slice(&self.common.user.skills);
-        let path = skills::named(name, &dirs)?;
-        // The user's own may be links to anywhere.
-        let is_theirs = self
-            .common
-            .user
-            .skills
-            .iter()
-            .any(|dir| path.starts_with(dir));
-        if !is_theirs {
-            let project = projects
-                .into_iter()
-                .find(|dir| context::skill_dirs(dir).iter().any(|d| path.starts_with(d)))
-                .unwrap_or(&self.place.cwd);
-            if let Some(why) = context::skill_leads_out(&path, project, &self.place) {
-                return Err(format!("the skill {name} is not used: {why}"));
+        let why_not = |path: &Path| {
+            // The user's own may be links to anywhere.
+            let mut own = self.common.user.skills.iter();
+            if own.any(|dir| path.starts_with(dir)) {
+                return None;
             }
-        }
+            let has_it =
+                |dir: &&PathBuf| context::skill_dirs(dir).iter().any(|d| path.starts_with(d));
+            let project = projects.clone().find(has_it).unwrap_or(&self.place.cwd);
+            context::skill_leads_out(path, project, &self.place)
+        };
+        let path = skills::named(name, &dirs, &why_not)?;
         let text = skills::text(&path)?;
         Ok(format!(
             "[yach: with /skill the user has chosen the skill {name}, from {}. Do what it says, \
@@ -617,21 +613,22 @@ impl Turns {
     }
 
     /// The model works with this file. The directories that it is in can have instructions
-    /// that it does not have yet. At most so many bytes of each file.
+    /// that it does not have yet. At most so many bytes of all.
     fn meet(&mut self, path: &Path, most: usize, cancel: &Cancel) {
         let Some((project, files)) = context::below(path, &self.place) else {
             return;
         };
-        for file in files {
-            let heading = context::heading(&file);
+        let is_new = |file: &PathBuf| {
+            let heading = context::heading(file);
             let waits =
                 |entry: &Entry| matches!(entry, Entry::Note(text) if text.contains(&heading));
-            if self.skipped.contains(&file)
-                || self.context.has(&heading)
-                || self.pending.iter().any(waits)
-            {
-                continue;
-            }
+            !self.skipped.contains(file)
+                && !self.context.has(&heading)
+                && !self.pending.iter().any(waits)
+        };
+        let files: Vec<_> = files.into_iter().filter(is_new).collect();
+        let most = most / files.len().max(1);
+        for file in files {
             let job = Job {
                 cancel,
                 place: &self.place,
@@ -990,6 +987,8 @@ impl Turns {
 
     fn turn(&mut self, cancel: &Cancel, tokens: &mut Tokens) -> StopReason {
         self.has_planned = false;
+        // The server may have more room by now.
+        self.refused = None;
         let (mut has_worked, mut reminders) = (false, 0);
         let mut last = VecDeque::new();
         let (mut cut, mut told_in_text) = (0, false);
@@ -1298,7 +1297,7 @@ impl Turns {
                 continue;
             };
             self.place.room = most;
-            self.place.is_shared = most < room.result();
+            self.place.is_shared = most < room.result().min(tools::read::MOST);
             self.place.sees = model.images.then(|| {
                 let waiting = self.pending.iter().map(|entry| match entry {
                     Entry::Image(image) => image.url().len(),
@@ -1574,17 +1573,23 @@ pub fn watch(last: &mut VecDeque<u64>, call: &Call, text: &mut String) {
     if last.len() > LONGEST_CIRCLE * ROUNDS {
         last.pop_front();
     }
-    if same(last, &hash) >= SAME_TOLD {
+    // Two rounds of a circle, before the third one ends the turn.
+    if same(last, &hash) >= SAME_TOLD || is_circle(last, ROUNDS - 1) {
         text.push_str(&format!("\n{LOOP}"));
     }
 }
 
 /// It does not listen to that.
 pub fn repeats(last: &VecDeque<u64>) -> bool {
-    let different: HashSet<_> = last.iter().rev().take(CIRCLE).collect();
-    let is_circle = last.len() >= CIRCLE && different.len() <= CIRCLE_CALLS;
+    is_circle(last, ROUNDS) || last.iter().any(|call| same(last, call) >= SAME_END)
+}
+
+fn is_circle(last: &VecDeque<u64>, rounds: usize) -> bool {
+    let least = CIRCLE * rounds / ROUNDS;
+    let different: HashSet<_> = last.iter().rev().take(least).collect();
+    let is_small = last.len() >= least && different.len() <= CIRCLE_CALLS;
     let is_round = |length: usize| {
-        let all = (length * ROUNDS).max(CIRCLE);
+        let all = (length * rounds).max(least);
         let before = last.iter().rev().skip(length);
         last.len() >= all
             && last
@@ -1594,9 +1599,7 @@ pub fn repeats(last: &VecDeque<u64>) -> bool {
                 .take(all - length)
                 .all(|(a, b)| a == b)
     };
-    is_circle
-        || (1..=LONGEST_CIRCLE).any(is_round)
-        || last.iter().any(|call| same(last, call) >= SAME_END)
+    is_small || (1..=LONGEST_CIRCLE).any(is_round)
 }
 
 /// The name and the arguments of a call as they are kept.

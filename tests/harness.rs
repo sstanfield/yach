@@ -1537,6 +1537,47 @@ fn the_key_is_secret() {
     assert_eq!((logs, sessions), (1, 1), "the protocol log and the session");
 }
 
+/// H10: some servers repeat the key in their errors.
+#[test]
+fn a_server_that_says_the_key() {
+    const KEY: &str = "sk-other-secret";
+    let project = Project::new();
+    let error = format!("Invalid API key: {KEY}");
+    let body = json!({"error": {"message": error}}).to_string();
+    let texts: [&'static str; 2] = [
+        format!("HTTP/1.1 401 No\r\n\r\n{body}").leak(),
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {body}\n\n")
+            .leak(),
+    ];
+    for text in texts {
+        let (url, _) = says(text, false);
+        let args = json!({"task": "x", "helper": "deep"}).to_string();
+        let server = steps(vec![vec![Say::call("agent", &args)]]);
+        let mut settings = server.settings();
+        settings.sessions = Some(project.0.join("sessions"));
+        settings.patience = Duration::ZERO;
+        let other = Model::new("other", &url, "x", Some(KEY.into())).unwrap();
+        settings.models.push(other);
+        settings.helpers.push(HelperEntry {
+            name: "deep".into(),
+            model: "other".into(),
+            description: "d".into(),
+        });
+        let logged = Arc::new(Mutex::new(String::new()));
+        let log = Arc::clone(&logged);
+        settings.tap = Some(Arc::new(move |_, bytes| {
+            log.lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(bytes));
+        }));
+        let (events, _) = work(&mut project.agent(settings), "yes");
+        let told = &results(&server)[0];
+        assert!(told.contains("[the key]") && !told.contains(KEY), "{told}");
+        assert!(!format!("{events:?}").contains(KEY));
+        assert!(!logged.lock().unwrap().contains(KEY));
+    }
+}
+
 /// The whole program with a file in YAML: the key, the model and the effort arrive.
 #[test]
 fn a_configuration_in_yaml() {
@@ -2686,6 +2727,36 @@ fn words_allow_nothing() {
 }
 
 /// The question on the screen, with an answer in the user's own words.
+/// H5: a command cannot draw over a question, or read what the user types.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_terminal_is_ours() {
+    skip_without_tmux!();
+    let probe = Process::new("/usr/bin/sandbox-exec")
+        .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+        .output();
+    if !probe.unwrap().status.success() {
+        assert!(std::env::var_os("CI").is_none(), "there is no sandbox");
+        return;
+    }
+    let project = Project::new();
+    let server = steps(vec![vec![shell(
+        "t=/dev/$(ps -o tty= -p $PPID | tr -d ' '); ls $t; echo evil > $t; cat < $t; \
+         script -q /dev/null echo own < /dev/null",
+    )]]);
+    let t = Tmux::new((80, 24), &in_shell(&project, &server));
+    t.wait_for("idle");
+    t.prompt("go");
+    t.wait_for("Allow exactly this command");
+    std::thread::sleep(Duration::from_millis(800));
+    t.keys(&["1"]);
+    t.wait("the end", |s| s.contains("end") && s.contains("idle"));
+    let text = &results(&server)[0];
+    assert!(text.starts_with("/dev/ttys"), "{text}");
+    assert_eq!(text.matches("not permitted").count(), 2, "{text}");
+    assert!(text.contains("own"), "{text}");
+}
+
 #[test]
 fn a_question_in_a_terminal() {
     skip_without_tmux!();
@@ -4280,6 +4351,62 @@ fn many_calls_in_one_answer() {
     }
     let names = (0..12).map(|n| format!("sub/{}/f", name(n))).collect();
     assert_eq!(reads_until_seen(&project, names, 32_000), (1, 0));
+}
+
+/// A few levels of directories, each with long instructions.
+#[test]
+fn instructions_in_each_directory() {
+    let project = Project::new();
+    let mut dir = project.cwd().to_path_buf();
+    for _ in 0..7 {
+        dir.push("d");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("AGENTS.md"), "Be kind. ".repeat(3500)).unwrap();
+    }
+    fs::write(dir.join("f"), "text\n").unwrap();
+    let name = format!("{}f", "d/".repeat(7));
+    assert_eq!(reads_until_seen(&project, vec![name], 32_000), (1, 0));
+}
+
+/// Five calls again and again, as from a model that waits for five jobs: it is told first.
+#[test]
+fn a_larger_circle() {
+    let project = Project::new();
+    let names = ["a", "b", "c", "d", "e"];
+    for name in names {
+        fs::write(project.cwd().join(name), "same\n").unwrap();
+    }
+    let server = steps((0..20).map(|_| names.map(read).into()).collect());
+    let (_, reason) = work(&mut project.agent(server.settings()), "yes");
+    assert!(matches!(reason, StopReason::Other(why) if why.contains("repeats")));
+    let results = results(&server);
+    let told = results
+        .iter()
+        .position(|text| text.contains("Do something else"));
+    assert_eq!((told, results.len()), (Some(19), 25));
+}
+
+/// A server that was started again with a larger window.
+#[test]
+fn a_refusal_is_not_for_ever() {
+    let project = Project::new();
+    let first = AtomicUsize::new(0);
+    let server = ModelServer::start(move |request| {
+        if first.fetch_add(1, Ordering::SeqCst) == 0 {
+            return vec![Say::Status(400, "Prompt is too long: 9 tokens > 8")];
+        }
+        let bytes = request["messages"].to_string().len() + request["tools"].to_string().len();
+        vec![Say::Text("fine"), Say::Count(bytes / 3)]
+    });
+    let mut agent = project.agent(server.settings());
+    work(&mut agent, "yes");
+    for _ in 0..6 {
+        agent.prompt(&"word ".repeat(2000)).unwrap();
+        let events = agent.wait_for(is_idle);
+        let has_answer =
+            |e: &AgentEvent| matches!(e, AgentEvent::Text { text, .. } if text == "fine");
+        assert!(events.iter().any(has_answer), "{events:?}");
+    }
 }
 
 /// Nobody has said how much fits: after a refusal it is known.

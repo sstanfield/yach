@@ -365,7 +365,9 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         // A comment ends the text, and what comes after it is no key.
-        let end = line.find(" #").unwrap_or(line.len());
+        let mut marks = line.match_indices('#').map(|(at, _)| at);
+        let end = marks.find(|at| line.get(..*at).is_some_and(|b| b.ends_with([' ', '\t'])));
+        let end = end.unwrap_or(line.len());
         let line = line.get(..end).unwrap_or_default();
         let colon = line.match_indices(':').map(|(at, _)| at);
         let mut colon = colon.filter(|at| is_colon(line.get(*at..).unwrap_or_default()));
@@ -603,6 +605,10 @@ mod tests {
             ("# only this\n\n  # and that", json!(null)),
             ("---\na: 1", json!({"a": 1})),
             ("a: b c # d\r\ne: f#g\r\n", json!({"a": "b c", "e": "f#g"})),
+            (
+                "a: b\t# c: d\ne:\n- f\t# g: h\n",
+                json!({"a": "b", "e": ["f"]}),
+            ),
             (
                 "\u{feff}a: ~\nb:\nc: null",
                 json!({"a": null, "b": null, "c": null}),

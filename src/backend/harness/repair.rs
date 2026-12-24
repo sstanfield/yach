@@ -213,7 +213,14 @@ fn fit(value: &mut Value, schema: &Value, path: &str) -> Result<(), String> {
                 let list = schema.get("required").and_then(Value::as_array);
                 list.is_some_and(|list| list.iter().any(|field| field == name))
             };
-            fields.retain(|name, value| !value.is_null() || required(name));
+            // Some models send all fields. Where a `null` can be right it stays: for some servers
+            // it means to clear something.
+            let is_right = |name: &str| {
+                let kind = known.get(name).map(|field| field.get("type"));
+                let is_other = |kind: &Value| kind.as_str().is_some_and(|kind| kind != "null");
+                kind.is_some_and(|kind| !kind.is_some_and(is_other))
+            };
+            fields.retain(|name, value| !value.is_null() || required(name) || is_right(name));
             let within = |name: &str| match path {
                 "" => name.to_string(),
                 path => format!("{path}.{name}"),
@@ -362,6 +369,19 @@ mod tests {
         ] {
             assert_eq!(arguments(text, &schema()), Ok(expected), "{text}");
         }
+    }
+
+    #[test]
+    fn a_null_that_means_something() {
+        let schema = json!({"type": "object", "properties": {
+            "a": {"type": "string"},
+            "b": {"type": ["string", "null"]},
+            "c": {"anyOf": [{"type": "null"}, {"type": "string"}]},
+            "d": {"enum": ["x", null]},
+        }});
+        let text = r#"{"a": null, "b": null, "c": null, "d": null}"#;
+        let expected = json!({"b": null, "c": null, "d": null});
+        assert_eq!(arguments(text, &schema), Ok(expected));
     }
 
     #[test]

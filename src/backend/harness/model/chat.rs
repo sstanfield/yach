@@ -386,9 +386,9 @@ impl Parser {
             }
             self.event(&whole, &mut deltas)?;
             if whole.pointer("/choices/0").is_none() {
-                // An error in a form of its own.
+                // An error in a form of its own. Not cut, that could be in the middle of a key.
                 let status = error_status(&json!({ "error": whole }));
-                return Err(Fault::Server(error_message(&rest), status));
+                return Err(Fault::Server(message(&rest), status));
             }
             self.is_done = true;
         }
@@ -489,20 +489,23 @@ pub fn is_too_long(error: &str) -> bool {
 
 /// The message in the body of an answer with an error status.
 pub fn error_message(body: &[u8]) -> String {
+    message(body).chars().take(500).collect()
+}
+
+fn message(body: &[u8]) -> String {
     let value: Value = serde_json::from_slice(body).unwrap_or_default();
     let other = || {
         ["message", "detail"]
             .iter()
             .find_map(|name| value.get(name)?.as_str())
     };
-    let text = error_text(&value)
+    error_text(&value)
         .or_else(|| other().map(str::to_string))
         .unwrap_or_else(|| match String::from_utf8_lossy(body).trim() {
             // A page for a browser, it says nothing that the status does not.
             page if page.starts_with('<') => String::new(),
             text => text.to_string(),
-        });
-    text.chars().take(500).collect()
+        })
 }
 
 #[cfg(test)]
