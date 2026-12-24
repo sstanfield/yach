@@ -41,7 +41,8 @@ Accepted for now: `read`, `write` and `edit` say whether a file outside exists, 
 asked. A question for each file that is not there would be worse.
 
 **Without a sandbox** there is `/shell off`, or `shell: off` in the configuration. Then the model
-has only the built-in tools, and this table is all that it can do.
+has only the built-in tools, and this table is all that it can do. Commands that are tools in your
+configuration stay, see [CONFIG.md](CONFIG.md).
 
 ## 2. The rules for places
 

@@ -467,29 +467,32 @@ and the model reads the file with `read`. No YAML crate: only `name` and `descri
 needed, and the guide asks for forgiving parsers anyway. Lines `key: value`, with quotes and
 `>` or `|` blocks. A skill that cannot be read is skipped with a warning.
 
-**B. Commands.** In the configuration, or `.agents/yach.json` of a trusted project:
+**B. Commands.** In the configuration, or `.agents/yach.yaml` of a trusted project:
 
-```json
-"tools": {
-  "issue": {
-    "description": "Show an issue of this project by its number",
-    "input": {
-      "type": "object",
-      "properties": { "number": { "type": "integer" } },
-      "required": ["number"]
-    },
-    "command": ["gh", "issue", "view", "{number}"],
-    "kind": "fetch",
-    "ask": false
-  }
-}
+```yaml
+tools:
+  issue:
+    description: Show an issue of this project by its number
+    input:
+      properties: {number: {type: integer}}
+      required: [number]
+    command: [gh, issue, view, "{number}"]
+    kind: fetch
+    ask: false
 ```
 
 A list and not a line for a shell, so an argument is never more than one word. All of the
 arguments are on stdin as JSON too. A value that starts with `-` is refused for `{…}`, unless
-the entry has `--` before it. crush and gemini-cli have something similar, and there is no
-standard for it. The schema and the names of the fields are those of MCP, so moving to a
-server later is easy.
+the entry has `--` before it. All rules are in [CONFIG.md](CONFIG.md). crush and gemini-cli have
+something similar, and there is no standard for it. The schema and the names of the fields are
+those of MCP, so moving to a server later is easy.
+
+- **A path outside is refused** and not asked about: there is one question for a call, and a yes to
+  the path would be one to the command too.
+- **`ask: false` and `sandbox: false` count only in the user's own file.** The model can write the
+  one of the project from a command, and would be free in the next session.
+- **Trust** is a list in the configuration. A question would be nicer, but needs a place to keep
+  the answer.
 
 **C. MCP.** `mcpServers` in the form that all clients share (`command`, `args`, `env`). Tools
 are named `mcp__server__tool`. They always ask, unless allowed by name: what a server says

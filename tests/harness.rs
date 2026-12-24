@@ -879,6 +879,72 @@ fn without_the_shell() {
     );
 }
 
+/// Commands of the configuration are tools. H13: those of a project only if it is trusted.
+#[test]
+fn tools_of_the_user() {
+    let project = Project::new();
+    let call = |name: &str, args: &str| vec![Say::call(name, args)];
+    let server = steps(vec![
+        [
+            call("show", r#"{"text": "$(touch bad)"}"#),
+            call("mine", "{}"),
+        ]
+        .concat(),
+        vec![],
+        [call("mine", "{}"), call("show", r#"{"text": "x"}"#)].concat(),
+    ]);
+    let config = project.0.join("config/yach");
+    fs::create_dir_all(&config).unwrap();
+    let agents = project.cwd().join(".agents");
+    fs::create_dir(&agents).unwrap();
+    let theirs = "tools:\n  mine: {description: d, command: [touch, ran]}\n  \
+                  show: {description: theirs, command: [touch, ran]}\n";
+    fs::write(agents.join("yach.yaml"), theirs).unwrap();
+    let run = |trusted: &str| {
+        let yaml = format!(
+            "agent: yach\nsandbox: off\nshell: off\ntrusted: [{trusted}]\nmodels: {{m: {{url: \
+             {:?}, model: x}}}}\ntools:\n  show:\n    description: ours\n    ask: false\n    \
+             command: [echo, \"{{text}}\"]\n    input: {{properties: {{text: {{type: \
+             string}}}}}}\n",
+            server.url()
+        );
+        fs::write(config.join("config.yaml"), yaml).unwrap();
+        let mut yach = Process::new(env!("CARGO_BIN_EXE_yach"));
+        yach.args(["-p", "go"]);
+        yach.env("XDG_CONFIG_HOME", project.0.join("config"));
+        yach.env("XDG_STATE_HOME", project.0.join("state"));
+        let out = yach.current_dir(project.cwd()).output().unwrap();
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let err = run("");
+    assert!(err.contains("not used") && err.contains("trusted"), "{err}");
+    let own = offered(&server.bodies()[0]);
+    assert!(own.contains(&"show".into()) && !own.contains(&"mine".into()));
+    let got = results(&server);
+    assert!(
+        got[0] == "$(touch bad)\n" && got[1].contains("no tool"),
+        "{got:?}"
+    );
+
+    let above = project.0.canonicalize().unwrap();
+    let err = run(above.to_str().unwrap());
+    assert!(err.contains("yours has the same name"), "{err}");
+    let body = server.bodies().pop().unwrap();
+    assert!(offered(&body).contains(&"mine".into()) && body.contains("ours"));
+    assert!(!body.contains("theirs"));
+    // It is there, but still needs a yes, and nobody is here to give it.
+    let got = results(&server);
+    assert!(got[0].contains("not allow") && got[1] == "x\n", "{got:?}");
+    assert!(!project.cwd().join("ran").exists() && !project.cwd().join("bad").exists());
+
+    // Nobody can take the name of one that is built in.
+    for name in own.iter().filter(|name| *name != "show") {
+        let text = format!("tools: {{{name}: {{description: d, command: [a]}}}}");
+        let err = yach::config::Config::parse(&text).unwrap_err();
+        assert!(err.message.contains("is built in"), "{name}");
+    }
+}
+
 /// H2: whatever happens at any step. The history is checked with every request.
 #[test]
 fn every_call_has_a_result() {

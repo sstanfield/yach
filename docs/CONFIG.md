@@ -61,6 +61,8 @@ and yach does not change it.
 | `shell` | `on` or `off`, whether the model can run any command. `/shell` changes it for a session. | `on` |
 | `read` | A list of directories that may be read without a question | Only what [SANDBOX.md](SANDBOX.md) lists |
 | `write` | A list of directories that count as projects, besides the one yach starts in | None |
+| `tools` | Names, each with a command that the model can use as a tool, see below | None |
+| `trusted` | A list of directories. Projects in them may bring tools of their own. | None |
 | `auto` | `steps` and `minutes`, limits of a turn in the mode `auto` | No limits |
 
 What a session starts with can be changed in it: `/model`, `/mode`, `/effort`, `/sandbox` and
@@ -119,6 +121,59 @@ efforts:
 If a model thinks as much as before, whatever you choose, the server decides. oMLX for example
 can force a setting of a model (`forced_ct_kwargs` in its model settings), and then ignores what a
 client sends.
+
+### Tools of your own
+
+A command that the model often needs can be a tool. It gets arguments that are checked, and you
+decide whether it needs a yes each time:
+
+```yaml
+tools:
+  issue:
+    description: Show an issue of this project by its number
+    command: [gh, issue, view, "{number}"]
+    input:
+      properties:
+        number: {type: integer}
+      required: [number]
+    kind: fetch
+    ask: false
+  test:
+    description: Run the tests, all of them or those with a name
+    command: [cargo, test, "{name}"]
+    input: {properties: {name: {type: string}}}
+    ask: false
+```
+
+| Key | Value | Without it |
+|---|---|---|
+| `description` | What it does and when to use it, for the model | It has to be there |
+| `command` | A program and its arguments. `"{name}"` stands for an argument, in quotes. | It has to be there |
+| `input` | The arguments, as JSON Schema of an object | No arguments |
+| `kind` | `read`, `search`, `edit`, `delete`, `move`, `execute`, `fetch` or `other`: how it is shown, and see `paths` | `execute` |
+| `ask` | `false`: runs without a question, in every mode, also in `plan` | `true`: asks as `shell` does |
+| `sandbox` | `false`: runs outside of the sandbox | `true` |
+| `timeout` | Seconds, at most 3600 | `120` |
+| `paths` | Names of arguments that are paths. yach checks them, and refuses what is outside of the project. | None are checked |
+
+- There is no shell, so a value is always one word, whatever is in it. For pipes use a script.
+- A word is left out if it has an argument that the model did not give: `"--limit={limit}"`.
+- A value that starts with `-` could be an option of the program. It is refused, unless `--` is
+  before it in the command, or the word starts with something else.
+- All arguments are also on the standard input, as JSON.
+- yach checks `type`, `enum`, `properties`, `required` and `items` of the schema. What else is in
+  it is only for the model to know.
+- With `paths` the command gets the whole path, without links. For the kinds `read` and `search`
+  it can be where the tool `read` may read without a question, else it has to be in a project or in
+  `$TMPDIR`. `.env` files are refused. A path without `paths` is only a text.
+- The tools stay when the shell is off, with `/shell off`. Think about what they run: a test runs
+  code that the model has written.
+
+**Tools of a project** are in its `.agents/yach.yaml` (or `.yml`, `.json`), in the same form under
+`tools:`. yach uses them only if the directory, or one above it, is in `trusted`. Without that it
+says that there are some. There `ask` and `sandbox` cannot be `false`, since the model could change
+this file for the next session. If a name is in both files, yours counts. Tools of a project that
+came with `/project add` are not used.
 
 ## The format
 

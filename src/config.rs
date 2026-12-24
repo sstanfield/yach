@@ -28,6 +28,12 @@ pub const MODES: [&str; 4] = ["plan", "ask", "edit", "auto"];
 /// The files that can be the configuration. Only one of them may be there.
 const FILES: [&str; 3] = ["config.yaml", "config.yml", "config.json"];
 
+/// The files in `.agents` that can have the tools of a project.
+const PROJECT_FILES: [&str; 3] = ["yach.yaml", "yach.yml", "yach.json"];
+
+/// The most seconds that a tool may take.
+const MAX_TIMEOUT: u64 = 3600;
+
 /// Names, and what each adds to a request.
 pub type Efforts = Vec<(String, Map<String, Value>)>;
 
@@ -68,6 +74,31 @@ pub enum Sandbox {
     Own(Vec<Word>),
 }
 
+/// A command that is a tool of the agent that is built in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tool {
+    pub description: String,
+    /// JSON Schema of an object with its arguments.
+    pub input: Map<String, Value>,
+    pub command: Vec<String>,
+    /// One of [`KINDS`].
+    pub kind: String,
+    pub ask: bool,
+    pub sandbox: bool,
+    /// In seconds.
+    pub timeout: Option<u64>,
+    /// The arguments that are paths.
+    pub paths: Vec<String>,
+}
+
+/// What a tool can do, for the interface and the rules about paths.
+pub const KINDS: [&str; 8] = [
+    "read", "search", "edit", "delete", "move", "execute", "fetch", "other",
+];
+
+/// Names of the tools that are built in.
+const TOOLS: [&str; 7] = ["read", "write", "edit", "grep", "find", "plan", "shell"];
+
 /// The configuration file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -86,6 +117,9 @@ pub struct Config {
     pub sandbox: Option<Sandbox>,
     /// Whether its model can run any command.
     pub shell: bool,
+    pub tools: BTreeMap<String, Tool>,
+    /// Directories whose own tools may be used.
+    pub trusted: Vec<String>,
     /// Directories that the agent that is built in may read, and those it works in too.
     pub read: Vec<String>,
     pub write: Vec<String>,
@@ -111,6 +145,8 @@ impl Default for Config {
             effort: None,
             sandbox: None,
             shell: true,
+            tools: BTreeMap::new(),
+            trusted: Vec::new(),
             read: Vec::new(),
             write: Vec::new(),
             auto_steps: None,
@@ -219,7 +255,8 @@ impl Config {
                     let what = "on, offline, off or a list with a program and its arguments";
                     config.sandbox = Some(sandbox.ok_or_else(|| wrong(what))?);
                 }
-                "read" | "write" => {
+                "tools" => config.tools = parse_tools(key, value)?,
+                "read" | "write" | "trusted" => {
                     // One from here would be another one for each project.
                     let is_whole =
                         |dir: &String| dir.starts_with('/') || dir == "~" || dir.starts_with("~/");
@@ -229,6 +266,7 @@ impl Config {
                     })?;
                     match key.name.as_str() {
                         "read" => config.read = list,
+                        "trusted" => config.trusted = list,
                         _ => config.write = list,
                     }
                 }
@@ -293,12 +331,23 @@ impl Config {
 }
 
 /// All keys of the file, and those of a model.
-const KEYS: [&str; 13] = [
+const KEYS: [&str; 15] = [
     "agent", "agents", "auto", "editor", "effort", "mode", "model", "models", "read", "sandbox",
-    "shell", "thinking", "write",
+    "shell", "thinking", "tools", "trusted", "write",
 ];
 const MODEL_KEYS: [&str; 8] = [
     "context", "efforts", "key", "key_env", "model", "request", "thoughts", "url",
+];
+
+const TOOL_KEYS: [&str; 8] = [
+    "ask",
+    "command",
+    "description",
+    "input",
+    "kind",
+    "paths",
+    "sandbox",
+    "timeout",
 ];
 
 fn error(line: usize, message: impl Into<String>) -> ConfigError {
@@ -360,6 +409,144 @@ fn parse_model(name: &Key, value: &Node) -> Result<Model, ConfigError> {
         return Err(no_url());
     }
     Ok(model)
+}
+
+fn parse_tools(key: &Key, value: &Node) -> Result<BTreeMap<String, Tool>, ConfigError> {
+    let tools = value.map();
+    let tools = tools.ok_or_else(|| wrong(key, "names of tools and what they are"))?;
+    let tool = |(name, tool): &(Key, Node)| Ok((name.name.clone(), parse_tool(name, tool)?));
+    tools.iter().map(tool).collect()
+}
+
+fn parse_tool(name: &Key, value: &Node) -> Result<Tool, ConfigError> {
+    // What servers accept.
+    let is_part = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if name.name.is_empty() || name.name.len() > 64 || !name.name.chars().all(is_part) {
+        let text = "the name of a tool can have up to 64 letters, digits, _ and -";
+        return Err(error(name.line, format!("{:?}: {text}", name.name)));
+    }
+    if TOOLS.contains(&name.name.as_str()) {
+        let text = format!("{:?} is built in, take another name", name.name);
+        return Err(error(name.line, text));
+    }
+    let mut tool = Tool {
+        description: String::new(),
+        input: Map::new(),
+        command: Vec::new(),
+        kind: "execute".into(),
+        ask: true,
+        sandbox: true,
+        timeout: None,
+        paths: Vec::new(),
+    };
+    let fields = value.map();
+    for (key, value) in fields.ok_or_else(|| wrong(name, "a \"description\" and a \"command\""))? {
+        let wrong = |what: &str| wrong(key, what);
+        let bool = || value.bool().ok_or_else(|| wrong("true or false"));
+        match key.name.as_str() {
+            "description" => {
+                let text = value.text().ok_or_else(|| wrong("a text for the model"))?;
+                tool.description = text.into();
+            }
+            "input" => {
+                let input = value.map().map(yaml::object);
+                let is_right = |input: &Map<String, Value>| {
+                    input.get("type").is_none_or(|kind| kind == "object")
+                        && input.get("properties").is_none_or(Value::is_object)
+                };
+                tool.input = input.filter(is_right).ok_or_else(|| {
+                    wrong("a JSON Schema of type object, with \"properties\" and \"required\"")
+                })?;
+            }
+            "command" => {
+                tool.command = words(value).ok_or_else(|| {
+                    wrong("a list with a program and its arguments, \"{name}\" in quotes")
+                })?;
+            }
+            "kind" => {
+                let kind = value.text().filter(|kind| KINDS.contains(kind));
+                tool.kind = kind.ok_or_else(|| wrong(&KINDS.join(", ")))?.into();
+            }
+            "ask" => tool.ask = bool()?,
+            "sandbox" => tool.sandbox = bool()?,
+            "timeout" => {
+                let seconds = value.count().filter(|seconds| *seconds <= MAX_TIMEOUT);
+                let what = format!("from 1 to {MAX_TIMEOUT} seconds");
+                tool.timeout = Some(seconds.ok_or_else(|| wrong(&what))?);
+            }
+            "paths" => {
+                let what = "a list of names in \"input\"";
+                tool.paths = words_of(value).ok_or_else(|| wrong(what))?;
+            }
+            _ => return Err(unknown(key, &TOOL_KEYS)),
+        }
+    }
+    if tool.command.is_empty() || tool.description.is_empty() {
+        return Err(wrong(name, "a \"description\" and a \"command\""));
+    }
+    tool.input.insert("type".into(), "object".into());
+    let fields = tool.input.entry("properties");
+    let fields = fields.or_insert_with(|| Map::new().into()).clone();
+    let kind_of = |name: &str| fields.get(name).map(|field| field.get("type").cloned());
+    for mark in tool.command.iter().flat_map(|word| marks(word)) {
+        if kind_of(mark).is_none() {
+            let text = format!("{{{mark}}} in the command is not in \"properties\" of \"input\"");
+            return Err(error(name.line, text));
+        }
+    }
+    for path in &tool.paths {
+        if kind_of(path) != Some(Some("string".into())) {
+            let text = format!("the path {path:?} is not a string in \"input\"");
+            return Err(error(name.line, text));
+        }
+    }
+    Ok(tool)
+}
+
+/// The names in `{name}`.
+fn marks(word: &str) -> impl Iterator<Item = &str> {
+    let is_part = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let parts = word.split('{').skip(1);
+    let names = parts.filter_map(|part| part.split_once('}').map(|(name, _)| name));
+    names.filter(move |name| !name.is_empty() && name.chars().all(is_part))
+}
+
+/// The file with the tools of a project, and the directory that it is for: the one that the
+/// work is in, or one above it in the same repository.
+pub fn project_file(cwd: &Path) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let root = cwd.ancestors().find(|dir| dir.join(".git").exists());
+    let root = root.unwrap_or(cwd);
+    for dir in cwd.ancestors().take_while(|dir| dir.starts_with(root)) {
+        if let Some(file) = first_of(&dir.join(".agents"), &PROJECT_FILES)? {
+            return Ok(Some((file, dir.into())));
+        }
+    }
+    Ok(None)
+}
+
+/// The tools in it. What takes a protection away is up to the user's own file: the model
+/// could write this one for the next session.
+pub fn project_tools(file: &Path) -> Result<BTreeMap<String, Tool>, String> {
+    let failed = |why: &dyn fmt::Display| format!("{}: {why}", file.display());
+    let text = std::fs::read_to_string(file).map_err(|err| failed(&err))?;
+    parse_project(&text).map_err(|err| failed(&err))
+}
+
+fn parse_project(text: &str) -> Result<BTreeMap<String, Tool>, ConfigError> {
+    let root = yaml::parse(text)?;
+    let mut tools = BTreeMap::new();
+    for (key, value) in root.map().unwrap_or_default() {
+        if key.name != "tools" {
+            return Err(unknown(key, &["tools"]));
+        }
+        tools = parse_tools(key, value)?;
+        let open = tools.iter().find(|(_, tool)| !tool.ask || !tool.sandbox);
+        if let Some((name, _)) = open {
+            let text = "\"ask\" and \"sandbox\" can be off only in your own configuration";
+            return Err(error(key.line, format!("{name:?}: {text}")));
+        }
+    }
+    Ok(tools)
 }
 
 /// Names that the server knows, or names with what they add to a request.
@@ -432,7 +619,11 @@ pub fn config_file() -> Result<Option<PathBuf>, String> {
 }
 
 fn file_in(dir: &Path) -> Result<Option<PathBuf>, String> {
-    let files = FILES.iter().map(|name| dir.join(name));
+    first_of(dir, &FILES)
+}
+
+fn first_of(dir: &Path, names: &[&str]) -> Result<Option<PathBuf>, String> {
+    let files = names.iter().map(|name| dir.join(name));
     // Also a link to nowhere: then the error says so.
     let mut files = files.filter(|path| path.symlink_metadata().is_ok());
     match (files.next(), files.next()) {
@@ -619,7 +810,7 @@ write: [/a]
         let config = Config::parse(example).unwrap();
         assert_eq!(config.model.as_deref(), Some("local"));
         let docs = include_str!("../docs/CONFIG.md");
-        for key in KEYS.iter().chain(&MODEL_KEYS) {
+        for key in KEYS.iter().chain(&MODEL_KEYS).chain(&TOOL_KEYS) {
             assert!(
                 docs.contains(&format!("\n| `{key}` |")),
                 "{key} in CONFIG.md"
@@ -632,6 +823,76 @@ write: [/a]
         for piece in pieces.map(|piece| piece.split("```").next().unwrap()) {
             yaml::parse(piece).unwrap_or_else(|e| panic!("{piece}: {e}"));
         }
+    }
+
+    #[test]
+    fn tools() {
+        let parse = |text: &str| Config::parse(&format!("tools:\n  x:\n{text}"));
+        let start = "    description: d\n    command: [a, \"--n={n}\"]\n";
+        let input = "    input: {properties: {n: {type: string}}}\n";
+        let tool = |text: &str| parse(text).unwrap().tools.remove("x").unwrap();
+        let least = tool("    description: d\n    command: [a]\n");
+        assert!(least.ask && least.sandbox && least.kind == "execute");
+        let schema = Value::Object(least.input);
+        assert_eq!(
+            schema,
+            serde_json::json!({"type": "object", "properties": {}})
+        );
+        let more =
+            "    kind: read\n    ask: false\n    sandbox: off\n    timeout: 9\n    paths: [n]\n";
+        let all = tool(&format!("{start}{input}{more}"));
+        assert!(!all.ask && !all.sandbox && all.kind == "read" && all.timeout == Some(9));
+        for (text, part) in [
+            (start.to_string(), "{n} in the command is not in"),
+            ("    command: [a]\n".into(), "a \"description\" and"),
+            ("    description: d\n".into(), "a \"command\""),
+            (
+                "    description: d\n    command: [a, {n}]\n".into(),
+                "needs quotes",
+            ),
+            ("    description: d\n    command: []\n".into(), "a program"),
+            (
+                format!("{start}{input}    kind: think\n"),
+                "must be read, search",
+            ),
+            (
+                format!("{start}{input}    timeout: 9999\n"),
+                "from 1 to 3600",
+            ),
+            (format!("{start}{input}    paths: [m]\n"), "the path \"m\""),
+            (format!("{start}{input}    cmd: a\n"), "not known"),
+            (
+                format!("{start}    input: {{type: array}}\n"),
+                "a JSON Schema",
+            ),
+        ] {
+            let message = parse(&text).unwrap_err().message;
+            assert!(message.contains(part), "{text}: {message}");
+        }
+        for name in ["shell", "a b", "", "ü"] {
+            let text = format!("tools:\n  {name:?}: {{description: d, command: [a]}}");
+            assert!(Config::parse(&text).is_err(), "{name}");
+        }
+        // awk and others.
+        assert_eq!(
+            marks("{ print } {} {a b} {n}{m} {x").collect::<Vec<_>>(),
+            ["n", "m"]
+        );
+    }
+
+    #[test]
+    fn tools_of_a_project() {
+        let tool = "tools: {x: {description: d, command: [a]}}";
+        assert_eq!(parse_project(tool).unwrap().len(), 1);
+        assert!(parse_project("# nothing").unwrap().is_empty());
+        for text in [
+            "tools: {x: {description: d, command: [a], ask: false}}",
+            "tools: {x: {description: d, command: [a], sandbox: false}}",
+        ] {
+            let message = parse_project(text).unwrap_err().message;
+            assert!(message.contains("only in your own"), "{message}");
+        }
+        assert!(parse_project("trusted: [/]").is_err());
     }
 
     #[test]

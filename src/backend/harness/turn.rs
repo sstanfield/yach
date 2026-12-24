@@ -177,7 +177,7 @@ impl Turns {
         let mut warnings = Vec::new();
         let configured = self.place.others.clone();
         // Also what is turned off now.
-        let everything = Tools::new(true);
+        let everything = self.tools.everything();
         let mut tools = HashMap::new();
         let mut used = None;
         for entry in entries {

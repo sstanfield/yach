@@ -17,10 +17,11 @@ pub struct Read(Spec);
 impl Read {
     pub fn new() -> Self {
         Self(Spec {
-            name: "read",
+            name: "read".into(),
             description: "Read a text file, or list a directory. Each line starts with its number \
                           and a tab, which are not in the file. A long file is cut after 2000 \
-                          lines or 50 KiB, go on with offset.",
+                          lines or 50 KiB, go on with offset."
+                .into(),
             input: json!({
                 "type": "object",
                 "properties": {

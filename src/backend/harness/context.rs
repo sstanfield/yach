@@ -815,7 +815,7 @@ mod tests {
     /// H12
     #[test]
     fn instructions_and_tools_are_short() {
-        let size = INSTRUCTIONS.len() + Tools::new(true).declared().to_string().len();
+        let size = INSTRUCTIONS.len() + Tools::new(true, &[]).declared().to_string().len();
         assert!(size / 4 <= 1500, "{} tokens", size / 4);
     }
 }

@@ -19,7 +19,7 @@ use crate::backend::harness::sandbox::{self, State};
 use crate::model::ToolKind;
 use crate::process::Process;
 
-const TIMEOUT: u64 = 120;
+pub const TIMEOUT: u64 = 120;
 const MAX_TIMEOUT: u64 = 3600;
 
 /// From `SIGTERM` to `SIGKILL`. A cancelled turn has to end within a second.
@@ -47,12 +47,12 @@ const ENVIRONMENT: [(&str, Option<&str>); 6] = [
 ];
 
 /// What is different in the environment of a program that yach starts for the model.
-pub fn environment(place: &Place) -> Vec<(&str, Option<&str>)> {
+pub fn environment(place: &Place, sandboxed: State) -> Vec<(&str, Option<&str>)> {
     let mut env = ENVIRONMENT.to_vec();
     env.extend(place.hidden.iter().map(|name| (name.as_str(), None)));
     let temp = place.temp.as_deref().and_then(Path::to_str);
     env.extend(temp.map(|dir| ("TMPDIR", Some(dir))));
-    if place.sandboxed != State::Off {
+    if sandboxed != State::Off {
         // With the socket of the user's tmux a command could start others outside.
         env.extend([("TMUX", None), ("TMUX_TMPDIR", temp)]);
     }
@@ -64,10 +64,11 @@ pub struct Shell(Spec);
 impl Shell {
     pub fn new() -> Self {
         Self(Spec {
-            name: "shell",
+            name: "shell".into(),
             description: "Run a command with sh in the project directory. Each call is a new \
                           shell without input, and what it leaves running is stopped. Of long \
-                          output you get the end.",
+                          output you get the end."
+                .into(),
             input: json!({
                 "type": "object",
                 "properties": {
@@ -134,102 +135,112 @@ impl Tool for Shell {
 
     fn run(&self, args: &Value, intent: &Intent, job: &Job) -> Result<Output, ToolError> {
         let seconds = timeout(args)?;
-        let sandboxed = &job.place.sandboxed;
         let command = ["sh", "-c", &intent.exact].map(str::to_string);
-        let command = job
-            .place
-            .sandbox
-            .command(*sandboxed, command.into(), job.place);
-        let command = command.map_err(ToolError)?;
-        let started = Process::start_merged(&command, &job.place.cwd, &environment(job.place));
-        let (process, mut pipe) =
-            started.map_err(|err| ToolError(format!("Cannot run a command here: {err}.")))?;
-
-        // It has a limit: a command that writes faster than we read has to wait.
-        let (sender, seen) = mpsc::sync_channel(16);
-        let waiter = process.exit_waiter();
-        let exited = sender.clone();
-        thread::spawn(move || {
-            waiter();
-            let _ = exited.send(Seen::Exited);
-        });
-        thread::spawn(move || {
-            let mut buffer = [0; 16 * 1024];
-            while let Ok(count @ 1..) = pipe.read(&mut buffer) {
-                let part = buffer.get(..count).unwrap_or_default().to_vec();
-                if sender.send(Seen::Output(part)).is_err() {
-                    return;
-                }
-            }
-            let _ = sender.send(Seen::PipeEnded);
-        });
-
-        let mut kept = Kept::new(job.place.outputs.as_deref());
-        let mut fresh = Fresh::default();
-        let deadline = Instant::now() + Duration::from_secs(seconds);
-        let (mut pipe_ended, mut why) = (false, None);
-        loop {
-            match seen.recv_timeout(TICK) {
-                Ok(Seen::Output(part)) => {
-                    kept.add(&part);
-                    fresh.add(&part);
-                }
-                Ok(Seen::PipeEnded) => pipe_ended = true,
-                Ok(Seen::Exited) => break,
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-            fresh.show(job.live);
-            if job.cancel.is_cancelled() {
-                why = Some("the user stopped it".to_string());
-                break;
-            }
-            if Instant::now() >= deadline {
-                why = Some(format!("stopped after {seconds} s, the limit"));
-                break;
-            }
-        }
-        // Everything it started goes too.
-        let status = process.stop(Duration::ZERO, TERM);
-        let last = Instant::now() + LAST_OUTPUT;
-        while !pipe_ended {
-            let left = last.saturating_duration_since(Instant::now());
-            match seen.recv_timeout(left) {
-                Ok(Seen::Output(part)) => kept.add(&part),
-                Ok(Seen::Exited) => {}
-                Ok(Seen::PipeEnded) | Err(_) => pipe_ended = true,
-            }
-        }
-        let mut text = kept.finish();
-        let end = match (&why, status) {
-            (Some(why), _) => Some(why.clone()),
-            (None, Err(err)) => Some(format!("cannot tell how it ended: {err}")),
-            (None, Ok(status)) => match (status.code(), status.signal()) {
-                (Some(0), _) => None,
-                (Some(code), _) => Some(format!("exit code {code}")),
-                (None, signal) => Some(format!("ended by signal {}", signal.unwrap_or(0))),
-            },
-        };
-        let hint = match &why {
-            None if end.is_some() => sandbox::hint(*sandboxed, &text),
-            _ => None,
-        };
-        match end {
-            Some(end) => {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                let hint = hint.map_or(String::new(), |hint| format!("; {hint}"));
-                text.push_str(&format!("[{end}{hint}]"));
-            }
-            None if text.is_empty() => text.push_str("[no output]"),
-            None => {}
-        }
-        Ok(Output {
-            text,
-            is_stopped: why.is_some(),
-        })
+        execute(command.into(), job.place.sandboxed, seconds, None, job)
     }
+}
+
+/// Run a program until it ends, or is stopped. Without `input` it gets none.
+pub fn execute(
+    command: Vec<String>,
+    sandboxed: State,
+    seconds: u64,
+    input: Option<Vec<u8>>,
+    job: &Job,
+) -> Result<Output, ToolError> {
+    let command = job.place.sandbox.command(sandboxed, command, job.place);
+    let command = command.map_err(ToolError)?;
+    let started = {
+        let env = environment(job.place, sandboxed);
+        Process::start_merged(&command, &job.place.cwd, &env, input)
+    };
+    let (process, mut pipe) =
+        started.map_err(|err| ToolError(format!("Cannot run a command here: {err}.")))?;
+
+    // It has a limit: a command that writes faster than we read has to wait.
+    let (sender, seen) = mpsc::sync_channel(16);
+    let waiter = process.exit_waiter();
+    let exited = sender.clone();
+    thread::spawn(move || {
+        waiter();
+        let _ = exited.send(Seen::Exited);
+    });
+    thread::spawn(move || {
+        let mut buffer = [0; 16 * 1024];
+        while let Ok(count @ 1..) = pipe.read(&mut buffer) {
+            let part = buffer.get(..count).unwrap_or_default().to_vec();
+            if sender.send(Seen::Output(part)).is_err() {
+                return;
+            }
+        }
+        let _ = sender.send(Seen::PipeEnded);
+    });
+
+    let mut kept = Kept::new(job.place.outputs.as_deref());
+    let mut fresh = Fresh::default();
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let (mut pipe_ended, mut why) = (false, None);
+    loop {
+        match seen.recv_timeout(TICK) {
+            Ok(Seen::Output(part)) => {
+                kept.add(&part);
+                fresh.add(&part);
+            }
+            Ok(Seen::PipeEnded) => pipe_ended = true,
+            Ok(Seen::Exited) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        fresh.show(job.live);
+        if job.cancel.is_cancelled() {
+            why = Some("the user stopped it".to_string());
+            break;
+        }
+        if Instant::now() >= deadline {
+            why = Some(format!("stopped after {seconds} s, the limit"));
+            break;
+        }
+    }
+    // Everything it started goes too.
+    let status = process.stop(Duration::ZERO, TERM);
+    let last = Instant::now() + LAST_OUTPUT;
+    while !pipe_ended {
+        let left = last.saturating_duration_since(Instant::now());
+        match seen.recv_timeout(left) {
+            Ok(Seen::Output(part)) => kept.add(&part),
+            Ok(Seen::Exited) => {}
+            Ok(Seen::PipeEnded) | Err(_) => pipe_ended = true,
+        }
+    }
+    let mut text = kept.finish();
+    let end = match (&why, status) {
+        (Some(why), _) => Some(why.clone()),
+        (None, Err(err)) => Some(format!("cannot tell how it ended: {err}")),
+        (None, Ok(status)) => match (status.code(), status.signal()) {
+            (Some(0), _) => None,
+            (Some(code), _) => Some(format!("exit code {code}")),
+            (None, signal) => Some(format!("ended by signal {}", signal.unwrap_or(0))),
+        },
+    };
+    let hint = match &why {
+        None if end.is_some() => sandbox::hint(sandboxed, &text),
+        _ => None,
+    };
+    match end {
+        Some(end) => {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            let hint = hint.map_or(String::new(), |hint| format!("; {hint}"));
+            text.push_str(&format!("[{end}{hint}]"));
+        }
+        None if text.is_empty() => text.push_str("[no output]"),
+        None => {}
+    }
+    Ok(Output {
+        text,
+        is_stopped: why.is_some(),
+    })
 }
 
 /// Output that was not shown yet.

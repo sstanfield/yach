@@ -15,9 +15,10 @@ pub struct Write(Spec);
 impl Write {
     pub fn new() -> Self {
         Self(Spec {
-            name: "write",
+            name: "write".into(),
             description: "Create a file with its directories, or replace all of it. Use edit to \
-                          change a part.",
+                          change a part."
+                .into(),
             input: json!({
                 "type": "object",
                 "properties": {

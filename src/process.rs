@@ -1,6 +1,6 @@
 //! Start, watch and stop a child process with everything it starts.
 
-use std::io::{self, PipeReader};
+use std::io::{self, PipeReader, Write as _};
 use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -89,12 +89,13 @@ impl Process {
         }
     }
 
-    /// Start a command that gets no input. Its output and its errors come from one
+    /// Start a command that gets this input, or none. Its output and its errors come from one
     /// pipe, in the order it wrote them. The environment is as with [`Self::start`].
     pub fn start_merged(
         command: &[String],
         cwd: &Path,
         env: &[(&str, Option<&str>)],
+        input: Option<Vec<u8>>,
     ) -> io::Result<(Self, PipeReader)> {
         let Some((program, args)) = command.split_first() else {
             return Err(io::Error::new(
@@ -108,12 +109,19 @@ impl Process {
         command
             .args(args)
             .current_dir(cwd)
-            .stdin(Stdio::null())
+            .stdin(match input {
+                Some(_) => Stdio::piped(),
+                None => Stdio::null(),
+            })
             .stdout(writer.try_clone()?)
             .stderr(writer);
         change(&mut command, env);
         sys::new_session(&mut command);
-        let child = command.spawn()?;
+        let mut child = command.spawn()?;
+        if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+            // It may not read all of it, or be slow. It ends with the process.
+            thread::spawn(move || drop(stdin.write_all(&input)));
+        }
         // The command holds our copies of the write end: dropped here, so that the
         // pipe ends with the processes.
         drop(command);
@@ -237,7 +245,8 @@ mod tests {
         let script = "echo a; echo b >&2; echo c; read x || echo $GONE$NEW; tty";
         let command = ["env", "GONE=1", "sh", "-c", script].map(String::from);
         let env = [("NEW", Some("new")), ("HOME", None)];
-        let (process, reader) = Process::start_merged(&command, Path::new("/"), &env).unwrap();
+        let (process, reader) =
+            Process::start_merged(&command, Path::new("/"), &env, None).unwrap();
         let text = io::read_to_string(reader).unwrap();
         assert_eq!(text, "a\nb\nc\n1new\nnot a tty\n");
         process.stop(LONG, LONG).unwrap();

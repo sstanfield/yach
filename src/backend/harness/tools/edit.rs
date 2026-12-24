@@ -20,10 +20,11 @@ pub struct Edit(Spec);
 impl Edit {
     pub fn new() -> Self {
         Self(Spec {
-            name: "edit",
+            name: "edit".into(),
             description: "Replace text in a file. Each old must be in the file exactly once, with \
                           the same spaces and line ends, so give enough lines around it. All \
-                          edits are done, or none.",
+                          edits are done, or none."
+                .into(),
             input: json!({
                 "type": "object",
                 "properties": {

@@ -1,19 +1,19 @@
 //! The yach binary.
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use yach::app;
 use yach::backend::acp::AcpBackend;
-use yach::backend::harness::{HarnessBackend, Mode, Settings, model, sandbox};
+use yach::backend::harness::{HarnessBackend, Mode, Settings, ToolEntry, model, sandbox};
 use yach::backend::{Backend, Tap, Way};
 use yach::cli::{self, Action, Agent};
 use yach::config::{self, Config, Sandbox, Word};
 use yach::log::ProtocolLog;
-use yach::model::SessionId;
+use yach::model::{SessionId, ToolKind};
 use yach::ui::sanitize::SafeText;
 
 /// How much a model can think if the configuration does not say it. Most servers know
@@ -169,6 +169,9 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
         }
     };
     settings.shell = config.shell;
+    settings.tools = config.tools.iter().map(tool_entry).collect();
+    let trusted = trusted(config);
+    settings.project_tools = Some(Box::new(move |cwd| project_tools(cwd, &trusted)));
     settings.read.clone_from(&config.read);
     settings.write.clone_from(&config.write);
     settings.auto_steps = config.auto_steps;
@@ -179,6 +182,60 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
 }
 
 /// How to start the agent, once or again.
+fn tool_entry((name, tool): (&String, &config::Tool)) -> ToolEntry {
+    let mut entry = ToolEntry::new(name, tool.command.clone());
+    entry.description.clone_from(&tool.description);
+    entry.input = tool.input.clone().into();
+    entry.kind = match tool.kind.as_str() {
+        "read" => ToolKind::Read,
+        "search" => ToolKind::Search,
+        "edit" => ToolKind::Edit,
+        "delete" => ToolKind::Delete,
+        "move" => ToolKind::Move,
+        "fetch" => ToolKind::Fetch,
+        "other" => ToolKind::Other,
+        _ => ToolKind::Execute,
+    };
+    entry.asks = tool.ask;
+    entry.in_sandbox = tool.sandbox;
+    entry.timeout = tool.timeout.unwrap_or(entry.timeout);
+    entry.paths.clone_from(&tool.paths);
+    entry
+}
+
+/// The directories that the user trusts, without links. One that is not there is nothing.
+fn trusted(config: &Config) -> Vec<PathBuf> {
+    let home = std::env::home_dir().unwrap_or_default();
+    let full = |dir: &String| match dir.strip_prefix('~') {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None => dir.into(),
+    };
+    let dirs = config.trusted.iter().map(full);
+    dirs.filter_map(|dir| dir.canonicalize().ok()).collect()
+}
+
+/// The tools that a project brings, if the user trusts it, and what the user should know.
+fn project_tools(cwd: &Path, trusted: &[PathBuf]) -> (Vec<ToolEntry>, Vec<String>) {
+    let nothing = |why| (Vec::new(), vec![why]);
+    let (file, dir) = match config::project_file(cwd) {
+        Ok(Some(found)) => found,
+        Ok(None) => return (Vec::new(), Vec::new()),
+        Err(why) => return nothing(why),
+    };
+    if !trusted.iter().any(|known| dir.starts_with(known)) {
+        return nothing(format!(
+            "this project has tools of its own, which are not used. Look at {}, and add {} to \
+             \"trusted\" in the configuration if they are fine",
+            file.display(),
+            dir.display()
+        ));
+    }
+    match config::project_tools(&file) {
+        Ok(tools) => (tools.iter().map(tool_entry).collect(), Vec::new()),
+        Err(why) => nothing(why),
+    }
+}
+
 fn starter(agent: Kind, config: Config, cwd: PathBuf, tap: Option<Tap>) -> app::Start {
     Box::new(move |sink| match &agent {
         Kind::Program(command) => {

@@ -117,10 +117,11 @@ impl Search {
         Self {
             what: What::Lines,
             spec: Spec {
-                name: "grep",
+                name: "grep".into(),
                 description: "Search for a regular expression in the lines of files. Files that \
                               .gitignore names are left out unless path is in there, and .env \
-                              files always.",
+                              files always."
+                    .into(),
                 input: json!({
                     "type": "object",
                     "properties": {
@@ -142,9 +143,10 @@ impl Search {
         Self {
             what: What::Names,
             spec: Spec {
-                name: "find",
+                name: "find".into(),
                 description: "Find files by name, for example *.rs or src/**/test_*. Files that \
-                              .gitignore names are left out unless path is in there.",
+                              .gitignore names are left out unless path is in there."
+                    .into(),
                 input: json!({
                     "type": "object",
                     "properties": {
@@ -592,7 +594,7 @@ fn run(
     let place = job.place;
     let command = place.sandbox.command(place.sandboxed, command, place);
     let command = command.map_err(ToolError)?;
-    let started = Process::start(&command, dir, &environment(place));
+    let started = Process::start(&command, dir, &environment(place, place.sandboxed));
     let (process, pipes) =
         started.map_err(|err| ToolError(format!("Cannot start the search: {err}.")))?;
     drop(pipes.stdin);

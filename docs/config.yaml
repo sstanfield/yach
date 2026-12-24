@@ -55,6 +55,25 @@ read: [~/notes]
 write:
   - ~/work/a-library
 
+# Commands that are tools for the model. docs/CONFIG.md has the rules.
+tools:
+  log:
+    description: Show the last commits of a file
+    command: [git, log, "--max-count={count}", --, "{file}"]
+    input:                # JSON Schema
+      properties:
+        file: {type: string}
+        count: {type: integer}
+      required: [file]
+    paths: [file]         # checked: only files of the project
+    kind: search
+    ask: false            # no question
+    sandbox: true
+    timeout: 20           # seconds
+
+# Projects in these directories may bring tools in .agents/yach.yaml.
+trusted: [~/work/mine]
+
 # Limits of a turn in the mode auto. Without them there are none.
 auto:
   steps: 500

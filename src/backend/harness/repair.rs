@@ -72,15 +72,18 @@ const ALIASES: &[(&str, &[&str])] = &[
 pub fn tool_name<'a>(name: &str, tools: &[&'a str]) -> Option<&'a str> {
     // Some models write their own markup after it.
     let name = name.split("<|").next().unwrap_or_default().trim();
-    let name = name
-        .strip_prefix("functions.")
-        .unwrap_or(name)
-        .to_ascii_lowercase();
+    let name = name.strip_prefix("functions.").unwrap_or(name);
+    // The user can have a tool with one of the names below.
+    let is_it = |wanted: &str| tools.iter().copied().find(|tool| *tool == wanted);
+    if let Some(tool) = is_it(name) {
+        return Some(tool);
+    }
+    let name = name.to_ascii_lowercase();
     let alias = ALIASES
         .iter()
         .find(|(_, others)| others.contains(&name.as_str()));
     let name = alias.map_or(name.as_str(), |(name, _)| name);
-    tools.iter().copied().find(|tool| *tool == name)
+    is_it(name)
 }
 
 /// The arguments as an object that fits the schema. The error is for the model.
@@ -153,7 +156,7 @@ fn is_a(value: &Value, kind: &str) -> bool {
 }
 
 /// Make a value fit a schema, or say why it does not. Knows the part of JSON Schema that
-/// our tools use: type, properties, required, items. Fields that are not in the schema are
+/// our tools use: type, enum, properties, required, items. Fields that are not in the schema are
 /// an error: to leave out a "directory" could do something in the wrong one.
 fn fit(value: &mut Value, schema: &Value, path: &str) -> Result<(), String> {
     let kind = schema
@@ -184,6 +187,11 @@ fn fit(value: &mut Value, schema: &Value, path: &str) -> Result<(), String> {
                 return Err(format!("{name} must be of type {kind}."));
             }
         }
+    }
+    let choices = schema.get("enum").and_then(Value::as_array);
+    if let Some(choices) = choices.filter(|choices| !choices.contains(value)) {
+        let choices: Vec<String> = choices.iter().map(Value::to_string).collect();
+        return Err(format!("{path} must be one of {}.", choices.join(", ")));
     }
     match value {
         Value::Object(fields) => {
@@ -275,6 +283,10 @@ mod tests {
         ] {
             assert_eq!(tool_name(name, &TOOLS), tool, "{name}");
         }
+        let own = ["grep", "search", "Deploy"];
+        assert_eq!(tool_name("search", &own), Some("search"));
+        assert_eq!(tool_name("rg", &own), Some("grep"));
+        assert_eq!(tool_name("Deploy", &own), Some("Deploy"));
         // Every alias is one of a single tool, and is no other tool.
         for (at, (tool, names)) in ALIASES.iter().enumerate() {
             for name in *names {

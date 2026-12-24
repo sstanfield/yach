@@ -37,6 +37,7 @@ pub use self::permission::Mode;
 use self::permission::Rules;
 use self::sandbox::Sandbox;
 use self::session::{Entry, Journal, Loaded};
+pub use self::tools::Entry as ToolEntry;
 use self::tools::{Cancel, Place, Seen, TICK, Tools};
 use self::turn::Turns;
 use super::{Backend, BackendError, EventSink, Tap};
@@ -50,6 +51,8 @@ const KEEP_OUTPUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// How long the work may take to stop when nobody said how long.
 const DROP_GRACE: Duration = Duration::from_secs(2);
+
+pub type ProjectTools = Box<dyn Fn(&Path) -> (Vec<ToolEntry>, Vec<String>) + Send + Sync>;
 
 /// What the agent needs to know.
 pub struct Settings {
@@ -74,6 +77,11 @@ pub struct Settings {
     pub sandbox: sandbox::Setting,
     /// Whether a session starts with the tool `shell`.
     pub shell: bool,
+    /// Commands that are tools too.
+    pub tools: Vec<ToolEntry>,
+    /// Finds those of a project, and what the user should know about them. Only for one that
+    /// the user trusts.
+    pub project_tools: Option<ProjectTools>,
     /// Requests to the model in a turn, while the user is there to go on.
     pub max_steps: u32,
     /// The same for the mode `auto`, and how long a turn may take. `None` is no limit.
@@ -102,6 +110,8 @@ impl Settings {
             write: Vec::new(),
             sandbox: sandbox::Setting::Off,
             shell: true,
+            tools: Vec::new(),
+            project_tools: None,
             max_steps: 100,
             auto_steps: None,
             auto_time: None,
@@ -126,6 +136,8 @@ struct Common {
     write: Vec<String>,
     sandbox: Arc<Sandbox>,
     shell: bool,
+    tools: Vec<ToolEntry>,
+    project_tools: Option<ProjectTools>,
     max_steps: u32,
     auto_steps: Option<u32>,
     auto_time: Option<Duration>,
@@ -304,6 +316,8 @@ impl HarnessBackend {
             write,
             sandbox,
             shell,
+            tools,
+            project_tools,
             max_steps,
             auto_steps,
             auto_time,
@@ -359,6 +373,8 @@ impl HarnessBackend {
                 write,
                 sandbox: Arc::new(Sandbox::new(sandbox)),
                 shell,
+                tools,
+                project_tools,
                 max_steps,
                 auto_steps,
                 auto_time,
@@ -449,7 +465,8 @@ impl HarnessBackend {
                 ));
             }
             let (others, readable) = open_directories(&common, &cwd, &mut warnings);
-            let tools = Tools::new(common.shell);
+            let commands = commands(&common, &cwd, &mut warnings);
+            let tools = Tools::new(common.shell, &commands);
             let mut turns = Turns {
                 place: Place {
                     cwd,
@@ -558,6 +575,27 @@ fn open_directories(
     // The rest of the repository that the project is in.
     readable.extend(places::repository(cwd));
     (others, readable)
+}
+
+/// The commands that are tools, of the user and of the project.
+fn commands(common: &Common, cwd: &Path, warnings: &mut Vec<String>) -> Vec<ToolEntry> {
+    let mut all = common.tools.clone();
+    if let Some(find) = &common.project_tools {
+        let (tools, problems) = find(cwd);
+        warnings.extend(problems);
+        for tool in tools {
+            // The user's own one has the name.
+            if all.iter().any(|other| other.name == tool.name) {
+                let name = &tool.name;
+                warnings.push(format!(
+                    "the tool {name:?} of the project is not used, yours has the same name"
+                ));
+            } else {
+                all.push(tool);
+            }
+        }
+    }
+    all
 }
 
 /// Open the file of a session that belongs to this directory.

@@ -1,6 +1,7 @@
 //! What the model can do. A tool says what it would do, and the loop decides whether it
 //! may: a tool never asks.
 
+mod command;
 mod edit;
 pub mod files;
 mod glob;
@@ -16,6 +17,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+pub use self::command::Entry;
 pub use self::files::Seen;
 use super::repair;
 use super::sandbox::{Sandbox, State};
@@ -78,9 +80,9 @@ impl Place {
 }
 
 pub struct Spec {
-    pub name: &'static str,
+    pub name: String,
     /// At most three sentences, it is in every request.
-    pub description: &'static str,
+    pub description: String,
     /// JSON Schema, the fields as in MCP.
     pub input: Value,
     pub kind: ToolKind,
@@ -187,8 +189,9 @@ pub struct Tools {
 const SHELL: &str = "shell";
 
 impl Tools {
-    pub fn new(has_shell: bool) -> Self {
-        Self {
+    /// The built-in ones, and commands from the configuration.
+    pub fn new(has_shell: bool, commands: &[Entry]) -> Self {
+        let mut tools = Self {
             all: vec![
                 Arc::new(read::Read::new()),
                 Arc::new(write::Write::new()),
@@ -198,6 +201,18 @@ impl Tools {
                 Arc::new(shell::Shell::new()),
             ],
             has_shell,
+        };
+        for entry in commands {
+            tools.all.push(Arc::new(command::Command::new(entry)));
+        }
+        tools
+    }
+
+    /// The same with what is turned off.
+    pub fn everything(&self) -> Self {
+        Self {
+            all: self.all.clone(),
+            has_shell: true,
         }
     }
 
@@ -208,7 +223,9 @@ impl Tools {
     }
 
     pub fn names(&self) -> Vec<&str> {
-        self.offered().map(|tool| tool.spec().name).collect()
+        self.offered()
+            .map(|tool| tool.spec().name.as_str())
+            .collect()
     }
 
     /// The tools as a request has them.
@@ -301,7 +318,7 @@ pub mod tests {
     }
 
     pub fn tool(name: &str) -> Arc<dyn Tool> {
-        let mut tools = Tools::new(true).all.into_iter();
+        let mut tools = Tools::new(true, &[]).all.into_iter();
         tools.find(|tool| tool.spec().name == name).unwrap()
     }
 
@@ -319,7 +336,7 @@ pub mod tests {
 
     #[test]
     fn specs_are_complete() {
-        for tool in Tools::new(true).all {
+        for tool in Tools::new(true, &[]).all {
             let spec = tool.spec();
             assert_eq!(spec.input["type"], "object", "{}", spec.name);
             assert_eq!(spec.input["additionalProperties"], false, "{}", spec.name);
