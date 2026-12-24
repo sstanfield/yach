@@ -20,12 +20,12 @@ use super::permission::{self, Decision, Mode, Rules};
 use super::places;
 use super::repair;
 use super::session::{self, Call, Entry, Journal};
-use super::tools::{self, Cancel, Intent, Job, Known, Output, Place, TICK, ToolError, Tools};
+use super::tools::{self, Cancel, Intent, Job, Known, Output, Place, TICK, ToolError, Tools, plan};
 use super::{Answered, Common, Prompt, Session};
 use crate::backend::Way;
 use crate::model::{
-    AgentEvent, Fate, MessageId, PermissionAsk, Role, SessionId, SteerId, StopReason, Tokens,
-    ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState, Usage,
+    AgentEvent, Fate, MessageId, PermissionAsk, PlanEntry, Role, SessionId, SteerId, StopReason,
+    Tokens, ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState, Usage,
 };
 
 /// A server that sends nothing for so long is gone. Some send a call only when it is
@@ -58,6 +58,13 @@ const PLAN_ENDS: &str = "[yach: files can be changed again.]";
 
 pub const NO_SHELL: &str = "[yach: the user has turned the tool shell off. Do what you can with \
                             the other tools, and say which commands the user should run.]";
+/// Only in the mode `auto`, where nobody waits for an answer. So often in a row at most.
+const MAX_REMINDERS: u32 = 3;
+const OPEN_STEPS: &str = "[yach: your plan still has open steps. Go on with them. If one cannot be \
+                          done, or is not needed, change the plan and say why.]";
+const QUESTION: &str = "[yach: the user is away and does not answer. If the work is done, say so and \
+                        ask nothing. If not, decide yourself, note what you assumed, and go on.]";
+
 const SHELL_AGAIN: &str = "[yach: the tool shell is there again.]";
 
 /// Why there is no answer.
@@ -96,6 +103,9 @@ pub struct Turns {
     pub has_worked: bool,
     /// The model knows that nothing may be changed.
     pub told_to_plan: bool,
+    /// The last one that the model wrote, and whether that was in this turn.
+    pub plan: Vec<PlanEntry>,
+    pub has_planned: bool,
     pub tools: Tools,
     /// The model thinks that it has the shell.
     pub knows_shell: bool,
@@ -179,6 +189,7 @@ impl Turns {
         // Also what is turned off now.
         let everything = self.tools.everything();
         let mut tools = HashMap::new();
+        let mut plans = HashMap::new();
         let mut used = None;
         for entry in entries {
             if let (Entry::Prompt(text), true) = (&entry, self.context.is_empty()) {
@@ -222,14 +233,19 @@ impl Turns {
                     for call in calls {
                         let id = self.tool_id();
                         let known = everything.known(&call.name, &call.arguments);
+                        if let Some(plan) = plan_of(&known) {
+                            plans.insert(call.id.clone(), plan);
+                        }
                         self.tool_event(&id, self.announced(&call.name, &call.arguments, &known));
                         tools.insert(call.id, id);
                     }
                 }
                 Entry::Result { id, text, failed } => {
+                    let plan = plans.remove(&id).filter(|_| !failed);
                     if let Some(id) = tools.remove(&id) {
                         self.ended(&id, text, failed);
                     }
+                    plan.into_iter().for_each(|plan| self.set_plan(plan));
                 }
             }
         }
@@ -535,6 +551,8 @@ impl Turns {
     }
 
     fn turn(&mut self, cancel: &Cancel, tokens: &mut Tokens) -> StopReason {
+        self.has_planned = false;
+        let (mut has_worked, mut reminders) = (false, 0);
         let mut last = VecDeque::new();
         let (mut cut, mut told_in_text) = (0, false);
         let mut steps = 0;
@@ -588,11 +606,17 @@ impl Turns {
                     if reply.text.is_empty() {
                         self.send(AgentEvent::Warning("the model gave an empty answer".into()));
                     }
-                    return StopReason::Done;
+                    let reminder = self.reminder(&reply.text, has_worked);
+                    let Some(reminder) = reminder.filter(|_| reminders < MAX_REMINDERS) else {
+                        return StopReason::Done;
+                    };
+                    reminders += 1;
+                    self.note(reminder);
                 }
                 continue;
             }
             cut = 0;
+            (has_worked, reminders) = (true, 0);
             self.calls(&reply, model, cancel, &mut last);
             if cancel.is_cancelled() {
                 return StopReason::Cancelled;
@@ -602,6 +626,30 @@ impl Turns {
             }
             self.take_steers();
         }
+    }
+
+    /// Why the work is not done yet although the model has ended it. Only for `auto`: in the
+    /// other modes the user is there to say so.
+    fn reminder(&self, text: &str, has_worked: bool) -> Option<&'static str> {
+        if self.session.settings().mode != Mode::Auto || self.session.has_steers() {
+            return None;
+        }
+        // A plan from before may be about something else.
+        if self.has_planned && plan::open(&self.plan) > 0 {
+            return Some(OPEN_STEPS);
+        }
+        // An answer such as "How can I help?" is fine.
+        let end = text.trim_end_matches(|c: char| c.is_whitespace() || "*_\"')".contains(c));
+        (has_worked && end.ends_with(['?', '\u{ff1f}'])).then_some(QUESTION)
+    }
+
+    fn set_plan(&mut self, plan: Vec<PlanEntry>) {
+        self.plan = plan;
+        self.has_planned = true;
+        self.send(AgentEvent::Plan {
+            session: self.id.clone(),
+            entries: self.plan.clone(),
+        });
     }
 
     pub fn usage(&self, used: Option<u64>, size: Option<u64>) {
@@ -864,12 +912,16 @@ impl Turns {
         let list = calls.iter().map(|(call, ..)| call.clone()).collect();
         self.record(&entry(reply, list, model), model.thoughts);
         for (call, id, known) in calls {
+            let plan = plan_of(&known);
             let (failed, mut text) = match self.call(&id, known, cancel) {
                 Ok(Output { text, is_stopped }) => (is_stopped, text),
                 Err(ToolError(text)) => (true, text),
             };
             tools::limit(&mut text, compact::room(model).result());
             self.ended(&id, text.clone(), failed);
+            if let Some(plan) = plan.filter(|_| !failed) {
+                self.set_plan(plan);
+            }
             let mut hasher = DefaultHasher::new();
             (&call.name, &call.arguments, &text).hash(&mut hasher);
             let hash = hasher.finish();
@@ -975,6 +1027,12 @@ impl Turns {
         };
         tool.run(&args, &intent, &job)
     }
+}
+
+/// The plan, if this call has one.
+fn plan_of(known: &Result<Known, ToolError>) -> Option<Vec<PlanEntry>> {
+    let (tool, args) = known.as_ref().ok()?;
+    (tool.spec().name == plan::NAME).then(|| plan::entries(args))
 }
 
 /// What a session keeps of an answer.

@@ -5,7 +5,7 @@
 use super::context::{self, Room};
 use super::model::Model;
 use super::session::Entry;
-use super::tools::Cancel;
+use super::tools::{Cancel, plan};
 use super::turn::{Failure, NO_SHELL, PLAN, Turns};
 use crate::model::{AgentEvent, Tokens, ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus};
 
@@ -186,6 +186,12 @@ impl Turns {
             let dir = dir.display();
             text.push_str(&format!(
                 "\n\n[yach: the user has added the project {dir}, you may work in it.]\n{texts}"
+            ));
+        }
+        if plan::open(&self.plan) > 0 {
+            let plan = plan::text(&self.plan);
+            text.push_str(&format!(
+                "\n\n[yach: your plan, as you wrote it last:]\n{plan}"
             ));
         }
         if self.told_to_plan {

@@ -5,6 +5,7 @@ mod command;
 mod edit;
 pub mod files;
 mod glob;
+pub mod plan;
 mod read;
 mod search;
 mod shell;
@@ -198,6 +199,7 @@ impl Tools {
                 Arc::new(edit::Edit::new()),
                 Arc::new(search::Search::grep()),
                 Arc::new(search::Search::find()),
+                Arc::new(plan::Plan::new()),
                 Arc::new(shell::Shell::new()),
             ],
             has_shell,

@@ -232,6 +232,10 @@ impl Session {
         std::mem::take(&mut self.lock().steers)
     }
 
+    fn has_steers(&self) -> bool {
+        !self.lock().steers.is_empty()
+    }
+
     /// The model is done. False if the turn goes on because there are new prompts, else the
     /// next one can come from now on.
     fn end_turn(&self, may_go_on: bool) -> bool {
@@ -487,6 +491,8 @@ impl HarnessBackend {
                 next_tool: 0,
                 has_worked: false,
                 told_to_plan: false,
+                plan: Vec::new(),
+                has_planned: false,
                 tools,
                 knows_shell: true,
                 pending: Vec::new(),

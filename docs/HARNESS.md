@@ -139,6 +139,7 @@ harnesses (`bash`, `read_file`, `str_replace`) are mapped.
 | `shell` | `command`, `timeout?` (seconds) | Output of both streams in order, exit code | execute | ask, or free in mode `auto` |
 | `grep` | `pattern`, `path?`, `glob?`, `ignore_case?`, `literal?` | Files, each with its lines and their numbers | search | as `read` |
 | `find` | `pattern`, `path?` | Names of files, sorted | search | as `read` |
+| `plan` | `steps: [{step, status}]`, all of them each time | "Noted, 1 of 3 steps done." | think | free |
 
 Rules:
 
@@ -340,7 +341,7 @@ command or a path is never repaired.**
 - **What always stays word for word:** the last 20,000 tokens, or a quarter of a small window. Never cut
   between a call and its result. Instructions are never part of a summary.
 - **What yach adds to a summary,** since models do not always copy well: the last prompts of the
-  user (up to 8 KiB), the added projects with their instructions, and that a plan is wanted.
+  user (up to 8 KiB), a plan with open steps, that the shell is off, the added projects with their instructions, and that a plan is wanted.
 - After it `write` does not replace a file that the model has not read again.
 - **If the server says that it is too long,** the window is smaller than we were told, or nobody
   told us. Then the same, once for each request. Every server has other words for this, so yach
@@ -423,7 +424,9 @@ Work should go on without the user as far as it can. In every mode:
 Only in `auto`, since the user is not there:
 
 - If the model ends its turn with open points in its plan, it is told to go on. If it ends
-  with a question, it is told to decide and to note what it assumed.
+  with a question, it is told to decide and to note what it assumed. Only a plan of this turn
+  counts, an older one may be about something else. And only a question after some work: "How can
+  I help?" is a fine answer. A prompt that waits comes first.
 - After 3 such reminders in a row without a call to a tool, the turn ends.
 - A limit for time and one for steps can be set: `"auto": {"steps": 500, "minutes": 480}`. They
   are for one turn, and looked at before each request. The 100 steps of 4.1 do not count here.

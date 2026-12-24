@@ -52,6 +52,10 @@ const ALIASES: &[(&str, &[&str])] = &[
         &["glob", "find_files", "file_search", "glob_file_search"],
     ),
     (
+        "plan",
+        &["update_plan", "todo_write", "todowrite", "write_todos"],
+    ),
+    (
         "shell",
         &[
             "bash",

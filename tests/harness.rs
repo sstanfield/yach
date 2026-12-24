@@ -832,7 +832,7 @@ fn without_the_shell() {
     let bodies = server.bodies();
     assert_eq!(
         offered(&bodies[0]),
-        ["read", "write", "edit", "grep", "find"]
+        ["read", "write", "edit", "grep", "find", "plan"]
     );
     let last = messages(&bodies[0]).pop().unwrap();
     assert!(
@@ -943,6 +943,101 @@ fn tools_of_the_user() {
         let err = yach::config::Config::parse(&text).unwrap_err();
         assert!(err.message.contains("is built in"), "{name}");
     }
+}
+
+fn plan(states: &[&str]) -> Say {
+    let step = |state: &&str| json!({"step": format!("do {state}"), "status": state});
+    let steps: Vec<Value> = states.iter().map(step).collect();
+    Say::call("plan", &json!({"steps": steps}).to_string())
+}
+
+fn plans(events: &[AgentEvent]) -> Vec<Vec<PlanState>> {
+    let plans = events.iter().filter_map(|event| match event {
+        AgentEvent::Plan { entries, .. } => Some(entries.iter().map(|e| e.state).collect()),
+        _ => None,
+    });
+    plans.collect()
+}
+
+/// In `auto` the work goes on while the plan has open steps, or without an answer to a
+/// question. In the other modes the user is there.
+#[test]
+fn a_plan_until_its_end() {
+    let project = Project::new();
+    let sessions = project.0.join("sessions");
+    let first = || vec![plan(&["completed", "in_progress", "pending"])];
+    let say = |text| vec![Say::Text(text)];
+    let server = steps(vec![
+        // ask
+        first(),
+        say("half"),
+        // auto
+        first(),
+        say("half"),
+        vec![plan(&["completed", "completed", "pending"])],
+        say("a"),
+        say("b"),
+        say("c"),
+        say("d"),
+        // Another prompt, the plan is an old one now.
+        say("hello?"),
+        // A question after some work.
+        vec![shell("true")],
+        say("Should I?**\n"),
+        say("done"),
+        vec![plan(&["none"])],
+    ]);
+    let mut settings = server.settings();
+    settings.sessions = Some(sessions.clone());
+    let mut agent = project.agent(settings);
+    let (events, _) = work(&mut agent, "no");
+    use PlanState::{Completed, Pending, Running};
+    assert_eq!(plans(&events), [[Completed, Running, Pending]]);
+    assert_eq!(count(&events, is_question), 0);
+    assert_eq!(server.bodies().len(), 2);
+
+    set_mode(&mut agent, "auto");
+    let (events, reason) = work(&mut agent, "no");
+    assert_eq!((plans(&events).len(), reason), (2, StopReason::Done));
+    // One reminder, and three after the last call.
+    assert_eq!(server.bodies().len(), 9);
+    let reminders = |part: &str| {
+        let body = server.bodies().pop().unwrap();
+        let messages = messages(&body);
+        let is_it = |m: &&Value| {
+            m["content"]
+                .as_str()
+                .is_some_and(|text| text.contains(part))
+        };
+        messages.iter().filter(is_it).count()
+    };
+    assert_eq!(reminders("still has open steps"), 4);
+    work(&mut agent, "no");
+    assert_eq!(server.bodies().len(), 10);
+    work(&mut agent, "no");
+    assert_eq!(
+        (server.bodies().len(), reminders("decide yourself")),
+        (13, 1)
+    );
+    // One that is not right changes nothing.
+    let (events, _) = work(&mut agent, "no");
+    assert!(plans(&events).is_empty() && results(&server).last().unwrap().contains("one of"));
+
+    let id = agent.session.clone();
+    let before = server.bodies().pop().unwrap();
+    agent.shutdown();
+    let mut settings = server.settings();
+    settings.sessions = Some(sessions);
+    let mut agent = project.agent(settings);
+    let events = load(&mut agent, &id, project.cwd());
+    assert_eq!(
+        plans(&events).last().unwrap(),
+        &[Completed, Completed, Pending]
+    );
+    agent.session = id;
+    work(&mut agent, "no");
+    let after = server.bodies().pop().unwrap();
+    assert!(messages(&after).starts_with(&messages(&before)));
 }
 
 /// H2: whatever happens at any step. The history is checked with every request.
@@ -1900,7 +1995,11 @@ fn room_when_the_user_wants_it() {
     let server = ModelServer::start(move |request| match now.load(Ordering::Relaxed) {
         _ if !is_for_summary(request) => match last(request) {
             ("user", text) if text.ends_with("end") => vec![Say::Text("end")],
-            ("user", _) => vec![write("a", &content), Say::Count(30_000)],
+            ("user", _) => vec![
+                write("a", &content),
+                plan(&["completed", "pending"]),
+                Say::Count(30_000),
+            ],
             _ => vec![Say::Text("end"), Say::Count(30_000)],
         },
         0 => vec![Say::Text("THE SUMMARY")],
@@ -1960,8 +2059,10 @@ fn room_when_the_user_wants_it() {
     let body = server.bodies().last().unwrap().clone();
     assert!(
         body.contains("THE SUMMARY") && !body.contains(&file[..30_000])
-            || results(&server).len() == 1
+            || results(&server).len() == 2
     );
+    // What it wanted to do is not up to the summary.
+    assert!(body.contains("do completed (completed)\\n- do pending (pending)"));
     assert!(
         results(&server)[0].contains("Read it before you replace it"),
         "{:?}",
