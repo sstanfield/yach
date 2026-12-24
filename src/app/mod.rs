@@ -438,8 +438,11 @@ impl App {
                     let texts = self.state.give_back();
                     self.back.extend(texts);
                 }
-                for text in std::mem::take(&mut self.back) {
-                    editor.append(&text)?;
+                // Not into an answer, that goes to the agent.
+                if !self.ui.has_answer() {
+                    for text in std::mem::take(&mut self.back) {
+                        editor.append(&text)?;
+                    }
                 }
                 if let Some(text) = self.type_in.take().filter(|_| editor.is_empty()) {
                     editor.paste(&text)?;

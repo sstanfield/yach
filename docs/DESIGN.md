@@ -675,10 +675,10 @@ about the session, whatever is on the screen.
 ### Permission requests
 
 The request takes the editor's place, any typed text is kept, and the transcript
-can still be scrolled. It shows the kind of
-operation, the full command or paths, an edit as a change, and the agent's options
-numbered. The
-agent's title is marked as the agent's words. Options can be clicked or chosen by
+can still be scrolled. It shows the full command or paths, an
+edit as a change, the kind of operation if there is nothing else, and the agent's options
+numbered. The agent's title is marked as the agent's words. If it does not fit into its row,
+all of it is in the details too: some agents say only there what they want to do. Options can be clicked or chosen by
 number. There is no default answer: Enter does nothing. Several requests queue. A
 request goes away when its tool call has ended: an agent can have a time limit for it.
 

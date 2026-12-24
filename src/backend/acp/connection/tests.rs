@@ -416,6 +416,52 @@ fn only_what_the_agent_supports() {
     assert_eq!(submit(&mut connection, list())["method"], "session/list");
 }
 
+#[test]
+fn a_list_of_sessions_in_pages() {
+    let mut connection = ready(&json!({"sessionCapabilities": {"list": {}}}));
+    let mut asked = submit(
+        &mut connection,
+        Command::ListSessions {
+            cwd: Some("/x".into()),
+        },
+    );
+    let page = |id: &str, next: Value| json!({"sessions": [{"sessionId": id}], "nextCursor": next});
+    let mut cursors = Vec::new();
+    // The last one is there twice: an agent that never ends.
+    for (id, next) in [("a", "2"), ("b", "3"), ("c", "3")] {
+        assert_eq!(asked["params"]["cwd"], "/x");
+        cursors.push(asked["params"]["cursor"].clone());
+        let answer = json!({"id": asked["id"], "result": page(id, next.into())});
+        let output = receive(&mut connection, &answer);
+        match sent(&output).pop() {
+            Some(next) => asked = next,
+            None => {
+                let [AgentEvent::Sessions(all)] = &output.events[..] else {
+                    panic!("{output:?}");
+                };
+                let ids: Vec<_> = all.iter().map(|one| one.id.0.as_str()).collect();
+                assert_eq!(ids, ["a", "b", "c"]);
+            }
+        }
+    }
+    assert_eq!(cursors, [json!(null), json!("2"), json!("3")]);
+}
+
+/// Options that yach has no use for do not hide the modes.
+#[test]
+fn modes_besides_other_options() {
+    let mut connection = ready(&json!({}));
+    let asked = submit(&mut connection, Command::NewSession { cwd: "/".into() });
+    let result = json!({"sessionId": "s",
+        "configOptions": [{"id": "x", "name": "X", "type": "boolean", "currentValue": true}],
+        "modes": {"currentModeId": "ask", "availableModes": [{"id": "ask", "name": "Ask"}]}});
+    let output = receive(
+        &mut connection,
+        &json!({"id": asked["id"], "result": result}),
+    );
+    assert_eq!(current(&output), "ask");
+}
+
 /// The value of the only option in the last event.
 fn current(output: &Output) -> &str {
     match output.events.last() {

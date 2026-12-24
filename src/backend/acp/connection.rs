@@ -9,7 +9,7 @@ use super::decode::{self, Steering, Update, quoted};
 use crate::backend::BackendError;
 use crate::model::{
     AgentEvent, Command, Fate, Features, MessageId, PermissionAnswer, PermissionId, Request, Role,
-    SessionId, SessionOption, SteerId, StopReason, TurnState,
+    SessionId, SessionOption, SessionSummary, SteerId, StopReason, TurnState,
 };
 use crate::rpc::{self, Message, RpcError};
 
@@ -53,13 +53,21 @@ impl Output {
     }
 }
 
+/// The most pages of a list of sessions. It is sorted, so older ones are missing then.
+const MAX_PAGES: usize = 20;
+
 /// A request to the agent that has no response yet.
 #[derive(Debug)]
 enum Pending {
     Initialize,
     NewSession,
     LoadSession(SessionId),
-    ListSessions,
+    /// With the question and what is known from the pages before.
+    ListSessions {
+        params: Value,
+        found: Vec<SessionSummary>,
+        pages: usize,
+    },
     SetOption(SessionId),
     /// The older way to change the mode, its response is empty.
     SetMode(SessionId, String),
@@ -173,7 +181,12 @@ impl Connection {
                     Some(cwd) => json!({"cwd": cwd.to_string_lossy()}),
                     None => json!({}),
                 };
-                let line = self.request("session/list", params, Pending::ListSessions);
+                let pending = Pending::ListSessions {
+                    params: params.clone(),
+                    found: Vec::new(),
+                    pages: 1,
+                };
+                let line = self.request("session/list", params, pending);
                 output.lines.push(line);
             }
             Command::Prompt { session, text } => {
@@ -505,8 +518,34 @@ impl Connection {
                 Ok(result) => self.session_started(session, &result),
                 Err((why, _)) => failed(Request::LoadSession)(why),
             },
-            Pending::ListSessions => match result {
-                Ok(result) => Output::event(AgentEvent::Sessions(decode::sessions(&result))),
+            Pending::ListSessions {
+                mut params,
+                mut found,
+                pages,
+            } => match result {
+                Ok(result) => {
+                    found.extend(decode::sessions(&result));
+                    let next = result.get("nextCursor").filter(|next| next.is_string());
+                    match next
+                        .filter(|next| pages < MAX_PAGES && params.get("cursor") != Some(next))
+                    {
+                        Some(next) => {
+                            params["cursor"] = next.clone();
+                            let pending = Pending::ListSessions {
+                                params: params.clone(),
+                                found,
+                                pages: pages + 1,
+                            };
+                            Output {
+                                lines: vec![self.request("session/list", params, pending)],
+                                ..Output::default()
+                            }
+                        }
+                        None => Output::event(AgentEvent::Sessions(found)),
+                    }
+                }
+                // Those of the pages before are better than nothing.
+                Err(_) if !found.is_empty() => Output::event(AgentEvent::Sessions(found)),
                 Err((why, _)) => failed(Request::ListSessions)(why),
             },
             Pending::SetOption(session) => match result {
@@ -602,8 +641,9 @@ impl Connection {
         let state = self.sessions.entry(session.clone()).or_default();
         // Agents send both for older clients.
         let (options, only_modes) = match (decode::options(result), decode::modes(result)) {
-            (Some(options), _) => (options, false),
-            (None, Some(modes)) => (vec![modes], true),
+            (Some(options), _) if !options.is_empty() => (options, false),
+            (_, Some(modes)) => (vec![modes], true),
+            (Some(none), None) => (none, false),
             // They may have come before this answer.
             (None, None) => (state.options.clone(), state.only_modes),
         };

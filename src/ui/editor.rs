@@ -145,6 +145,7 @@ pub struct EditorBox<'a> {
     editor: Editor<'a>,
     keymap: &'a mut dyn KeyMap,
     memory: Memory,
+    vi: bool,
     /// With the keys of vi, Esc does something while text is typed.
     needs_escape: bool,
 }
@@ -165,6 +166,7 @@ impl<'a> EditorBox<'a> {
             editor,
             keymap: parts.keymap.as_mut(),
             memory: parts.memory.clone(),
+            vi: parts.vi,
             needs_escape: parts.vi,
         })
     }
@@ -217,11 +219,27 @@ impl<'a> EditorBox<'a> {
 
     /// Add a text on a line of its own.
     pub fn append(&mut self, text: &str) -> io::Result<()> {
-        if !self.is_empty() {
-            self.editor.move_cursor_to_end_of_buffer()?;
-            self.new_line()?;
+        if self.is_empty() {
+            return self.paste(text);
         }
-        self.paste(text)
+        self.with_line_ends(|editor| {
+            editor.editor.move_cursor_to_end_of_buffer()?;
+            editor.new_line()?;
+            editor.paste(text)
+        })
+    }
+
+    /// Do something with a cursor that can be after the last character of a line. In the normal
+    /// mode of vi each drawing takes it back from there.
+    fn with_line_ends(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let is_normal = self.vi && !self.needs_escape;
+        self.editor.set_no_eol(false);
+        let done = change(self);
+        self.editor.set_no_eol(is_normal);
+        done
     }
 
     pub fn paste(&mut self, text: &str) -> io::Result<()> {
@@ -255,6 +273,12 @@ impl<'a> EditorBox<'a> {
     /// Move the cursor to a row and column of the drawing. The editor only knows
     /// where its cursor is, so walk there: it stays in the rows that are shown.
     pub fn click(&mut self, reserved: usize, row: usize, column: usize) -> io::Result<()> {
+        // To know the mode.
+        self.draw(reserved)?;
+        self.with_line_ends(|editor| editor.walk(reserved, row, column))
+    }
+
+    fn walk(&mut self, reserved: usize, row: usize, column: usize) -> io::Result<()> {
         let end = self.editor.current_buffer().num_graphemes();
         let mut here = self.draw(reserved)?;
         let place = |d: &Drawing| (d.cursor_row, d.cursor_column);

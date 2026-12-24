@@ -182,6 +182,8 @@ pub struct Ui {
     paste: Option<Vec<u8>>,
     /// The terminal marks pasted text.
     marks_paste: bool,
+    /// The paste that comes in began in the editor.
+    pastes_text: bool,
     /// The rows of the transcript. A line follows if there is room.
     view_rows: usize,
     /// The first row of the editor or the panel.
@@ -222,6 +224,7 @@ impl Ui {
             twice: None,
             paste: None,
             marks_paste: false,
+            pastes_text: false,
             view_rows: 0,
             input_row: 0,
             places: Places::new(),
@@ -504,6 +507,16 @@ impl Ui {
         first.filter(|ask| self.writing != Some(ask.request))
     }
 
+    /// The keys go to the editor.
+    fn has_editor(&self, state: &State) -> bool {
+        self.asked(state).is_none() && self.browse.is_none() && self.picker.is_none()
+    }
+
+    /// What is in the editor is an answer to a question, and no prompt.
+    pub fn has_answer(&self) -> bool {
+        self.draft.is_some()
+    }
+
     /// The question that the editor has an answer to.
     fn answered<'a>(&self, state: &'a State) -> Option<&'a str> {
         let first = state.asks.front();
@@ -640,8 +653,14 @@ impl Ui {
 
         if self.press.is_none() {
             // What was found stays in view.
-            let finds = self.browse.as_ref().is_some_and(|b| b.find.is_some());
-            self.view.set_hold(seen, finds);
+            let holds = |b: &Browse| b.find.is_some() || b.caret.is_some();
+            let holds = self.browse.as_ref().is_some_and(holds);
+            self.view.set_hold(seen, holds);
+        }
+        if let Some((x, y)) = self.browse.as_mut().and_then(|b| b.caret.as_mut()) {
+            // A question can take rows.
+            *x = (*x).min(width - 1);
+            *y = (*y).min(self.view_rows.saturating_sub(1));
         }
         let chosen = self.browse.as_ref().map(|browse| browse.block);
         if let Some(press) = self.press.as_ref().filter(|press| press.scroll != 0) {
@@ -854,8 +873,11 @@ impl Ui {
                 paste.truncate(len);
             }
             let paste = self.paste.take().unwrap_or_default();
-            if self.asked(state).is_none() && self.browse.is_none() && self.picker.is_none() {
+            // A question that came meanwhile does not get it, and takes nothing away.
+            if self.pastes_text || self.has_editor(state) {
                 editor.paste(&pasted(&paste))?;
+            } else if !paste.is_empty() {
+                self.say("what you pasted was not used, there is no prompt here", now);
             }
             return Ok(None);
         }
@@ -867,6 +889,7 @@ impl Ui {
             Event::Mouse(mouse) => self.mouse(mouse, state, editor, now)?,
             Event::PasteStart => {
                 self.marks_paste = true;
+                self.pastes_text = self.has_editor(state);
                 self.paste = Some(Vec::new());
                 None
             }
@@ -1452,6 +1475,11 @@ mod tests {
         while !report.exists() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
         }
+        // It would go on if the test hangs.
+        let _ = std::process::Command::new("tmux")
+            .args(["-L", &server, "kill-server"])
+            .stderr(std::process::Stdio::null())
+            .status();
         let text = std::fs::read_to_string(&report).unwrap_or_default();
         let _ = std::fs::remove_file(&report);
         let is_good = text.contains("1 passed") && text.contains("ended with 0");
@@ -1560,6 +1588,52 @@ mod tests {
         assert_eq!(t.editor.text(), "a\nb");
         t.editor.append("c\nd").unwrap();
         assert_eq!(t.editor.text(), "a\nb\nc\nd");
+    }
+
+    /// In the normal mode of vi the cursor cannot stay after the end of a line.
+    #[test]
+    fn clicks_and_texts_in_normal_mode() {
+        if !is_in_terminal("clicks_and_texts_in_normal_mode") {
+            return;
+        }
+        let mut parts = editor::Parts::new(true);
+        let mut t = Test::new(&mut parts);
+        t.editor.paste("abcd\nefgh\nij").unwrap();
+        let escape = One(Item {
+            event: Event::Key(Key::new(KeyCode::Esc)),
+            raw: b"\x1b".to_vec(),
+        });
+        let now = t.start;
+        t.ui.event(escape, false, &t.state, &mut t.editor, now)
+            .unwrap();
+        for (at, place) in [((0, 50), 0), ((1, 5), 1), ((2, 50), 2), ((0, 4), 0)] {
+            t.editor.click(4, at.0, at.1).unwrap();
+            assert_eq!(t.editor.draw(4).unwrap().cursor_row, place);
+        }
+        t.editor.append("queued").unwrap();
+        assert_eq!(t.editor.text(), "abcd\nefgh\nij\nqueued");
+    }
+
+    /// Requirement S2, and what was typed or pasted for a prompt is not lost.
+    #[test]
+    fn a_question_during_a_paste() {
+        if !is_in_terminal("a_question_during_a_paste") {
+            return;
+        }
+        let mut parts = editor::Parts::new(false);
+        let mut t = Test::new(&mut parts);
+        t.key(b"\x1b[200~", false, 1);
+        t.key(b"1", false, 1);
+        t.ask();
+        t.frame((60, 20), 2);
+        assert_eq!(t.key(b"\x1b[201~", false, 5000), None);
+        assert_eq!(t.editor.text(), "1");
+        // This one began at the question.
+        for key in [&b"\x1b[200~"[..], b"2", b"\x1b[201~"] {
+            assert_eq!(t.key(key, false, 6000), None);
+        }
+        assert_eq!(t.editor.text(), "1");
+        assert!(t.frame((60, 20), 6001).contains("was not used"));
     }
 
     /// The mark at the end of a paste comes in pieces over a slow line.
