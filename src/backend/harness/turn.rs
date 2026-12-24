@@ -24,6 +24,7 @@ use super::permission::{self, Decision, Mode, Rules};
 use super::places;
 use super::repair;
 use super::session::{self, Call, Entry, Journal};
+use super::skills;
 use super::tools::{
     self, Cancel, Intent, Job, Known, Output, Place, TICK, ToolError, Tools, agent, ask, plan,
     shell,
@@ -126,6 +127,7 @@ pub enum Own<'a> {
     Shell(&'a str),
     Jobs(&'a str),
     Mcp,
+    Skills,
 }
 
 /// The command in a prompt, if it is one. In the transcript it is the user's.
@@ -140,6 +142,7 @@ pub fn own_command(prompt: &str) -> Option<Own<'_>> {
         super::SHELL => Some(Own::Shell(rest)),
         super::JOBS => Some(Own::Jobs(rest)),
         super::MCP if rest.is_empty() => Some(Own::Mcp),
+        super::SKILLS if rest.is_empty() => Some(Own::Skills),
         _ => None,
     }
 }
@@ -386,7 +389,7 @@ impl Turns {
             let command = own_command(&text);
             if !matches!(
                 command,
-                Some(Own::Project(_) | Own::Shell(_) | Own::Jobs(_))
+                Some(Own::Project(_) | Own::Shell(_) | Own::Jobs(_) | Own::Skills)
             ) {
                 self.wait_for_servers(&cancel);
             }
@@ -395,6 +398,7 @@ impl Turns {
                     _ if self.is_side => (NOT_ASIDE.into(), StopReason::Done),
                     Own::Project(rest) => (self.project(rest), StopReason::Done),
                     Own::Mcp => (self.about_servers(), StopReason::Done),
+                    Own::Skills => (self.about_skills(), StopReason::Done),
                     Own::Shell(what) => (self.shell(what), StopReason::Done),
                     Own::Jobs(what) => (self.jobs(what), StopReason::Done),
                     Own::Compact(focus) => self.compact_now(focus, &cancel, &mut tokens),
@@ -548,6 +552,39 @@ impl Turns {
             return "There is no MCP server. \"mcpServers\" in the configuration has them.".into();
         }
         self.servers.join("\n")
+    }
+
+    /// The answer to `/skills`, from what is there now.
+    fn about_skills(&self) -> String {
+        // Of a project that was just added it learns with the next prompt.
+        let is_waiting = |line: &str| {
+            self.pending
+                .iter()
+                .any(|e| matches!(e, Entry::Note(text) if text.contains(line)))
+        };
+        let is_known = |line: &str| self.context.has(line) || is_waiting(line);
+        let first = context::skill_dirs(&self.place.cwd);
+        let mut all = vec![skills::describe("Of this project", &first, is_known)];
+        for dir in &self.place.others {
+            let what = "Of a project that was added";
+            all.push(skills::describe(what, &context::skill_dirs(dir), is_known));
+        }
+        all.push(skills::describe(
+            "Yours, for all projects",
+            &self.common.skills,
+            is_known,
+        ));
+        all.retain(|text| !text.is_empty());
+        if all.is_empty() {
+            all.push("There are no skills.\n".into());
+        }
+        all.push(
+            "yach looks in .agents/skills of the project and of the directories above it in the \
+             same repository, in ~/.agents/skills and in ~/.claude/skills. A skill is a directory \
+             in there with a file SKILL.md."
+                .into(),
+        );
+        all.join("\n")
     }
 
     // ----- the shell -----

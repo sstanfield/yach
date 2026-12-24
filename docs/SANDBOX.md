@@ -116,9 +116,9 @@ so at the start.
 
 ### Links
 
-A place is free by where a file really is. A skill in `~/.agents/skills` that is a link to
-somewhere else would ask. When yach reads the list of skills (step 5), the real directory of
-each one becomes free to read as well.
+A place is free by where a file really is. A skill in `~/.agents/skills` or `~/.claude/skills` can
+be a link to somewhere else: when a session starts, the real directory of each one becomes free to
+read as well. Not for the skills of a project: with a link it could open anything.
 
 ### Answers for a directory
 

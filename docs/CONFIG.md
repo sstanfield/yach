@@ -77,6 +77,35 @@ With `mode: auto`, `yach --print` runs commands without a question too.
 Directories start with `/` or `~/`. `sandbox` with a program of your own is in
 [SANDBOX.md](SANDBOX.md).
 
+### Skills
+
+A [skill](https://agentskills.io/specification) is a directory with a file `SKILL.md`: instructions
+for a kind of work. The model gets a list of the names and descriptions, and reads the file when
+the work fits. There is nothing to configure. yach looks in:
+
+1. `.agents/skills` of the project, and of the directories above it in the same repository;
+2. `~/.agents/skills` and `~/.claude/skills`, for all projects.
+
+```
+---
+name: release
+description: How to make a release of this project. Use it for a new version.
+---
+1. Run the tests ...
+```
+
+- **`/skills` lists them**, with the place of each one, and says which of them the model does not
+  have and why.
+- A new or changed one counts from the next session on (`/new`), since the list is at the start of
+  each request. Those of a project come with `/project add DIR` at once.
+- With `disable-model-invocation: true` it is not in the list of the model. To use it, name its file
+  in a prompt.
+- Only directories right in these places count, not deeper ones. A link to a skill somewhere else
+  works.
+- All of the user's together have at most 16 KiB of names and descriptions, and so do those of a
+  project. What is too much is left out, with a warning.
+- Other agents, such as goose, have their own rules for skills. `/skills` is only for `yach`.
+
 ### A model
 
 | Key | Value | Without it |

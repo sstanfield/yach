@@ -545,6 +545,76 @@ fn more_projects() {
     assert!(!list.contains(other.to_str().unwrap()), "{list}");
 }
 
+/// The skills with their places, and whether the model knows of them. No request is made.
+/// One of the user that is a link can be read without a question.
+#[test]
+fn skills_and_where_they_are() {
+    let project = Project::new();
+    let base = project.0.canonicalize().unwrap();
+    let put = |dir: &str, name: &str| {
+        let dir = base.join(dir).join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let text = format!("---\ndescription: what {name} is for\n---\n");
+        fs::write(dir.join("SKILL.md"), text).unwrap();
+    };
+    let theirs = project.cwd().join(".agents/skills").display().to_string();
+    let home = std::env::home_dir().unwrap().display().to_string();
+    let shown = |path: String| path.replacen(&format!("{home}/"), "~/", 1);
+    let server = steps(vec![vec![Say::call(
+        "read",
+        &json!({"path": base.join("mine/linked/SKILL.md")}).to_string(),
+    )]]);
+    let settings = || {
+        let mut settings = server.settings();
+        settings.sessions = Some(base.join("sessions"));
+        settings.skills = vec![base.join("mine")];
+        settings
+    };
+    let say = |agent: &mut Agent, text: &str| {
+        agent.prompt(text).unwrap();
+        format!("{:?}", agent.turn())
+    };
+    let mut agent = project.agent(settings());
+    let said = say(&mut agent, "/skills");
+    assert!(said.contains("There are no skills") && said.contains("~/.agents/skills"));
+
+    put(&theirs, "first");
+    put("elsewhere", "real");
+    fs::create_dir_all(base.join("mine")).unwrap();
+    std::os::unix::fs::symlink(base.join("elsewhere/real"), base.join("mine/linked")).unwrap();
+    let mut agent = project.agent(settings());
+    let said = say(&mut agent, "/skills");
+    assert!(!said.contains("There are no skills") && !said.contains("new or changed"));
+    for part in [
+        format!("Of this project, in {}:", shown(theirs.clone())),
+        "- **first**: what first is for\\n  first/SKILL.md\\n".into(),
+        format!(
+            "Yours, for all projects, in {}:",
+            shown(format!("{}/mine", base.display()))
+        ),
+        format!("a link to {}/elsewhere", shown(base.display().to_string())),
+    ] {
+        assert!(said.contains(&part), "{part}: {said}");
+    }
+    // Later ones are there, but not in what the model has. Of an added project it was told.
+    put(&theirs, "second");
+    put("other/.agents/skills", "third");
+    say(&mut agent, "/project add ../other");
+    let said = say(&mut agent, "/skills");
+    assert_eq!(said.matches("new or changed").count(), 1, "{said}");
+    assert!(said.contains("second/SKILL.md; new or changed, the model knows it after /new"));
+    assert!(said.contains("Of a project that was added, in"), "{said}");
+    assert_eq!(server.bodies().len(), 0);
+
+    let (events, _) = work(&mut agent, "no");
+    assert_eq!(count(&events, is_question), 0, "{events:?}");
+    assert!(results(&server)[0].contains("what real is for"));
+    // With more words it is a prompt.
+    let requests = server.bodies().len();
+    say(&mut agent, "/skills are nice");
+    assert_eq!(server.bodies().len(), requests + 1);
+}
+
 /// Added before the first prompt: the session still has its title, and the model a note.
 #[test]
 fn a_project_before_the_first_prompt() {

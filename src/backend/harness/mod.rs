@@ -604,6 +604,11 @@ impl HarnessBackend {
                         description: "the MCP servers and their tools".into(),
                         hint: None,
                     },
+                    AgentCommand {
+                        name: SKILLS.into(),
+                        description: "the skills, and where they come from".into(),
+                        hint: None,
+                    },
                 ],
             });
             warnings
@@ -707,6 +712,7 @@ const COMPACT: &str = "compact";
 const SHELL: &str = "shell";
 const MCP: &str = "mcp";
 const JOBS: &str = "jobs";
+const SKILLS: &str = "skills";
 
 /// The other projects and what may be read: from the configuration, and what yach knows.
 fn open_directories(
@@ -730,6 +736,8 @@ fn open_directories(
     let others = open("write", &common.write, false);
     let mut readable = open("read", &common.read, true);
     readable.extend(places::readable());
+    let skills = skills::real_places(&common.skills).into_iter();
+    readable.extend(skills.filter(|dir| !places::has_home(dir)));
     // The rest of the repository that the project is in.
     readable.extend(places::repository(cwd));
     (others, readable)

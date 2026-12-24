@@ -548,8 +548,12 @@ needed, and the guide asks for forgiving parsers anyway. Lines `key: value`, wit
 `>` or `|` blocks. A skill that cannot be read is skipped with a warning. Directories: those of
 the project from `cwd` up to the root of the repository, `~/.agents/skills` and
 `~/.claude/skills`. One with `disable-model-invocation: true` is not in the list: it is for the
-user to start, which yach cannot do yet. The list has at most 16 KiB. Skills of a project need no
-trust, since they are only text, as `AGENTS.md` is.
+user to start, by naming its file in a prompt. A list has at most 16 KiB, one for the project and
+one for the user. Skills of a project need no trust, since they are only text, as `AGENTS.md` is.
+
+`/skills` shows all of them, by the directory they come from. It looks at the files again, and
+compares each with what the model was told: so it says which are new, changed or left out, which
+cannot be read and why, and which are the same file by a link.
 
 **B. Commands.** In the configuration, or `.agents/yach.yaml` of a trusted project:
 
@@ -650,7 +654,7 @@ backend/
     image.rs      kinds and limits of images
     models.rs     the models of the configuration and of their servers, effort
     session.rs    the file of a session
-    skills.rs     the list of skills
+    skills.rs     the list of skills, and /skills
     permission.rs modes, rules, what "always" covers
     repair.rs     bad calls
     prompt.md     the instructions

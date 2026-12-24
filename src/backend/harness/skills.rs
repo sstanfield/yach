@@ -19,42 +19,104 @@ const MAX_DESCRIPTION: usize = 1024;
 /// The most of a list. All of it is in every request.
 const MAX_LIST: usize = 16 * 1024;
 
+/// The longest description in what the user sees, in characters.
+const MAX_SHOWN: usize = 240;
+
+/// A file with a skill, in one of the directories.
+struct Found {
+    dir: PathBuf,
+    path: PathBuf,
+    /// Without links.
+    real: PathBuf,
+    name: String,
+    description: String,
+    fate: Fate,
+}
+
+/// What became of it.
+enum Fate {
+    /// The model has it in its list.
+    Listed,
+    /// It says that only the user starts it.
+    ForUser,
+    /// There by a link, as many have it for more than one agent. This is the one that counts.
+    Again(PathBuf),
+    /// The list was full.
+    LeftOut,
+    Bad(String),
+}
+
+impl Found {
+    /// What the model gets.
+    fn line(&self) -> String {
+        let (name, path) = (&self.name, self.path.display());
+        format!("- {name}: {} ({path})\n", self.description)
+    }
+}
+
+/// The skills in these directories, in the order of the list.
+fn find(dirs: &[PathBuf]) -> Vec<Found> {
+    let mut all: Vec<Found> = Vec::new();
+    let mut size = 0;
+    let paths = dirs
+        .iter()
+        .flat_map(|dir| files(dir).into_iter().map(move |path| (dir, path)));
+    for (dir, path) in paths {
+        let name = path.parent().and_then(Path::file_name).unwrap_or_default();
+        let mut found = Found {
+            dir: dir.clone(),
+            real: path.canonicalize().unwrap_or_else(|_| path.clone()),
+            name: name.to_string_lossy().into(),
+            description: String::new(),
+            fate: Fate::Listed,
+            path,
+        };
+        if let Some(first) = all.iter().find(|other| other.real == found.real) {
+            found.fate = Fate::Again(first.path.clone());
+            all.push(found);
+            continue;
+        }
+        let skill = start(&found.path).map_err(|err| err.to_string());
+        match skill.and_then(|text| parse(&text)) {
+            Ok(skill) => {
+                found.name = skill.name.unwrap_or(found.name);
+                found.description = skill.description;
+                if skill.is_for_user {
+                    found.fate = Fate::ForUser;
+                } else if size + found.line().len() > MAX_LIST {
+                    found.fate = Fate::LeftOut;
+                } else {
+                    size += found.line().len();
+                }
+            }
+            Err(why) => found.fate = Fate::Bad(why),
+        }
+        all.push(found);
+    }
+    all
+}
+
 /// The list of the skills in these directories, nothing if there are none, and what the user
 /// should know about it.
 pub fn list(dirs: &[PathBuf]) -> (String, Vec<String>) {
     let mut out = String::new();
     let mut warnings = Vec::new();
     let mut left_out = 0;
-    let mut seen = Vec::new();
-    for path in dirs.iter().flat_map(|dir| files(dir)) {
-        // The same one by a link, as many have it for more than one agent.
-        let real = path.canonicalize().unwrap_or_else(|_| path.clone());
-        if seen.contains(&real) {
-            continue;
-        }
-        seen.push(real);
-        let skill = start(&path)
-            .map_err(|err| err.to_string())
-            .and_then(|text| parse(&text));
-        match skill {
-            Ok(skill) if skill.is_for_user => {}
-            Ok(skill) => {
-                let dir = path.parent().and_then(Path::file_name);
-                let dir = dir.unwrap_or_default().to_string_lossy();
-                let name = skill.name.unwrap_or_else(|| dir.into());
-                let line = format!("- {name}: {} ({})\n", skill.description, path.display());
-                if out.len() + line.len() > MAX_LIST {
-                    left_out += 1;
-                } else {
-                    out.push_str(&line);
-                }
+    for found in find(dirs) {
+        match &found.fate {
+            Fate::Listed => out.push_str(&found.line()),
+            Fate::ForUser | Fate::Again(_) => {}
+            Fate::LeftOut => left_out += 1,
+            Fate::Bad(why) => {
+                let path = found.path.display();
+                warnings.push(format!("the skill {path} is not used: {why}"));
             }
-            Err(why) => warnings.push(format!("the skill {} is not used: {why}", path.display())),
         }
     }
     if left_out > 0 {
         warnings.push(format!(
-            "there are too many skills, the model does not know about {left_out} of them"
+            "there are too many skills, the model does not know about {left_out} of them. \
+             /skills shows which"
         ));
     }
     if !out.is_empty() {
@@ -65,6 +127,68 @@ pub fn list(dirs: &[PathBuf]) -> (String, Vec<String>) {
         );
     }
     (out, warnings)
+}
+
+/// What the user sees of the skills in these directories: where they come from, and which of
+/// them the model has. `is_known` says whether it was told this line of the list.
+pub fn describe(what: &str, dirs: &[PathBuf], is_known: impl Fn(&str) -> bool) -> String {
+    let mut out = String::new();
+    let mut last = None;
+    for found in find(dirs) {
+        if last.as_ref() != Some(&found.dir) {
+            let gap = if out.is_empty() { "" } else { "\n" };
+            out.push_str(&format!("{gap}{what}, in {}:\n\n", short(&found.dir)));
+            last = Some(found.dir.clone());
+        }
+        out.push_str(&format!("- **{}**", found.name));
+        if !found.description.is_empty() {
+            let mut rest = found.description.chars();
+            let text: String = rest.by_ref().take(MAX_SHOWN).collect();
+            let more = if rest.next().is_some() { "…" } else { "" };
+            out.push_str(&format!(": {text}{more}"));
+        }
+        out.push('\n');
+        let file = found.path.strip_prefix(&found.dir).unwrap_or(&found.path);
+        let mut notes = vec![file.display().to_string()];
+        if found.path.parent().is_some_and(Path::is_symlink) || found.path.is_symlink() {
+            notes.push(format!("a link to {}", short(&found.real)));
+        }
+        notes.extend(match &found.fate {
+            Fate::Listed if is_known(found.line().trim_end()) => None,
+            Fate::Listed => Some("new or changed, the model knows it after /new".into()),
+            Fate::ForUser => {
+                Some("not in the list of the model, to use it name its file in a prompt".into())
+            }
+            Fate::Again(first) => Some(format!("the same as {}", short(first))),
+            Fate::LeftOut => Some("not used, there are too many for the model".into()),
+            Fate::Bad(why) => Some(format!("not used: {why}")),
+        });
+        out.push_str(&format!("  {}\n", notes.join("; ")));
+    }
+    out
+}
+
+/// Where skills really are, since some are there by a link: the directory of each and its
+/// file. Only for the user's own ones, a project could open anything with a link.
+pub fn real_places(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut all = Vec::new();
+    for found in find(dirs) {
+        if !matches!(found.fate, Fate::Bad(_)) {
+            let dir = found.path.parent().and_then(|dir| dir.canonicalize().ok());
+            all.extend(dir);
+            all.push(found.real);
+        }
+    }
+    all
+}
+
+/// A path as the user writes it.
+fn short(path: &Path) -> String {
+    let home = std::env::home_dir().unwrap_or_default();
+    match path.strip_prefix(&home) {
+        Ok(rest) if !home.as_os_str().is_empty() => format!("~/{}", rest.display()),
+        _ => path.display().to_string(),
+    }
 }
 
 /// The files of the skills in a directory, sorted: the list must be the same each time.
@@ -219,6 +343,55 @@ mod tests {
         ] {
             assert!(parse(text).is_err(), "{text}");
         }
+    }
+
+    /// What the user sees: each one with its place, and why the model does not have it.
+    #[test]
+    fn descriptions() {
+        let p = Project::new();
+        let (one, two) = (p.base.join("one"), p.base.join("two"));
+        let put = |dir: &Path, name: &str, text: &str| {
+            fs::create_dir_all(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join(FILE), text).unwrap();
+        };
+        let dirs = [one.clone(), two.clone()];
+        assert_eq!(describe("Mine", &dirs, |_| true), "");
+        put(&one, "a", "---\nname: ay\ndescription: A\n---");
+        put(&one, "b", "---\ndescription: B\n---");
+        let user = "---\ndescription: U\ndisable-model-invocation: true\n---";
+        put(&one, "user", user);
+        put(&two, "bad", "nothing");
+        let long = "é".repeat(MAX_SHOWN + 1);
+        put(&p.base, "real", &format!("---\ndescription: {long}\n---"));
+        symlink(one.join("a"), two.join("again")).unwrap();
+        symlink(p.base.join("real"), two.join("linked")).unwrap();
+        let text = describe("Mine", &dirs, |line| !line.starts_with("- b: B ("));
+        let (base, cut) = (short(&p.base), "é".repeat(MAX_SHOWN));
+        assert_eq!(
+            text,
+            format!(
+                "Mine, in {base}/one:\n\n\
+                 - **ay**: A\n  a/SKILL.md\n\
+                 - **b**: B\n  b/SKILL.md; new or changed, the model knows it after /new\n\
+                 - **user**: U\n  user/SKILL.md; not in the list of the model, to use it name its \
+                 file in a prompt\n\
+                 \nMine, in {base}/two:\n\n\
+                 - **again**\n  again/SKILL.md; a link to {base}/one/a/SKILL.md; the same as \
+                 {base}/one/a/SKILL.md\n\
+                 - **bad**\n  bad/SKILL.md; not used: it does not start with ---\n\
+                 - **linked**: {cut}…\n  linked/SKILL.md; a link to {base}/real/SKILL.md\n"
+            )
+        );
+        // Those that are somewhere else can be read without a question, with their files.
+        let places = real_places(&dirs);
+        assert!(places.contains(&p.base.join("real")) && !places.contains(&two.join("bad")));
+
+        for n in 0..30 {
+            let text = format!("---\ndescription: {}\n---", "x".repeat(1000));
+            put(&two, &format!("long{n}"), &text);
+        }
+        let text = describe("Mine", &dirs, |_| true);
+        assert!(text.contains("not used, there are too many for the model"));
     }
 
     #[test]

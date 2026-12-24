@@ -174,6 +174,16 @@ impl Context {
         }
     }
 
+    /// Whether the model was told this, and still has it.
+    pub fn has(&self, text: &str) -> bool {
+        let is_in = |message: &Value| {
+            message["content"]
+                .as_str()
+                .is_some_and(|c| c.contains(text))
+        };
+        self.system.contains(text) || self.messages.iter().any(is_in)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
     }
@@ -625,11 +635,16 @@ pub fn of_project(cwd: &Path) -> (String, Vec<String>) {
             String::from_utf8_lossy(&text).trim()
         ));
     }
-    let dirs: Vec<_> = project_dirs(cwd).map(|dir| dir.join(skills::DIR)).collect();
-    let (list, more) = skills::list(&dirs);
+    let (list, more) = skills::list(&skill_dirs(cwd));
     out.push_str(&list);
     warnings.extend(more);
     (out, warnings)
+}
+
+/// Where the skills of a project are.
+pub fn skill_dirs(cwd: &Path) -> Vec<PathBuf> {
+    let dirs = project_dirs(cwd).map(|dir| dir.join(skills::DIR));
+    dirs.collect()
 }
 
 /// The directory, and those above it up to the root of the repository.
