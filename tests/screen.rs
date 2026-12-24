@@ -325,7 +325,7 @@ fn control_sequences_are_text() {
     let title = t.variable("pane_title");
     t.run(&["set-buffer", "untouched"]);
     t.prompt("evil");
-    let screen = t.wait_for("c1");
+    let screen = t.wait_for("-rf \u{fffd}txt");
     assert!(screen.contains("❯ evil"), "nothing was cleared:\n{screen}");
     assert!(
         screen.contains("rm \u{fffd}[1A\u{fffd}[2K-rf \u{fffd}txt"),
@@ -703,7 +703,8 @@ fn new_lines_and_paste() {
     t.typed("c");
     // Marked as pasted, with an escape sequence in it.
     t.bytes(b"\x1b[200~d\re\x1b[31mf\x1b[201~");
-    let screen = t.wait_for("cd");
+    // The first line has the id of the commit, so a few letters could be there already.
+    let screen = t.wait_for("e\u{fffd}[31mf");
     let at = find(&screen, "> a");
     let rows: Vec<&str> = screen.lines().skip(at).take(4).map(str::trim).collect();
     assert_eq!(rows[..3], ["> a", "b", "cd"], "{screen}");
