@@ -100,8 +100,9 @@ fn an_agent_that_closes_its_input() {
             echo "{\"jsonrpc\":\"2.0\",\"id\":${line%%[,\}]*},\"result\":$1}"
         }
         answer '{"protocolVersion":1}'
-        # Before the answer, so that the prompt comes later.
-        read -r line; exec 0<&-; line=${line#*'"id":'}
+        # Before the answer, so that the prompt comes later. On macOS a write was still taken
+        # some milliseconds after that, while another test started a program.
+        read -r line; exec 0<&-; line=${line#*'"id":'}; sleep 0.5
         echo "{\"jsonrpc\":\"2.0\",\"id\":${line%%[,\}]*},\"result\":{\"sessionId\":\"s\"}}"
         exec sleep 60"#;
     let command = ["sh", "-c", script].map(str::to_string);
@@ -121,7 +122,12 @@ fn no_process_stays() {
         assert!(common::is_running(&pid), "{pid}");
         let start = Instant::now();
         agent.backend.shutdown(Duration::from_millis(900));
-        assert!(!common::is_running(&pid), "{mode:?}");
+        // It was killed, but the system may still be clearing it away. By itself it would
+        // run for much longer.
+        while common::is_running(&pid) {
+            assert!(start.elapsed() < Duration::from_secs(4), "{mode:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(start.elapsed() < Duration::from_secs(4));
     }
     // A good one ends when its input does, long before a signal.

@@ -2,7 +2,7 @@
 #![allow(dead_code, reason = "not every test program uses all of it")]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
 /// Return from a test that needs tmux if the user does not want those.
@@ -51,7 +51,14 @@ pub fn fake_agent(mode: &str) -> Vec<String> {
 /// Whether a process is running.
 pub fn is_running(pid: &str) -> bool {
     let mut ps = Command::new("ps");
-    let out = ps.args(["-o", "stat=", "-p", pid]).output().unwrap();
+    ps.args(["-o", "stat=", "-p", pid]).stdout(Stdio::piped());
+    // As every start in yach: on macOS it could get the pipes of an agent that another test
+    // starts right now.
+    let started = {
+        let _one = yach::process::one_start();
+        ps.spawn()
+    };
+    let out = started.unwrap().wait_with_output().unwrap();
     let state = String::from_utf8(out.stdout).unwrap();
     !state.trim().is_empty() && !state.starts_with('Z')
 }
