@@ -72,6 +72,7 @@ and yach does not change it.
 | `tools` | Names, each with a command that the model can use as a tool, see below | None |
 | `helpers` | Names, each with what the main model can give tasks to, see below | One with the model of the session |
 | `helper` | The name in `helpers` that gets the tasks for which the model names none | The model of the session does them |
+| `handover` | `ask` or `auto`, whether you are asked before a plan is built. Only with `then` in `modes`, see there. | `ask` |
 | `modes` | Modes with a model or an effort of their own, see below | All work with `model` and `effort` |
 | `mcpServers` | Names, each with a program that brings tools over MCP, see below | None |
 | `trusted` | A list of directories. Projects in them may bring tools and MCP servers of their own. | None |
@@ -286,9 +287,35 @@ modes:
 |---|---|---|
 | `model` | The model in this mode, as `model` of the file | It stays |
 | `effort` | The effort in this mode | It stays |
+| `then` | Only in `plan`: `ask`, `edit` or `auto`, the mode that builds the plan, see below | You change the mode yourself |
 
 `/mode plan` takes Opus, and `/mode edit` goes back to the model and the effort from before. The conversation
 stays. `/model` works in every mode; what you take in a mode that is listed here is only until you leave it.
+
+**One model plans, another one builds**, without a `/mode` in between:
+
+```yaml
+model: local
+models:
+  local: {url: "http://127.0.0.1:8000/v1"}
+  opus: {url: "https://api.anthropic.com/v1", key_env: ANTHROPIC_API_KEY, model: claude-opus-5-6}
+modes:
+  plan: {model: opus, then: edit}
+handover: ask
+```
+
+Start with `/mode plan`. When Opus has a complete plan yach shows it and asks "Build this with local, in the mode
+edit?":
+
+- **Yes**: the local model goes on in the same conversation.
+- **Yes, with only the plan and my prompts**: it starts with an empty context, which is faster and cheaper, but it
+  does not see what was read and said on the way. If the conversation does not fit into the model, this is the
+  only yes.
+- **No**, or write what should be different: Opus goes on with the plan.
+
+With `handover: auto` yach does not ask. It gives all of the conversation if it fits, else only the plan. Use it
+with `then: auto` for work that goes on without you, also with `yach --print` and `mode: plan`. After the work the
+session stays in the mode that builds. `/mode plan` starts the next round.
 
 ### Several models at work
 
@@ -296,7 +323,7 @@ There is always one main model. It changes files and runs commands. Helpers read
 
 | You want | Write |
 |---|---|
-| One model for design, another one to build | `modes: {plan: {model: opus}}`, see above |
+| One model for design, another one to build | `modes: {plan: {model: opus, then: edit}}`, see above |
 | All helpers on another model | `helper: NAME`, and that one in `helpers` |
 | Helpers spread over several servers | A list as `model` of a helper |
 | A paid model only when the local one is busy or gone | The same with `pick: order` |
@@ -318,7 +345,7 @@ models:
     context: 1000000
     efforts: []
 modes:
-  plan: {model: opus}
+  plan: {model: opus, then: edit}
 helper: scout
 helpers:
   scout:
@@ -329,9 +356,9 @@ helpers:
     description: Design questions, and a review of a plan before the work starts
 ```
 
-`/mode plan`, and talk with Opus about the design until the plan is right. Then `/mode edit` and "do it": the
-local model has the whole conversation. If that does not fit, yach makes room first, and details can get
-lost. For a large design let the plan be written into a file, and start with `/new` and that file.
+`/mode plan`, and talk with Opus about the design until the plan is right. Say yes, and the local model builds it.
+You can also change with `/mode edit` at any time. Then a conversation that does not fit is made shorter first, and
+details can get lost.
 
 **When to ask a helper** is the choice of the main model, by the `description`. To be more certain, say it in the
 `AGENTS.md` of the project, or in `~/.agents/AGENTS.md` for all projects. A model can still forget it:
@@ -346,8 +373,7 @@ Good to know:
 - A helper gets its task and where the project is, but not the conversation and not `AGENTS.md`.
 - `/agents` shows what each one does.
 - With several servers each has its own `parallel`. Two entries with the same server share it.
-- **Not possible yet:** a helper that changes files, and a change from plan to build without `/mode`.
-  [WRITERS.md](WRITERS.md) is the plan for both.
+- **Not possible yet:** a helper that changes files. [WRITERS.md](WRITERS.md) is the plan for it.
 
 ### Efforts
 

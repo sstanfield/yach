@@ -8,6 +8,7 @@ mod command;
 mod edit;
 pub mod files;
 mod glob;
+pub mod handover;
 pub mod mcp;
 pub mod plan;
 pub mod read;
@@ -280,6 +281,13 @@ impl Tools {
         tools
     }
 
+    /// With the tool that gives a plan to the one who builds it.
+    pub fn can_hand_over(&mut self) {
+        let tool = Arc::new(handover::HandOver::new());
+        self.all.insert(self.built_in, tool);
+        self.built_in += 1;
+    }
+
     /// Put one at the end. False if another one has its name: servers of models refuse that,
     /// and an answer to a question would count for both.
     pub fn add(&mut self, tool: mcp::Remote) -> bool {
@@ -457,7 +465,9 @@ pub mod tests {
     fn the_documentation() {
         let docs = include_str!("../../../../docs/TOOLS.md");
         let helper = agent::Entry::new("h", "m", "d");
-        let tools = Tools::new(true, &[helper], &[]).all;
+        let mut tools = Tools::new(true, &[helper], &[]);
+        tools.can_hand_over();
+        let tools = tools.all;
         let sections: Vec<_> = docs.split("\n### `").skip(1).collect();
         assert_eq!(sections.len(), tools.len());
         for tool in tools {

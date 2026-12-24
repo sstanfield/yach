@@ -27,7 +27,7 @@ use super::session::{self, Call, Entry, Extra, Journal};
 use super::skills;
 use super::tools::{
     self, Cancel, Intent, Job, Known, Need, Output, Place, TICK, ToolError, Tools, agent, ask,
-    plan, shell,
+    handover, plan, shell,
 };
 use super::{Answered, Basis, Common, Open, Prompt, Session};
 use crate::clock::today;
@@ -70,6 +70,13 @@ const LOOP: &str = "[yach: this call gave the same result several times. Do some
 
 pub const PLAN: &str = "[yach: the user wants a plan first. Look at what you need, change nothing, and \
                     end with the plan.]";
+/// The same if somebody else can build it.
+const PLAN_FOR_OTHERS: &str = "[yach: the user wants a plan first. Look at what you need and change \
+                               nothing. When the plan is complete give it to the tool hand_over. If \
+                               you need to know something from the user first, ask.]";
+/// Nobody is asked, so the work would end here if the model does not use the tool.
+const HAND_OVER: &str = "[yach: if the plan is complete, give it to the tool hand_over now. If \
+                         not, just say what is missing.]";
 const PLAN_ENDS: &str = "[yach: files can be changed again.]";
 
 pub const NO_SHELL: &str = "[yach: the user has turned the tool shell off. Do what you can with \
@@ -122,6 +129,10 @@ pub struct Turns {
     /// The last one that the model wrote, and whether that was in this turn.
     pub plan: Vec<PlanEntry>,
     pub has_planned: bool,
+    /// The user has agreed to build it now. Whether the builder sees only the plan.
+    pub agreed: Option<bool>,
+    /// The plan that is built.
+    pub handed: Option<String>,
     /// When this turn has to be over.
     pub until: Option<Instant>,
     pub tools: Tools,
@@ -221,7 +232,12 @@ impl Turns {
         let is_plan = self.session.settings().mode == Mode::Plan;
         if is_plan != self.told_to_plan {
             self.told_to_plan = is_plan;
-            self.note(if is_plan { PLAN } else { PLAN_ENDS });
+            if is_plan {
+                self.handed = None;
+                self.note(self.plan_note());
+            } else {
+                self.note(PLAN_ENDS);
+            }
         }
         let day = today();
         if day != self.journal.day() {
@@ -232,6 +248,13 @@ impl Turns {
             }
         }
         self.tell_news();
+    }
+
+    pub fn plan_note(&self) -> &'static str {
+        match self.common.builds() {
+            Some(_) => PLAN_FOR_OTHERS,
+            None => PLAN,
+        }
     }
 
     /// What happened in the background. It follows the results of all calls.
@@ -265,6 +288,7 @@ impl Turns {
         // Helpers in the background, by their call: the task, and where they are shown.
         let mut helpers: HashMap<String, (String, ToolId)> = HashMap::new();
         let mut tasks = HashMap::new();
+        let mut handed = HashMap::new();
         let mut used = None;
         for entry in entries {
             match &entry {
@@ -285,7 +309,10 @@ impl Turns {
             match entry {
                 Entry::Prompt(text) => self.text(Role::User, text),
                 // The user has not seen it then either.
-                Entry::Note(text) if text == PLAN => self.told_to_plan = true,
+                Entry::Note(text) if [PLAN, PLAN_FOR_OTHERS].contains(&text.as_str()) => {
+                    self.told_to_plan = true;
+                    self.handed = None;
+                }
                 Entry::Note(text) if text == PLAN_ENDS => self.told_to_plan = false,
                 Entry::Note(text) if text == NO_SHELL => self.knows_shell = false,
                 Entry::Note(text) if text == SHELL_AGAIN => self.knows_shell = true,
@@ -300,7 +327,10 @@ impl Turns {
                 }
                 Entry::Summary { text, .. } => {
                     used = Some(self.context.size());
-                    let id = self.aside(compact::SUMMARY);
+                    let id = self.aside(match text.starts_with(compact::HANDED) {
+                        true => compact::ONLY_PLAN,
+                        false => compact::SUMMARY,
+                    });
                     self.ended(&id, text, false);
                 }
                 Entry::Ran {
@@ -341,6 +371,10 @@ impl Turns {
                             jobs.insert(call.id.clone());
                         }
                         self.tool_event(&id, self.announced(&call.name, &call.arguments, &known));
+                        if let Some(plan) = handover::plan_in(&call.name, &call.arguments) {
+                            self.text(Role::Agent, plan.clone());
+                            handed.insert(call.id.clone(), plan);
+                        }
                         tools.insert(call.id, id);
                     }
                 }
@@ -357,6 +391,10 @@ impl Turns {
                     }
                 }
                 Entry::Result { id, text, failed } => {
+                    let agreed = text.starts_with(handover::AGREED);
+                    if let Some(plan) = handed.remove(&id).filter(|_| agreed) {
+                        self.handed = Some(plan);
+                    }
                     let plan = plans.remove(&id).filter(|_| !failed);
                     if jobs.remove(&id) && !failed {
                         started += 1;
@@ -1099,7 +1137,11 @@ impl Turns {
                     if reply.text.is_empty() {
                         self.send(AgentEvent::Warning("the model gave an empty answer".into()));
                     }
-                    let reminder = self.reminder(&reply.text, has_worked);
+                    let reminder = match reminders {
+                        0 => self.has_to_hand_over(has_worked).then_some(HAND_OVER),
+                        _ => None,
+                    };
+                    let reminder = reminder.or_else(|| self.reminder(&reply.text, has_worked));
                     let Some(reminder) = reminder.filter(|_| reminders < MAX_REMINDERS) else {
                         return StopReason::Done;
                     };
@@ -1113,6 +1155,10 @@ impl Turns {
             self.calls(&reply, model, cancel, &mut last);
             if cancel.is_cancelled() {
                 return StopReason::Cancelled;
+            }
+            if let Some(only_plan) = self.agreed.take() {
+                self.build(only_plan);
+                last.clear();
             }
             if repeats(&last) {
                 return StopReason::Other("the model repeats the same call".into());
@@ -1138,6 +1184,86 @@ impl Turns {
         // An answer such as "How can I help?" is fine.
         let end = text.trim_end_matches(|c: char| c.is_whitespace() || "*_\"')".contains(c));
         (has_worked && end.ends_with(['?', '\u{ff1f}'])).then_some(QUESTION)
+    }
+
+    /// The model has looked around and ended without the tool, though nobody will be asked.
+    fn has_to_hand_over(&self, has_worked: bool) -> bool {
+        let is_plan = self.session.settings().mode == Mode::Plan;
+        let can = self.common.builds().is_some() && self.common.hands_over;
+        is_plan && can && has_worked && !self.is_side && !self.session.has_steers()
+    }
+
+    /// The plan is ready: ask the user whether it is built now.
+    fn hand_over(
+        &mut self,
+        id: &ToolId,
+        args: &Value,
+        intent: &Intent,
+        cancel: &Cancel,
+    ) -> Result<Output, ToolError> {
+        let mut next = self.session.settings();
+        let builds = self.common.builds().filter(|_| next.mode == Mode::Plan);
+        let builds = builds.ok_or_else(|| {
+            let text = "This is only for the plan mode, and that is over. Do the work yourself.";
+            ToolError(text.into())
+        })?;
+        if self.agreed.is_some() {
+            return Err(ToolError("The user has agreed to a plan already.".into()));
+        }
+        next.enter(builds, &self.common);
+        let model = self.common.models.get(next.model);
+        let fits = model
+            .as_ref()
+            .is_none_or(|model| !self.context.is_full(compact::room(model)));
+        let plan = handover::plan(args).to_string();
+        self.text(Role::Agent, plan.clone());
+        let only_plan = if self.common.hands_over {
+            !fits
+        } else {
+            let name = model.map(|model| model.name.clone()).unwrap_or_default();
+            let mode = builds.name();
+            let question = PermissionAsk {
+                tool: id.clone(),
+                details: details(ToolKind::Other, intent),
+                options: handover::options(fits),
+                question: Some(format!("Build this with {name}, in the mode {mode}?")),
+            };
+            let answer = match self.ask_user(question, cancel) {
+                Answered::By(answer) => answer,
+                Answered::Nobody => PermissionAnswer::Cancelled,
+            };
+            if cancel.is_cancelled() {
+                return Err(ToolError("No answer: the user stopped the turn.".into()));
+            }
+            match handover::answer(answer) {
+                Ok(only_plan) => only_plan,
+                Err(text) => return Ok(Output::text(text)),
+            }
+        };
+        self.agreed = Some(only_plan);
+        self.handed = Some(plan);
+        Ok(Output::text(handover::AGREED.into()))
+    }
+
+    /// Change to the mode that builds, and to its model. All calls have their results.
+    fn build(&mut self, only_plan: bool) {
+        let mut state = self.session.lock();
+        // The user may have changed it while the question was open.
+        if let Some(mode) = self
+            .common
+            .builds()
+            .filter(|_| state.chosen.mode == Mode::Plan)
+        {
+            state.chosen.enter(mode, &self.common);
+            self.send(super::options(&self.common, &self.id, &state.chosen));
+        }
+        let model = self.common.models.get(state.chosen.model);
+        drop(state);
+        self.tell_mode();
+        match model {
+            Some(model) if only_plan => self.leave_only_plan(&model),
+            _ => self.note(&format!("[yach: {}]", compact::BUILD)),
+        }
     }
 
     fn set_plan(&mut self, plan: Vec<PlanEntry>) {
@@ -1512,6 +1638,9 @@ impl Turns {
                     _ => {}
                 }
             }
+        }
+        if tool.spec().name == handover::NAME {
+            return self.hand_over(id, &args, &intent, cancel);
         }
         if tool.spec().name == ask::NAME {
             // The user works now, not the tool.

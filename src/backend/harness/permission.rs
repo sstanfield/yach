@@ -49,6 +49,12 @@ const MODES: [(Mode, &str, &str, &str); 4] = [
 ];
 
 impl Mode {
+    /// As in the configuration.
+    pub fn name(self) -> &'static str {
+        let own = MODES.iter().find(|(mode, ..)| *mode == self);
+        own.map_or("", |(_, value, ..)| value)
+    }
+
     pub fn from_value(value: &str) -> Option<Self> {
         MODES
             .iter()
@@ -59,12 +65,11 @@ impl Mode {
 
 /// The modes as a setting of the session.
 pub fn option(now: Mode) -> SessionOption {
-    let current = MODES.iter().find(|(mode, ..)| *mode == now);
     SessionOption {
         id: "mode".into(),
         name: "Mode".into(),
         category: Some("mode".into()),
-        current: current.map_or("", |(_, value, ..)| value).into(),
+        current: now.name().into(),
         choices: MODES
             .iter()
             .map(|(_, value, name, description)| Choice {

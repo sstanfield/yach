@@ -1,8 +1,7 @@
 # Models that write code for another one
 
-Status, 2026-12-24: **a proposal, nothing of this is built.** What is there today is in
-[CONFIG.md](CONFIG.md#several-models-at-work): helpers can only read, and a mode can have a model of its
-own, so a change of the mode by hand changes the model too.
+Status, 2026-12-24: **step A is built, without the review. B and C are a proposal.** How to use what is there is
+in [CONFIG.md](CONFIG.md#models-for-modes). Helpers can only read.
 
 Two wishes: one model designs and another one implements without a hand in between, and several models
 write code at the same time. They need different things, so these are three steps. Each one is of use
@@ -26,29 +25,23 @@ without the next.
 
 ## A. Hand over
 
-A chain of modes, in the configuration:
-
-```
+```yaml
 modes:
-  plan: {model: opus, effort: high, then: edit}
-  edit: {model: local, then: review}
-  review: {model: opus, rounds: 2}
+  plan: {model: opus, then: edit}
 handover: ask            # or auto
 ```
 
-1. In `plan` the strong model looks around and ends with a plan.
-2. yach asks: "Build this with local, in the mode edit?" **Yes**, **yes, with an empty context**, or **no, go
-   on planning**. With `handover: auto` it does not ask. That is for work over night, and only the file can
-   say it.
-3. The next model builds. With an empty context it gets only the plan, which suits a small local model and
-   costs less. The plan is then also a file, so nothing is lost.
-4. `review` is new and optional: the strong model gets the plan and the changes of this turn, and can only
-   read. What it finds goes back to the builder, at most `rounds` times. Then the user has the word.
+1. In `plan` the strong model looks around, and gives the finished plan to the tool `hand_over`. So nobody has to
+   guess from a text whether it is a plan or a question. The tool is only declared with a `then`.
+2. yach shows the plan and asks. With `handover: auto` it does not: only the user's own file can say that.
+3. The builder gets the whole conversation if it fits into its context, else only the plan with the prompts of the
+   user. The user can choose the second one in any case.
 
-There is never more than one writer and nothing to merge. The model can already change within a session. New
-are the question, the empty context and the review. When the plan is ready has to be clear: the turn ended
-well in `plan`, and the model did not ask something. A tool for "the plan is ready" is safer than to guess
-from the text, but costs tokens in every request, so it would only be there in `plan` with a `then`.
+There is never more than one writer and nothing to merge.
+
+**Not built: a review.** The strong model would get the plan and the changes, could only read, and what it finds
+would go back to the builder, a limited number of times. Until then: `/mode plan` and "review what was done", or a
+helper with the strong model that the builder asks.
 
 ## B. A helper that writes
 
@@ -104,14 +97,16 @@ apart, so it can be an option, but not what happens by default.
 
 ## Order
 
-A first: it does what is wanted most, is small, and has no new risk. Then B, which C needs in any case. C after
-B was used for a while, best when there is a second server to use it with.
+A is there. B is next, and C needs it in any case. C after B was used for a while, best when there is a second server
+to use it with.
+
+## Decided
+
+- **A:** the builder has the whole conversation if it fits, else only the plan (2026-12-24).
 
 ## To decide
 
-1. **A:** should the builder start with an empty context or the whole conversation, if nobody says it? Proposed:
-   the whole conversation if it fits, else empty with the plan.
-2. **A:** is a review of its own wanted from the start, or later? Proposed: later, after the hand over works.
-3. **B:** may the main model go on reading while a helper writes? Proposed: no, it is simpler and safer.
-4. **C:** should merged changes stay uncommitted, or be one commit for each writer? Proposed: uncommitted, since yach
+1. **A:** is a review of its own wanted? Proposed: after the hand over was used for a while.
+2. **B:** may the main model go on reading while a helper writes? Proposed: no, it is simpler and safer.
+3. **C:** should merged changes stay uncommitted, or be one commit for each writer? Proposed: uncommitted, since yach
    commits nothing that nobody asked for.

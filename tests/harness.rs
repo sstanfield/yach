@@ -4999,7 +4999,7 @@ fn modes_with_models() {
             .extend([named(&server, "strong"), named(&server, "other")]);
         let own = ModeModel {
             model: Some("strong".into()),
-            effort: None,
+            ..ModeModel::default()
         };
         settings.modes.push((Mode::Plan, own));
         settings.mode = Mode::Plan;
@@ -5041,4 +5041,180 @@ fn modes_with_models() {
     agent.session = id;
     work(&mut agent, "yes");
     assert_eq!(used(), "id-main");
+}
+
+/// Planned with one model, built with another one.
+fn with_builder(server: &ModelServer, project: &Project) -> Settings {
+    let mut settings = server.settings();
+    settings.sessions = Some(project.0.join("sessions"));
+    settings.models[0].id = "id-main".into();
+    settings.models.push(named(server, "strong"));
+    let own = ModeModel {
+        model: Some("strong".into()),
+        then: Some(Mode::Edit),
+        ..ModeModel::default()
+    };
+    settings.modes.push((Mode::Plan, own));
+    settings.mode = Mode::Plan;
+    settings
+}
+
+fn hand_over(plan: &str) -> Say {
+    Say::call("hand_over", &json!({"plan": plan}).to_string())
+}
+
+fn models_asked(server: &ModelServer) -> Vec<String> {
+    let model = |body: &String| {
+        let body: Value = serde_json::from_str(body).unwrap();
+        body["model"].as_str().unwrap().to_string()
+    };
+    server.bodies().iter().map(model).collect()
+}
+
+fn mode_now(events: &[AgentEvent]) -> Option<String> {
+    let options = events.iter().rev().find_map(|event| match event {
+        AgentEvent::Options { options, .. } => Some(options),
+        _ => None,
+    })?;
+    let mode = options.iter().find(|option| option.id == "mode")?;
+    Some(mode.current.clone())
+}
+
+#[test]
+fn a_plan_is_handed_over() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a.txt"), "word").unwrap();
+    let new = || write("new.txt", "built\n");
+    let server = steps(vec![
+        vec![read("a.txt")],
+        vec![hand_over("# First")],
+        vec![hand_over("# Second")],
+        // Nothing of this answer is done in the new mode.
+        vec![hand_over("# Third"), write("early.txt", "x\n")],
+        vec![new()],
+    ]);
+    let mut agent = project.agent(with_builder(&server, &project));
+    agent.prompt("go").unwrap();
+    let mut events = Vec::new();
+    for answer in [
+        PermissionAnswer::Option("no".into()),
+        PermissionAnswer::Text("smaller".into()),
+        PermissionAnswer::Option("all".into()),
+    ] {
+        events = agent.wait_for(is_question);
+        let Some(AgentEvent::Permission { request, ask, .. }) = events.last() else {
+            unreachable!()
+        };
+        let asked = ask.question.as_deref().unwrap();
+        assert!(asked.ends_with(", in the mode edit?"), "{asked}");
+        assert_eq!(ask.options.len(), 3);
+        assert_eq!(*models_asked(&server).last().unwrap(), "id-strong");
+        let request = *request;
+        agent.submit(Command::AnswerPermission { request, answer });
+    }
+    assert!(
+        format!("{events:?}").contains("# Third"),
+        "the user can read it"
+    );
+    let events = agent.wait_for(is_idle);
+    assert_eq!(count(&events, is_question), 0, "the mode is edit");
+    assert_eq!(mode_now(&events).as_deref(), Some("edit"));
+    assert!(project.cwd().join("new.txt").exists());
+    assert!(!project.cwd().join("early.txt").exists());
+    let strong = ["id-strong"; 4].iter();
+    let expected: Vec<_> = strong.chain(&["id-main"; 2]).copied().collect();
+    assert_eq!(models_asked(&server), expected);
+    let told = results(&server);
+    assert!(told[1].starts_with("Not yet"));
+    assert!(told[2].ends_with("The user says: smaller"));
+    let last = server.bodies().pop().unwrap();
+    assert!(last.contains("word") && last.contains("Build all of it now"));
+    check_history(&last);
+
+    // The next plan starts with the strong one again.
+    set_mode(&mut agent, "plan");
+    work(&mut agent, "no");
+    assert_eq!(*models_asked(&server).last().unwrap(), "id-strong");
+}
+
+#[test]
+fn only_the_plan_is_handed_over() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a.txt"), "needle").unwrap();
+    let server = steps(vec![vec![read("a.txt")], vec![hand_over("# The plan")]]);
+    let mut agent = project.agent(with_builder(&server, &project));
+    let (events, _) = work(&mut agent, "plan");
+    assert_eq!(mode_now(&events).as_deref(), Some("edit"));
+    let last = messages(server.bodies().last().unwrap());
+    assert_eq!(last.len(), 2, "{last:?}");
+    let text = last[1]["content"].to_string();
+    for part in ["# The plan", "go", "Build all of it now", "you start here"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!text.contains("needle") && !text.contains("change nothing"));
+
+    // The next yach goes on in the same way.
+    let id = agent.session.clone();
+    drop(agent);
+    let mut settings = with_builder(&server, &project);
+    settings.mode = Mode::Edit;
+    let mut agent = project.agent(settings);
+    let events = load(&mut agent, &id, project.cwd());
+    let shown = shown(&events);
+    assert!(shown.contains(&"Agent: # The plan".into()), "{shown:?}");
+    assert!(format!("{events:?}").contains("Goes on with only the plan and the prompts"));
+    agent.session = id;
+    work(&mut agent, "yes");
+    let now = messages(server.bodies().last().unwrap());
+    assert_eq!(now[..2], last[..]);
+    // The plan is still there when room is made.
+    agent.prompt("/compact").unwrap();
+    agent.wait_for(is_idle);
+    work(&mut agent, "yes");
+    let now = messages(server.bodies().last().unwrap());
+    assert!(now[1].to_string().contains("# The plan"), "{now:?}");
+}
+
+/// The configuration has said yes. A small model gets the plan alone.
+#[test]
+fn a_plan_is_built_without_a_question() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a.txt"), "word ".repeat(1500)).unwrap();
+    for is_small in [false, true] {
+        let server = steps(vec![
+            vec![read("a.txt")],
+            vec![Say::Text("Here is the plan.")],
+            vec![hand_over("# The plan")],
+        ]);
+        let mut settings = with_builder(&server, &project);
+        settings.hands_over = true;
+        if is_small {
+            settings.models[0].context = Some(4000);
+        }
+        let (events, reason) = work(&mut project.agent(settings), "yes");
+        assert_eq!((count(&events, is_question), reason), (0, StopReason::Done));
+        let bodies = server.bodies();
+        let reminded = "give it to the tool hand_over now";
+        assert!(!bodies[1].contains(reminded) && bodies[2].contains(reminded));
+        assert_eq!(bodies.len(), 4);
+        assert_eq!(bodies[3].contains("word word"), !is_small);
+        assert_eq!(models_asked(&server)[3], "id-main");
+    }
+
+    // Who does not use the tool is reminded once. In other modes it does nothing.
+    let server = steps(vec![vec![read("a.txt")]]);
+    let mut settings = with_builder(&server, &project);
+    settings.hands_over = true;
+    work(&mut project.agent(settings), "yes");
+    assert_eq!(server.bodies().len(), 3);
+    let server = steps(vec![vec![hand_over("x")]]);
+    let mut settings = with_builder(&server, &project);
+    settings.mode = Mode::Auto;
+    work(&mut project.agent(settings), "yes");
+    assert!(results(&server)[0].contains("only for the plan mode"));
+
+    // Without a builder there is no such tool.
+    let server = steps(Vec::new());
+    work(&mut project.agent(server.settings()), "yes");
+    assert!(!offered(&server.bodies()[0]).contains(&"hand_over".into()));
 }

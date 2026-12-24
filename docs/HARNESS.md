@@ -293,6 +293,16 @@ All of it is built. This was the order, by what they give for the work, by my ju
   gone already, on cancel, and with the time of the turn. A helper that fails is a failed call, and
   the turn goes on. At most 16 are in the background.
 
+**Rules for `hand_over`:** [WRITERS.md](WRITERS.md) has the reasons.
+
+- It is only declared if `modes.plan.then` is there, and then in all modes: the tools stay the same for the
+  server (H11). Outside of `plan` it is refused.
+- Only the user's yes, or `handover: auto` in the user's file, leaves `plan`. No answer is a no.
+- **The change comes after the last call of the answer.** What the planner wrote beside it is still judged by `plan`.
+- The builder has the whole conversation, or a `summary` entry that keeps nothing but the plan, the prompts and what
+  yach adds to each summary. The plan stays word for word when room is made later.
+- With `handover: auto` a model that looked around and ended without the tool is reminded once.
+
 **Rules for a question on the side** (`/btw`):
 
 - It is a session with a copy of the conversation, taken before each request, when calls start and
@@ -793,7 +803,7 @@ step 7. An ACP agent as a helper was in this plan and is out: it has tools of it
 read" cannot be promised, and nothing needs it. Open:
 
 - **Helpers that change files.** Two at once in one directory get in each other's way. Each one needs a git worktree, or only one may write.
-  [WRITERS.md](WRITERS.md) is a proposal for this, and for a plan of one model that another one builds.
+  [WRITERS.md](WRITERS.md) is a proposal for this. Its first step, a plan that another model builds, is there.
 - **`/project switch` and `back`**, from step 3: SANDBOX.md, section 3.
 
 ### Requirements

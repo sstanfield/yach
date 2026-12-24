@@ -16,6 +16,7 @@ the transcript. A click on it, or Ctrl-O and Enter, shows its arguments and its 
 | [`plan`](#plan) | Writes down the steps of longer work | no |
 | [`ask`](#ask) | Asks you something | no |
 | [`agent`](#agent) | Gives a search to a helper | no |
+| [`hand_over`](#hand_over) | Gives a finished plan to the model that builds it | always asks, unless the configuration says `handover: auto` |
 | [`shell`](#shell) | Runs a command | yes |
 | [`job`](#job) | Looks after a command in the background | no |
 
@@ -126,6 +127,15 @@ stops while steps are open. This is not the mode `plan`.
 
 You choose one or write your own. It allows nothing: a permission is always asked by yach. If nobody
 answers in `auto`, and with `--print`, the model decides and says what it assumed.
+
+### `hand_over`
+
+| Argument | |
+|---|---|
+| `plan` | All of the plan, as Markdown |
+
+Only there if the configuration has a mode that builds plans ([CONFIG.md](CONFIG.md#models-for-modes)), and it works
+only in the mode `plan`. You see the plan and say whether it is built. Then the mode and the model change.
 
 ### `agent`
 

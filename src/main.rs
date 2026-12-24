@@ -218,10 +218,12 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
         let model = ModeModel {
             model: mode.model.clone(),
             effort: mode.effort.clone(),
+            then: mode.then.as_deref().and_then(Mode::from_value),
         };
         Some((Mode::from_value(name)?, model))
     };
     settings.modes = config.modes.iter().filter_map(mode).collect();
+    settings.hands_over = config.hands_over;
     settings.auto_steps = config.auto_steps;
     let minutes = |n: u32| Duration::from_secs(60 * u64::from(n));
     settings.auto_time = config.auto_minutes.map(minutes);

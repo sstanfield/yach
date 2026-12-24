@@ -74,6 +74,8 @@ pub type FindBrought = Box<dyn Fn(&Path) -> Brought + Send + Sync>;
 pub struct ModeModel {
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Of [`Mode::Plan`]: the mode that builds what was planned.
+    pub then: Option<Mode>,
 }
 
 /// What the agent needs to know.
@@ -121,6 +123,8 @@ pub struct Settings {
     /// Helpers with a model of their own, besides the one with the model of the session.
     pub helpers: Vec<HelperEntry>,
     pub modes: Vec<(Mode, ModeModel)>,
+    /// The user does not want to be asked before a plan is built.
+    pub hands_over: bool,
     /// How long to wait for a server that is away.
     pub patience: Duration,
     /// The first pause before another try, the next ones are longer.
@@ -156,6 +160,7 @@ impl Settings {
             auto_time: None,
             helpers: Vec::new(),
             modes: Vec::new(),
+            hands_over: false,
             patience: Duration::from_secs(60 * 60),
             pause: Duration::from_secs(1),
             answer_time: Duration::from_secs(10 * 60),
@@ -187,10 +192,19 @@ struct Common {
     auto_time: Option<Duration>,
     helpers: Vec<HelperEntry>,
     modes: Vec<(Mode, ModeModel)>,
+    hands_over: bool,
     patience: Duration,
     pause: Duration,
     answer_time: Duration,
     tap: Option<Tap>,
+}
+
+impl Common {
+    /// The mode that builds what was planned, if there is one.
+    fn builds(&self) -> Option<Mode> {
+        let plan = self.modes.iter().find(|(mode, _)| *mode == Mode::Plan);
+        plan.and_then(|(_, own)| own.then)
+    }
 }
 
 /// A prompt to work on, and what stops it.
@@ -413,6 +427,7 @@ impl HarnessBackend {
             auto_time,
             helpers,
             modes,
+            hands_over,
             patience,
             pause,
             answer_time,
@@ -485,6 +500,7 @@ impl HarnessBackend {
                 auto_time,
                 helpers,
                 modes,
+                hands_over,
                 patience,
                 pause,
                 answer_time,
@@ -579,7 +595,10 @@ impl HarnessBackend {
             }
             let (others, readable) = open_directories(&common, &cwd, &mut warnings);
             let (commands, servers) = brought(&common, &cwd, &mut warnings);
-            let tools = Tools::new(common.shell, &common.helpers, &commands);
+            let mut tools = Tools::new(common.shell, &common.helpers, &commands);
+            if common.builds().is_some() {
+                tools.can_hand_over();
+            }
             let place = Place {
                 cwd,
                 is_home,
@@ -612,6 +631,8 @@ impl HarnessBackend {
                 refused: None,
                 plan: Vec::new(),
                 has_planned: false,
+                agreed: None,
+                handed: None,
                 until: None,
                 tools,
                 knows_shell: true,
@@ -731,6 +752,8 @@ impl HarnessBackend {
                 refused: None,
                 plan: Vec::new(),
                 has_planned: false,
+                agreed: None,
+                handed: None,
                 until: None,
                 knows_shell: basis.tools.has_shell,
                 tools: basis.tools.clone(),

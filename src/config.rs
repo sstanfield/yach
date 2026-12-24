@@ -23,7 +23,12 @@ pub const OWN_AGENT: &str = "yach";
 pub const DEFAULT_EFFORT: &str = "default";
 
 /// The modes of the agent that is built in.
-pub const MODES: [&str; 4] = ["plan", "ask", "edit", "auto"];
+pub const MODES: [&str; 4] = [PLAN, "ask", "edit", "auto"];
+
+const PLAN: &str = "plan";
+
+/// Those that can build a plan.
+const BUILDS: [&str; 3] = ["ask", "edit", "auto"];
 
 /// How much a model can think if the configuration does not say it. Most servers know
 /// these, and one that does not says so.
@@ -89,6 +94,8 @@ pub struct Helper {
 pub struct ModeModel {
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Of `plan`: the mode that builds it.
+    pub then: Option<String>,
 }
 
 /// A part of a command: a word, or some that are there once for each directory of a kind.
@@ -178,6 +185,8 @@ pub struct Config {
     pub helper: Option<String>,
     /// Modes with a model or an effort of their own.
     pub modes: BTreeMap<String, ModeModel>,
+    /// A plan is built without a question, if there is a mode for it.
+    pub hands_over: bool,
     /// What a session of the agent that is built in starts with.
     pub mode: Option<String>,
     pub effort: Option<String>,
@@ -215,6 +224,7 @@ impl Default for Config {
             helpers: BTreeMap::new(),
             helper: None,
             modes: BTreeMap::new(),
+            hands_over: false,
             mode: None,
             effort: None,
             sandbox: None,
@@ -301,6 +311,13 @@ impl Config {
                 "helper" => {
                     let name = value.text().ok_or_else(|| wrong("a name of \"helpers\""))?;
                     config.helper = Some(name.into());
+                }
+                "handover" => {
+                    config.hands_over = match value.text() {
+                        Some("ask") => false,
+                        Some("auto") => true,
+                        _ => return Err(wrong("ask or auto")),
+                    };
                 }
                 "modes" => config.modes = parse_modes(key, value)?,
                 "models" => {
@@ -490,14 +507,15 @@ impl Config {
 /// All keys of the file, and those of a model.
 const HELPER_KEYS: [&str; 4] = ["description", "effort", "model", "pick"];
 
-const MODE_KEYS: [&str; 2] = ["effort", "model"];
+const MODE_KEYS: [&str; 3] = ["effort", "model", "then"];
 
-const KEYS: [&str; 20] = [
+const KEYS: [&str; 21] = [
     "agent",
     "agents",
     "auto",
     "editor",
     "effort",
+    "handover",
     "helper",
     "helpers",
     "mcpServers",
@@ -652,7 +670,7 @@ fn parse_helpers(key: &Key, value: &Node) -> Result<BTreeMap<String, Helper>, Co
 
 fn parse_modes(key: &Key, value: &Node) -> Result<BTreeMap<String, ModeModel>, ConfigError> {
     let mut modes = BTreeMap::new();
-    let what = "modes, each with a \"model\", an \"effort\" or both";
+    let what = "modes, each with a \"model\" or an \"effort\"";
     for (name, value) in value.map().ok_or_else(|| wrong(key, what))? {
         if !MODES.contains(&name.name.as_str()) {
             return Err(unknown(name, &MODES));
@@ -662,6 +680,16 @@ fn parse_modes(key: &Key, value: &Node) -> Result<BTreeMap<String, ModeModel>, C
             let (field, what) = match key.name.as_str() {
                 "model" => (&mut mode.model, "the name of a model"),
                 "effort" => (&mut mode.effort, "the name of an effort"),
+                "then" if name.name == PLAN => {
+                    let builds = value.text().filter(|mode| BUILDS.contains(mode));
+                    let builds = builds.ok_or_else(|| wrong(key, "ask, edit or auto"))?;
+                    mode.then = Some(builds.into());
+                    continue;
+                }
+                "then" => {
+                    let text = "only the mode \"plan\" can have a \"then\"";
+                    return Err(error(key.line, text));
+                }
                 _ => return Err(unknown(key, &MODE_KEYS)),
             };
             *field = Some(value.text().ok_or_else(|| wrong(key, what))?.into());
@@ -1428,7 +1456,7 @@ write: [/a]
         let config = parse(
             "helper: h\nhelpers:\n  h: {model: [a, b/c], pick: turns, effort: deep, \
              description: d}\n  own: {effort: low, description: d}\n\
-             modes:\n  plan: {model: a, effort: deep}\n  auto: {effort: low}\n",
+             handover: auto\nmodes:\n  plan: {model: a, effort: deep, then: edit}\n  auto: {effort: low}\n",
         );
         let config = config.unwrap();
         assert_eq!(config.helper.as_deref(), Some("h"));
@@ -1437,11 +1465,13 @@ write: [/a]
         assert_eq!(helper.pick.as_deref(), Some("turns"));
         assert!(config.helpers["own"].models.is_empty());
         assert_eq!(config.modes["plan"].model.as_deref(), Some("a"));
+        assert_eq!(config.modes["plan"].then.as_deref(), Some("edit"));
+        assert!(config.hands_over && !parse("").unwrap().hands_over);
         assert_eq!(config.modes["auto"].effort.as_deref(), Some("low"));
         for (text, part) in [
             ("helper: h", "no helper \"h\""),
             ("modes: {night: {model: a}}", "\"night\" is not known"),
-            ("modes: {plan: a}", "a \"model\", an \"effort\" or both"),
+            ("modes: {plan: a}", "a \"model\" or an \"effort\""),
             (
                 "modes: {plan: {model: c}}",
                 "the mode \"plan\" needs the model \"c\"",
@@ -1450,6 +1480,12 @@ write: [/a]
                 "modes: {plan: {model: a, effort: low}}",
                 "its model does not",
             ),
+            (
+                "modes: {plan: {then: plan}}",
+                "\"then\" must be ask, edit or auto",
+            ),
+            ("modes: {edit: {then: auto}}", "only the mode \"plan\""),
+            ("handover: yes", "\"handover\" must be ask or auto"),
             ("modes: {plan: {pick: a}}", "\"pick\" is not known"),
         ] {
             let error = parse(text).unwrap_err();

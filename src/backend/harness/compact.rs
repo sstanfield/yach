@@ -7,7 +7,7 @@ use super::context::{self, Room};
 use super::model::Model;
 use super::session::Entry;
 use super::tools::{Cancel, plan};
-use super::turn::{NO_SHELL, PLAN, Turns};
+use super::turn::{NO_SHELL, Turns};
 use crate::model::{AgentEvent, Tokens, ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus};
 
 const QUESTION: &str = include_str!("summary.md");
@@ -21,10 +21,19 @@ const MAX_SUMMARY: usize = 32 * 1024;
 const START: &str = "[yach: the conversation was too long, so this took the place of its older \
                      part. Files are as they are now, not as you remember them: read them before \
                      you change them. If the last request is not done yet, go on with it.]";
+/// What to do with a plan that somebody else may have made.
+pub const BUILD: &str = "Build all of it now, step by step, and test it. If something in it cannot \
+                         work, say so and take the closest way that does.";
 const NONE: &str = "There is no summary, it did not work. Look at the files, and at git status \
                     and git diff, to see what was done.";
 
+/// The same for one who builds a plan and sees only that.
+pub const HANDED: &str = "[yach: you start here, and have not seen the conversation in which this \
+                          was planned. Files are as they are now, read them before you change \
+                          them.]";
+
 pub const CLEARED: &str = "Left out old results, to make room";
+pub const ONLY_PLAN: &str = "Goes on with only the plan and the prompts";
 pub const SUMMARY: &str = "Summary of the older conversation, to make room";
 
 /// Why there has to be room.
@@ -78,7 +87,7 @@ impl Turns {
             let text = self.summary(model, room, reason, cancel, tokens);
             self.client.aside = None;
             let text = match text {
-                Ok(text) => self.frame(&text, keep, room),
+                Ok(text) => self.frame(&format!("{START}\n\n{text}"), keep, room),
                 Err(why) => {
                     self.ended(&id, "It did not work, nothing was left out.".into(), true);
                     return Err(why);
@@ -100,6 +109,18 @@ impl Turns {
             )));
         }
         Ok(true)
+    }
+
+    /// The next one does not see how the plan was made.
+    pub fn leave_only_plan(&mut self, model: &Model) {
+        let before = self.context.size();
+        let id = self.aside(ONLY_PLAN);
+        let text = self.frame(HANDED, 0, room(model));
+        self.forget(&Entry::Summary {
+            text: text.clone(),
+            keep: 0,
+        });
+        self.ended(&id, format!("{}\n\n{text}", self.freed(before)), false);
     }
 
     fn forget(&mut self, entry: &Entry) {
@@ -179,12 +200,24 @@ impl Turns {
     }
 
     /// What the model must know besides its own words, since it does not always copy well.
-    fn frame(&self, summary: &str, keep: usize, room: Room) -> String {
-        let mut text = format!("{START}\n\n{summary}");
+    fn frame(&self, start: &str, keep: usize, room: Room) -> String {
+        let mut text = start.to_string();
         let prompts = self.context.old_prompts(keep, room);
         if !prompts.is_empty() {
             text.push_str(&format!(
                 "\n\nWhat the user asked before, word for word, the last one at the end:\n{prompts}"
+            ));
+        }
+        if let Some(plan) = &self.handed {
+            let end = plan.floor_char_boundary(MAX_SUMMARY.min(room.result() / 2));
+            let more = if end < plan.len() {
+                " [… cut off]"
+            } else {
+                ""
+            };
+            text.push_str(&format!(
+                "\n\n[yach: the user has agreed with this plan. {BUILD}]\n{}{more}",
+                &plan[..end]
             ));
         }
         let (others, configured) = (&self.place.others, &self.place.configured);
@@ -219,7 +252,7 @@ impl Turns {
             ));
         }
         if self.told_to_plan {
-            text.push_str(&format!("\n\n{PLAN}"));
+            text.push_str(&format!("\n\n{}", self.plan_note()));
         }
         if !self.knows_shell {
             text.push_str(&format!("\n\n{NO_SHELL}"));

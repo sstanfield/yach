@@ -65,6 +65,9 @@ modes:
   plan:
     model: cloud
     effort: high
+    then: edit             # the mode that builds the plan, after a yes
+# Whether you are asked before that: ask, or auto to go on without you.
+handover: ask
 
 # Commands run in a sandbox: on, offline (no network), off, or a name of "sandboxes".
 # Without this it is on if the system has one.
