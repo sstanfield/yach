@@ -23,7 +23,7 @@ use super::models;
 use super::permission::{self, Decision, Mode, Rules};
 use super::places;
 use super::repair;
-use super::session::{self, Call, Entry, Journal};
+use super::session::{self, Call, Entry, Extra, Journal};
 use super::skills;
 use super::tools::{
     self, Cancel, Intent, Job, Known, Need, Output, Place, TICK, ToolError, Tools, agent, ask,
@@ -1605,6 +1605,11 @@ pub fn entry(reply: &Reply, calls: Vec<Call>, model: &Model) -> Entry {
         calls,
         model: model.name.clone(),
         used: reply.count.map(|count| count.read + count.written),
+        // Half a call would be refused.
+        extra: (!reply.extra.is_empty() && !reply.is_cut()).then(|| Extra {
+            home: model.home(),
+            items: reply.extra.clone(),
+        }),
     }
 }
 

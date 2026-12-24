@@ -36,6 +36,14 @@ pub struct Call {
     pub arguments: String,
 }
 
+/// Data of a server that it wants back as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Extra {
+    /// `Model::home` of the model that has sent it. Nobody else gets it.
+    pub home: String,
+    pub items: Vec<Value>,
+}
+
 /// Something that the model was told, or said.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
@@ -62,6 +70,8 @@ pub enum Entry {
         model: String,
         /// Tokens in the context after it.
         used: Option<u64>,
+        /// What only its server understands and wants back.
+        extra: Option<Extra>,
     },
     Result {
         id: String,
@@ -105,11 +115,16 @@ impl Entry {
                 calls,
                 model,
                 used,
+                extra,
             } => {
                 let call = |call: &Call| json!({"id": call.id, "name": call.name, "arguments": call.arguments});
                 let calls: Vec<_> = calls.iter().map(call).collect();
-                json!({"type": "answer", "text": text, "thoughts": thoughts, "field": field,
-                       "calls": calls, "model": model, "used": used})
+                let mut answer = json!({"type": "answer", "text": text, "thoughts": thoughts,
+                       "field": field, "calls": calls, "model": model, "used": used});
+                if let Some(extra) = extra {
+                    answer["extra"] = json!({"home": extra.home, "items": extra.items});
+                }
+                answer
             }
             Self::Image(image) => json!({"type": "image", "text": image.name, "mime": image.mime,
                                          "data": image.data}),
@@ -183,6 +198,13 @@ impl Entry {
                     calls: calls.iter().map(call).collect::<Option<_>>()?,
                     model: of(value, "model").unwrap_or_default(),
                     used: value.get("used").and_then(Value::as_u64),
+                    extra: value.get("extra").and_then(|extra| {
+                        let items = extra.get("items")?.as_array()?.clone();
+                        Some(Extra {
+                            home: of(extra, "home")?,
+                            items,
+                        })
+                    }),
                 }
             }
             "result" => Self::Result {
@@ -471,6 +493,10 @@ mod tests {
                 calls: vec![call("a"), call("b")],
                 model: "m".into(),
                 used: Some(7),
+                extra: Some(Extra {
+                    home: "h/responses".into(),
+                    items: vec![json!({"type": "reasoning"})],
+                }),
             },
             result("a"),
             result("b"),
@@ -487,6 +513,7 @@ mod tests {
                 calls: Vec::new(),
                 model: "m".into(),
                 used: None,
+                extra: None,
             },
         ]
     }

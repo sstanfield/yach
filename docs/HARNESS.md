@@ -370,6 +370,20 @@ from pi's list of switches:
 - whether usage comes while streaming, and needs `stream_options`;
 - whether results need the name of the tool, and whether thoughts have to be sent back.
 
+**Data that only its server understands.** Google signs calls (`extra_content`) and refuses a request
+without the signatures of the turn. OpenAI wants its items back, with thoughts that are encrypted. An
+answer in the journal has such data with the address and the API it came from, and it goes back only
+there: other servers refuse fields that they do not know, or could not read them.
+
+**The Responses API** (`api: responses`, `responses.rs`) is the second form, for OpenAI, whose newest
+models call tools only there. Only the edges differ: the conversation is kept as for chat completions, and
+a request is made of it at the end. The parser takes the events of both without being told. yach sends
+`store: false` and all of the conversation, as everywhere, so sessions work the same.
+
+**A server on this machine** is found without a configuration, on the usual ports (H1 is about models, and
+no name of one is in the code). With several models it takes none: loading another one can take minutes and
+the place of the one that is in use.
+
 **yach works with any model and any server of this kind.** Qwen4 on omlx is only what it is
 tried with first. So that others are easy to add:
 
@@ -712,6 +726,7 @@ backend/
     model/
       http.rs     HTTP/1.1 and its stream, over TCP, rustls or curl
       chat.rs     OpenAI chat completions
+      responses.rs  the Responses API of OpenAI
       mod.rs      what a model is
     tools/
       mod.rs      Tool, registry, limits

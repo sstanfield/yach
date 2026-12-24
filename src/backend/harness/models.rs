@@ -29,6 +29,13 @@ const CONTEXT: [&str; 4] = [
     "max_input_tokens",
 ];
 
+/// Where servers listen on this machine if nobody says something else: oMLX and vLLM, llama.cpp
+/// before and now, LM Studio, Ollama.
+pub const LOCAL_PORTS: [u16; 5] = [8000, 8080, 9931, 1234, 11434];
+
+/// How long one of them has to answer.
+const LOCAL_TIME: Duration = Duration::from_millis(1500);
+
 /// A model in the list of a server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
@@ -177,9 +184,76 @@ pub fn known_effort(model: &Model, name: &str) -> Result<Option<String>, String>
     }
 }
 
+/// What runs on this machine.
+#[derive(Default)]
+pub struct Local {
+    /// One entry for each server.
+    pub models: Vec<Model>,
+    /// Servers that want a key.
+    pub locked: Vec<String>,
+}
+
+/// Look for servers with models on this machine.
+pub fn find_local(ports: &[u16]) -> Local {
+    let look = |port: u16| {
+        let url = format!("http://127.0.0.1:{port}/v1");
+        let mut model = Model::new(&format!("local-{port}"), &url, "", None).ok()?;
+        let start = Instant::now();
+        let (status, body) = fetch_list(&model, || start.elapsed() > LOCAL_TIME)?.ok()?;
+        let list = match status {
+            200 => read_list(&body)?,
+            401 | 403 => return Some(Err(model.target.authority())),
+            _ => return None,
+        };
+        if let [only] = list.as_slice() {
+            // With several the user has to say it: to load another one can take minutes, and
+            // the place of the one that is in use.
+            model.id.clone_from(&only.id);
+            model.context = only.context;
+        }
+        (!list.is_empty()).then_some(Ok(model))
+    };
+    let mut local = Local::default();
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = ports
+            .iter()
+            .map(|port| scope.spawn(move || look(*port)))
+            .collect();
+        for thread in threads {
+            match thread.join() {
+                Ok(Some(Ok(model))) => local.models.push(model),
+                Ok(Some(Err(server))) => local.locked.push(server),
+                _ => {}
+            }
+        }
+    });
+    local
+}
+
 /// Ask the server what it has. `None` if this is not wanted any more, the error is for the
 /// user.
 pub fn list(entry: &Model, is_over: impl Fn() -> bool) -> Option<Result<Vec<Listed>, String>> {
+    let server = entry.target.authority();
+    let (status, body) = match fetch_list(entry, is_over)? {
+        Ok(answer) => answer,
+        Err(why) => return Some(Err(why)),
+    };
+    if status != 200 {
+        let body = entry.hide_key(&String::from_utf8_lossy(&body));
+        let said = entry.hide_key(&chat::error_message(body.as_bytes()));
+        let why = format!("{server} does not list its models: status {status} {said}");
+        return Some(Err(why.trim_end().into()));
+    }
+    let Some(list) = read_list(&body) else {
+        return Some(Err(format!("{server} sent no list of models")));
+    };
+    Some(Ok(list))
+}
+
+/// The status and the body.
+type Fetched = Result<(u16, Vec<u8>), String>;
+
+fn fetch_list(entry: &Model, is_over: impl Fn() -> bool) -> Option<Fetched> {
     let start = Instant::now();
     let answer = http::get(&entry.target, "/models", entry.key.as_deref());
     let (mut status, mut body) = (0, Vec::new());
@@ -201,19 +275,9 @@ pub fn list(entry: &Model, is_over: impl Fn() -> bool) -> Option<Result<Vec<List
                     return Some(Err(format!("the list of models of {server} is too long")));
                 }
             }
-            Some(Ok(Piece::End)) => break,
+            Some(Ok(Piece::End)) => return Some(Ok((status, body))),
         }
     }
-    if status != 200 {
-        let body = entry.hide_key(&String::from_utf8_lossy(&body));
-        let said = entry.hide_key(&chat::error_message(body.as_bytes()));
-        let why = format!("{server} does not list its models: status {status} {said}");
-        return Some(Err(why.trim_end().into()));
-    }
-    let Some(list) = read_list(&body) else {
-        return Some(Err(format!("{server} sent no list of models")));
-    };
-    Some(Ok(list))
 }
 
 fn read_list(body: &[u8]) -> Option<Vec<Listed>> {
@@ -253,6 +317,54 @@ mod tests {
     fn names(models: &Models, chosen: usize) -> Vec<String> {
         let option = models.option(chosen);
         option.choices.into_iter().map(|c| c.value).collect()
+    }
+
+    /// Nothing listens, something else does, one wants a key, one has several models, one has
+    /// a single one.
+    #[test]
+    fn servers_on_this_machine() {
+        use std::io::{Read, Write};
+        let serve = |status: &'static str, body: &'static str| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = server.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for stream in server.incoming() {
+                    let mut stream = stream.unwrap();
+                    let _ = stream.read(&mut [0; 1024]);
+                    let length = body.len();
+                    let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {length}\r\n\r\n");
+                    let _ = stream.write_all((head + body).as_bytes());
+                }
+            });
+            port
+        };
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nothing = closed.local_addr().unwrap().port();
+        drop(closed);
+        let page = serve("200", "<html>");
+        let locked = serve("401", "{}");
+        let two = serve("200", r#"{"data": [{"id": "a"}, {"id": "b"}]}"#);
+        let one = serve("200", r#"{"data": [{"id": "c", "max_model_len": 7}]}"#);
+        // Takes connections and says nothing.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let quiet = silent.local_addr().unwrap().port();
+        let start = Instant::now();
+        let found = find_local(&[nothing, page, locked, quiet, two, one]);
+        assert!(start.elapsed() < LOCAL_TIME * 2);
+        assert_eq!(found.locked, [format!("127.0.0.1:{locked}")]);
+        let found: Vec<_> = found
+            .models
+            .iter()
+            .map(|m| (m.name.as_str(), m.id.as_str(), m.context))
+            .collect();
+        let names = [format!("local-{two}"), format!("local-{one}")];
+        assert_eq!(
+            found,
+            [
+                (names[0].as_str(), "", None),
+                (names[1].as_str(), "c", Some(7))
+            ]
+        );
     }
 
     #[test]

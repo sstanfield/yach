@@ -2,6 +2,7 @@
 
 pub mod chat;
 pub mod http;
+pub mod responses;
 
 use serde_json::{Map, Value};
 
@@ -9,6 +10,25 @@ use self::http::Target;
 
 /// How many helpers a model has at the same time, if nobody says something else.
 pub const PARALLEL: usize = 4;
+
+/// The form of requests and answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Api {
+    /// OpenAI chat completions, what most servers have.
+    #[default]
+    Chat,
+    /// OpenAI responses. Its newest models call tools only there.
+    Responses,
+}
+
+impl Api {
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Chat => "/chat/completions",
+            Self::Responses => "/responses",
+        }
+    }
+}
 
 /// A model on a server. Nothing in the code knows a model or a server by its name: what
 /// one needs is in these fields.
@@ -19,6 +39,7 @@ pub struct Model {
     /// The name of the entry that says how to reach the server.
     pub server: String,
     pub target: Target,
+    pub api: Api,
     /// The server's name for it. Empty as long as the user has to take one.
     pub id: String,
     pub key: Option<String>,
@@ -39,7 +60,7 @@ pub struct Model {
 }
 
 impl Model {
-    /// The url is the part before `/chat/completions`.
+    /// The url is the part before `/chat/completions` or `/responses`.
     pub fn new(name: &str, url: &str, id: &str, key: Option<String>) -> Result<Self, String> {
         // It becomes a line of a request.
         if key
@@ -54,6 +75,7 @@ impl Model {
             name: name.into(),
             server: name.into(),
             target: Target::parse(url)?,
+            api: Api::default(),
             id: id.into(),
             key,
             context: None,
@@ -74,6 +96,11 @@ impl Model {
             Some(key) if key.len() >= 4 => text.replace(key, "[the key]"),
             _ => text.into(),
         }
+    }
+
+    /// Where data belongs that only this server understands.
+    pub fn home(&self) -> String {
+        format!("{}{}", self.target.authority(), self.api.path())
     }
 
     /// Whether the user wrote it down, and not only its server.

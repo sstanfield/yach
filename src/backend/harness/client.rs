@@ -158,7 +158,7 @@ impl Client {
         self.next_message += 1;
         let answer = http::post(
             &model.target,
-            "/chat/completions",
+            model.api.path(),
             model.key.as_deref(),
             body.to_vec(),
         );

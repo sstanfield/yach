@@ -27,10 +27,9 @@ Options:
   -V, --version       Print the version, with the commit it was built from
 
 The configuration file is $XDG_CONFIG_HOME/yach/config.yaml, by default
-~/.config/yach/config.yaml, or config.json there. The agent \"yach\" needs a model
-on a server with an OpenAI chat API:
+~/.config/yach/config.yaml, or config.json there. Without \"models\" in it yach
+looks for a model server on this machine. All of it can be left out:
 
-  agent: yach
   model: local                  # the one to start with
   mode: ask                     # or plan, edit, auto
   models:
@@ -45,8 +44,8 @@ that, and \"sandboxes\" in the file can have programs of your own. All keys, wit
 examples: https://github.com/sstanfield/yach/blob/main/docs/CONFIG.md
 
 AGENT is another agent to use instead, a program that speaks the Agent Client
-Protocol on stdin and stdout. Without one, and without \"agent\" in the file, yach
-runs: goose acp
+Protocol on stdin and stdout, for example: yach -- opencode acp. With \"agent\" and
+\"agents\" in the file it is the one to start without this. goose is known there.
 
 Files: the history of prompts, a log, and the sessions and long output of the
 agent \"yach\" are in $XDG_STATE_HOME/yach, by default ~/.local/state/yach. Only

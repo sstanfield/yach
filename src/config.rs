@@ -13,7 +13,7 @@ use self::yaml::{Key, Kind, Node};
 
 mod yaml;
 
-/// The agent that yach knows without a configuration.
+/// Another agent that yach knows without a configuration.
 const GOOSE: (&str, &[&str]) = ("goose", &["goose", "acp"]);
 
 /// The name of the agent that is built in.
@@ -43,8 +43,10 @@ pub type Efforts = Vec<(String, Map<String, Value>)>;
 /// A model for the agent that is built in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
-    /// Of an OpenAI chat API, the part before `/chat/completions`.
+    /// Of an OpenAI chat API, the part before `/chat/completions` or `/responses`.
     pub url: String,
+    /// `responses` and not `chat`.
+    pub is_responses: bool,
     /// The server's name for it. Without one the user takes one from the server's list.
     pub model: Option<String>,
     pub key: Option<String>,
@@ -182,11 +184,11 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        let (name, command) = GOOSE;
+        let (goose, command) = GOOSE;
         let command = command.iter().map(|s| s.to_string()).collect();
         Self {
-            agent: name.into(),
-            agents: BTreeMap::from([(name.into(), command)]),
+            agent: OWN_AGENT.into(),
+            agents: BTreeMap::from([(goose.into(), command)]),
             models: BTreeMap::new(),
             model: None,
             helpers: BTreeMap::new(),
@@ -446,9 +448,9 @@ const KEYS: [&str; 18] = [
     "trusted",
     "write",
 ];
-const MODEL_KEYS: [&str; 10] = [
-    "context", "efforts", "images", "key", "key_env", "model", "parallel", "request", "thoughts",
-    "url",
+const MODEL_KEYS: [&str; 11] = [
+    "api", "context", "efforts", "images", "key", "key_env", "model", "parallel", "request",
+    "thoughts", "url",
 ];
 
 const TOOL_KEYS: [&str; 8] = [
@@ -485,6 +487,7 @@ fn parse_model(name: &Key, value: &Node) -> Result<Model, ConfigError> {
     let no_url = || error(name.line, format!("{:?} {example}", name.name));
     let mut model = Model {
         url: String::new(),
+        is_responses: false,
         model: None,
         key: None,
         key_env: None,
@@ -522,6 +525,13 @@ fn parse_model(name: &Key, value: &Node) -> Result<Model, ConfigError> {
                 let number = number.or_else(off).filter(|n| *n <= MAX_PARALLEL);
                 let what = "a number from 1 to 16, or off";
                 model.parallel = Some(number.ok_or_else(|| wrong(what))?);
+            }
+            "api" => {
+                model.is_responses = match value.text() {
+                    Some("responses") => true,
+                    Some("chat") => false,
+                    _ => return Err(wrong("chat or responses")),
+                };
             }
             "thoughts" => {
                 model.thoughts = value.bool().ok_or_else(|| wrong("true or false"))?;
@@ -909,6 +919,11 @@ pub fn config_file() -> Result<Option<PathBuf>, String> {
     dir_for("XDG_CONFIG_HOME", ".config").map_or(Ok(None), |dir| file_in(&dir))
 }
 
+/// Where the user can write one.
+pub fn config_path() -> Option<PathBuf> {
+    Some(dir_for("XDG_CONFIG_HOME", ".config")?.join(FILES[0]))
+}
+
 fn file_in(dir: &Path) -> Result<Option<PathBuf>, String> {
     first_of(dir, &FILES)
 }
@@ -992,12 +1007,13 @@ mod tests {
             "agent": "yach", "models": {
                 "b": { "url": "http://x/v1", "model": "q:low" },
                 "a": { "url": "https://y", "model": "z", "key_env": "K", "context": 1000,
-                       "request": { "stream_options": null }, "thoughts": false, "images": true, "parallel": 1 }
+                       "request": { "stream_options": null }, "thoughts": false, "images": true, "parallel": 1, "api": "responses" }
             }
         }"#;
         let config = Config::parse(text).unwrap();
         assert_eq!(config.model.as_deref(), Some("a"), "the first by name");
         let b = &config.models["b"];
+        assert!(!b.is_responses && config.models["a"].is_responses);
         assert!(b.thoughts && !b.images && b.key_env.is_none() && b.request.is_empty());
         assert_eq!(config.models["a"].request["stream_options"], Value::Null);
         // Without models it says so only when it is used.

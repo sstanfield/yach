@@ -4770,3 +4770,121 @@ fn thoughts_of_two_models() {
     assert!(messages(4).starts_with(&messages(3)));
     assert!(messages(5).starts_with(&messages(2)));
 }
+
+/// A server of Google in a form like theirs: a call without its signature is refused.
+#[test]
+fn signatures_go_back() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a.txt"), "word").unwrap();
+    let requests = AtomicUsize::new(0);
+    let server = ModelServer::start(move |request| {
+        let calls = request["messages"].as_array().unwrap().iter();
+        let firsts = calls.filter_map(|m| m["tool_calls"].as_array()?.first());
+        for call in firsts {
+            if call["extra_content"]["google"]["thought_signature"] != "S1" {
+                let why = r#"{"error": {"code": 400, "message": "missing a thought_signature"}}"#;
+                return vec![Say::Status(400, why)];
+            }
+        }
+        if requests.fetch_add(1, Ordering::Relaxed) > 0 {
+            return vec![Say::Text("end")];
+        }
+        let call = |index: u64, id: &str| {
+            let function = json!({"name": "read", "arguments": r#"{"path": "a.txt"}"#});
+            json!({"index": index, "id": id, "type": "function", "function": function})
+        };
+        let mut first = call(0, "a");
+        first["extra_content"] = json!({"google": {"thought_signature": "S1"}});
+        let event = json!({"choices": [{"delta": {"tool_calls": [first, call(1, "b")]},
+                           "finish_reason": "tool_calls"}]});
+        vec![Say::Raw(
+            format!("data: {event}\n\ndata: [DONE]\n\n").into_bytes(),
+        )]
+    });
+    goes_on_after_a_restart(&project, &server.settings(), &server);
+    let last = messages(server.bodies().last().unwrap());
+    let answer = last.iter().find(|m| m.get("tool_calls").is_some()).unwrap();
+    assert!(answer["tool_calls"][1].get("extra_content").is_none());
+}
+
+/// A turn with a call, and one more after the session was loaded again.
+fn goes_on_after_a_restart(project: &Project, settings: &Settings, server: &ModelServer) {
+    let settings = || {
+        let mut new = server.settings();
+        new.models.clone_from(&settings.models);
+        new.sessions = Some(project.0.join("sessions"));
+        new
+    };
+    let mut agent = project.agent(settings());
+    for _ in 0..2 {
+        assert_eq!(work(&mut agent, "allow").1, StopReason::Done);
+    }
+    let id = agent.session.clone();
+    drop(agent);
+    let mut agent = project.agent(settings());
+    load(&mut agent, &id, project.cwd());
+    agent.session = id;
+    assert_eq!(work(&mut agent, "allow").1, StopReason::Done);
+    assert_eq!(server.bodies().len(), 4);
+}
+
+/// The Responses API of OpenAI: its items come back as they were, with the results after them.
+#[test]
+fn the_other_api_of_openai() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a.txt"), "word").unwrap();
+    let thought = json!({"type": "reasoning", "id": "r1", "summary": [], "encrypted_content": "E"});
+    let call = json!({"type": "function_call", "id": "f1", "call_id": "c1", "name": "read",
+                      "arguments": "{ \"path\": \"a.txt\" }", "status": "completed"});
+    let own = [thought, call];
+    let items = own.clone();
+    let server = ModelServer::start(move |request| {
+        let input = request["input"].as_array().unwrap();
+        let is_new = !input.iter().any(|item| item["type"] == "function_call");
+        let output = match is_new {
+            true => items.to_vec(),
+            false => vec![json!({"type": "message", "role": "assistant", "id": "m1",
+                                 "content": [{"type": "output_text", "text": "end"}]})],
+        };
+        let mut events = String::new();
+        for item in &output {
+            let event = json!({"type": "response.output_item.done", "item": item});
+            events.push_str(&format!(
+                "event: response.output_item.done\ndata: {event}\n\n"
+            ));
+        }
+        let event = json!({"type": "response.completed", "response": {"object": "response",
+            "error": null, "output": output, "usage": {"input_tokens": 90, "output_tokens": 9}}});
+        events.push_str(&format!("event: response.completed\ndata: {event}\n\n"));
+        vec![Say::Raw(events.into_bytes())]
+    });
+    let mut settings = server.settings();
+    settings.models[0].api = yach::backend::harness::model::Api::Responses;
+    goes_on_after_a_restart(&project, &settings, &server);
+    assert!(
+        server
+            .heads()
+            .iter()
+            .all(|head| head.starts_with("POST /v1/responses "))
+    );
+    let bodies: Vec<Value> = server
+        .bodies()
+        .iter()
+        .map(|b| serde_json::from_str(b).unwrap())
+        .collect();
+    let input = |at: usize| bodies[at]["input"].as_array().unwrap().clone();
+    let second = input(1);
+    assert_eq!(second[1..3], own);
+    assert_eq!(second[3]["call_id"], "c1");
+    assert!(
+        second[3]["output"].as_str().unwrap().contains("word"),
+        "{second:?}"
+    );
+    // H11, also after the restart: only something new at the end.
+    for at in 1..4 {
+        let (before, now) = (input(at - 1), input(at));
+        assert_eq!(now[..before.len()], before);
+        assert_eq!(bodies[at]["instructions"], bodies[0]["instructions"]);
+        assert_eq!(bodies[at]["tools"], bodies[0]["tools"]);
+    }
+}

@@ -14,7 +14,7 @@ mod context;
 mod image;
 pub mod mcp;
 pub mod model;
-mod models;
+pub mod models;
 mod permission;
 mod places;
 mod repair;
@@ -73,6 +73,8 @@ pub type FindBrought = Box<dyn Fn(&Path) -> Brought + Send + Sync>;
 pub struct Settings {
     /// The first one is used until the user takes another. Never empty.
     pub models: Vec<Model>,
+    /// For the user, at the start.
+    pub warnings: Vec<String>,
     /// What a session starts with, and how much the model thinks then.
     pub mode: Mode,
     pub effort: Option<String>,
@@ -124,6 +126,7 @@ impl Settings {
     pub fn new(models: Vec<Model>) -> Self {
         Self {
             models,
+            warnings: Vec::new(),
             mode: Mode::default(),
             effort: None,
             outputs: None,
@@ -384,7 +387,12 @@ impl HarnessBackend {
             pause,
             answer_time,
             tap,
+            warnings,
         } = settings;
+        // This is not a screen: the thread below delivers them, after `Ready`.
+        for text in warnings {
+            let _ = events.send(AgentEvent::Warning(text));
+        }
         let keeps_sessions = journals.is_some();
         let temp = match own_directory(&temp) {
             Ok(dir) => Some(dir),
@@ -393,7 +401,6 @@ impl HarnessBackend {
                     "the agent has no directory for temporary files, cannot make one in {}: {err}",
                     temp.display()
                 );
-                // This is not a screen: the thread below delivers it, after `Ready`.
                 let _ = events.send(AgentEvent::Warning(text));
                 None
             }

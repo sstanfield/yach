@@ -9,7 +9,7 @@ use std::time::Duration;
 use yach::app;
 use yach::backend::acp::AcpBackend;
 use yach::backend::harness::{
-    Brought, HarnessBackend, HelperEntry, Mode, Settings, ToolEntry, mcp, model, sandbox,
+    Brought, HarnessBackend, HelperEntry, Mode, Settings, ToolEntry, mcp, model, models, sandbox,
 };
 use yach::backend::{Backend, Tap, Way};
 use yach::cli::{self, Action, Agent};
@@ -125,6 +125,9 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
         let id = model.model.as_deref().unwrap_or_default();
         let mut made = model::Model::new(name, &model.url, id, key)?;
         made.context = model.context;
+        if model.is_responses {
+            made.api = model::Api::Responses;
+        }
         made.request = model.request.clone();
         made.efforts = match &model.efforts {
             Some(efforts) => efforts.clone(),
@@ -143,14 +146,24 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
             models.push(made);
         }
     }
-    if models.is_empty() {
-        return Err(
-            "the agent \"yach\" needs an entry in \"models\" in the configuration \
-                    file, yach --help has an example"
-                .into(),
-        );
+    let mut warnings = Vec::new();
+    if config.models.is_empty() {
+        let found = models::find_local(&models::LOCAL_PORTS);
+        if found.models.is_empty() {
+            return Err(no_model(&found.locked));
+        }
+        for mut model in found.models {
+            model.efforts = EFFORTS.map(config::effort).into();
+            models.push(model);
+        }
+        let servers: Vec<_> = models.iter().map(|m| m.target.authority()).collect();
+        warnings.push(format!(
+            "no models in the configuration, so this uses what runs on this machine: {}",
+            servers.join(", ")
+        ));
     }
     let mut settings = Settings::new(models);
+    settings.warnings = warnings;
     let mode = config.mode.as_deref().map(Mode::from_value);
     settings.mode = mode.flatten().unwrap_or_default();
     settings.effort.clone_from(&config.effort);
@@ -199,6 +212,35 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
     settings.auto_time = config.auto_minutes.map(minutes);
     settings.tap = tap;
     Ok(settings)
+}
+
+/// There is nothing in the configuration, and nothing was found.
+fn no_model(locked: &[String]) -> String {
+    let (what, todo, url, key) = match locked.first() {
+        Some(server) => (
+            format!("the model server at {server} wants a key"),
+            "Write it",
+            format!("http://{server}/v1"),
+            "\n      key: THE-KEY",
+        ),
+        None => {
+            let ports = models::LOCAL_PORTS.map(|port| port.to_string()).join(", ");
+            (
+                format!("no model server answers on this machine (127.0.0.1, ports {ports})"),
+                "Start one, or write the one to use",
+                "http://127.0.0.1:8000/v1".into(),
+                "",
+            )
+        }
+    };
+    let file = config::config_path().map_or("the configuration file".into(), |path| {
+        path.display().to_string()
+    });
+    format!(
+        "{what}.\n{todo} into {file}:\n\n  models:\n    local:\n      \
+         url: {url}{key}\n\nMore, also for cloud providers: \
+         https://github.com/sstanfield/yach#connect-a-model\nFor another agent: yach --agent goose"
+    )
 }
 
 fn tool_entry((name, tool): (&String, &config::Tool)) -> ToolEntry {

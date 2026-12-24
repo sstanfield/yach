@@ -29,6 +29,7 @@ models:
   # A certain model, with everything that can be said about it.
   cloud:
     url: https://api.example.com/v1
+    api: chat             # or responses, for OpenAI
     model: some-model
     key_env: EXAMPLE_KEY  # the variable with the key
     context: 262144       # tokens

@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::model::Model;
 use super::model::chat::THOUGHTS;
-use super::session::{Call, Entry};
+use super::model::{Api, Model, responses};
+use super::session::{Call, Entry, Extra};
 use super::tools::{Place, files};
 use super::{places, skills};
 
@@ -31,6 +31,9 @@ pub struct User {
     /// A file with instructions. It does not have to be there.
     pub file: Option<PathBuf>,
 }
+
+/// The field of a message with what only its server understands.
+const EXTRA: &str = "extra";
 
 /// The result of a call for a conversation on the side, until it has one.
 const RUNNING: &str = "[yach: this has not ended yet.]";
@@ -177,11 +180,12 @@ impl Context {
                 field,
                 calls,
                 used,
+                extra,
                 ..
             } => {
                 self.close();
                 let thoughts = field.as_ref().filter(|_| keep_thoughts).zip(Some(thoughts));
-                self.answer(text, thoughts, calls);
+                self.answer(text, thoughts, calls, extra.as_ref());
                 // Some servers may leave out what they had read before.
                 let least = ((self.fixed + self.bytes) / MOST_PER_TOKEN) as u64;
                 let used = used.filter(|used| *used >= least);
@@ -520,7 +524,13 @@ impl Context {
         new
     }
 
-    fn answer(&mut self, text: &str, thoughts: Option<(&String, &String)>, calls: &[Call]) {
+    fn answer(
+        &mut self,
+        text: &str,
+        thoughts: Option<(&String, &String)>,
+        calls: &[Call],
+        extra: Option<&Extra>,
+    ) {
         if text.is_empty() && calls.is_empty() {
             return;
         }
@@ -543,6 +553,10 @@ impl Context {
             self.open = calls.iter().map(|call| call.id.clone()).collect();
             self.ids.extend(self.open.iter().cloned());
         }
+        if let Some(extra) = extra {
+            // Not for the server like this, `body` puts it where it belongs.
+            message[EXTRA] = json!({"home": extra.home, "items": extra.items});
+        }
         self.push(message);
     }
 
@@ -553,6 +567,9 @@ impl Context {
 
     fn body(&self, model: &Model) -> Value {
         let mut messages = vec![json!({"role": "system", "content": self.system})];
+        let home = model.home();
+        // For each message.
+        let mut items = vec![None];
         // It may be another one than before, which knows no images or no thoughts.
         messages.extend(self.messages.iter().map(|message| {
             let mut message = match model.images {
@@ -565,6 +582,22 @@ impl Context {
             {
                 fields.retain(|name, _| !THOUGHTS.contains(&name.as_str()));
             }
+            let extra = message.as_object_mut().and_then(|m| m.remove(EXTRA));
+            let extra = extra.filter(|extra| extra["home"] == home.as_str());
+            let extra = extra.and_then(|extra| extra["items"].as_array().cloned());
+            if model.api == Api::Chat
+                && let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut)
+            {
+                for (call, extra) in calls.iter_mut().zip(extra.iter().flatten()) {
+                    if !extra.is_null() {
+                        call["extra_content"] = extra.clone();
+                    }
+                }
+            }
+            items.push(extra.map(|mut items: Vec<Value>| {
+                items.retain(|item| model.thoughts || item["type"] != "reasoning");
+                items
+            }));
             message
         }));
         let mut body = json!({
@@ -574,6 +607,11 @@ impl Context {
             "stream": true,
             "stream_options": {"include_usage": true},
         });
+        if model.api == Api::Responses
+            && let Value::Object(chat) = body
+        {
+            body = responses::body(chat, items);
+        }
         if let Some(body) = body.as_object_mut() {
             for (name, value) in &model.request {
                 if value.is_null() {
@@ -581,6 +619,9 @@ impl Context {
                 } else {
                     body.insert(name.clone(), value.clone());
                 }
+            }
+            if model.api == Api::Responses {
+                responses::with_effort(body);
             }
         }
         body
@@ -866,6 +907,7 @@ mod tests {
             calls: calls.iter().map(call).collect(),
             model: String::new(),
             used: None,
+            extra: None,
         }
     }
 
@@ -1301,5 +1343,136 @@ mod tests {
     fn instructions_and_tools_are_short() {
         let size = INSTRUCTIONS.len() + Tools::new(true, &[], &[]).declared().to_string().len();
         assert!(size / 4 <= 1500, "{} tokens", size / 4);
+    }
+
+    /// What a server wants back goes to that server, in its place, and to nobody else.
+    #[test]
+    fn data_of_a_server_goes_home() {
+        let mut google = model();
+        google.api = Api::Chat;
+        let mut context = Context::new("system".into(), json!([]));
+        context.add(&prompt("go"), true);
+        let mut entry = answer("", &["a", "b"]);
+        if let Entry::Answer { extra, .. } = &mut entry {
+            let signature = json!({"google": {"thought_signature": "S"}});
+            let items = vec![signature];
+            *extra = Some(Extra {
+                home: google.home(),
+                items,
+            });
+        }
+        context.add(&entry, true);
+        let calls = |model: &Model| {
+            let body: Value = serde_json::from_slice(&context.request(model)).unwrap();
+            assert!(!body.to_string().contains("\"home\""), "{body}");
+            body["messages"][2]["tool_calls"].clone()
+        };
+        let sent = calls(&google);
+        assert_eq!(sent[0]["extra_content"]["google"]["thought_signature"], "S");
+        assert!(sent[1].get("extra_content").is_none());
+        let other = Model::new("o", "http://other/v1", "id", None).unwrap();
+        assert!(calls(&other)[0].get("extra_content").is_none());
+    }
+
+    #[test]
+    fn a_request_of_the_other_api() {
+        let mut model = model();
+        model.api = Api::Responses;
+        model.images = true;
+        model
+            .request
+            .insert("reasoning_effort".into(), "high".into());
+        model
+            .request
+            .insert("reasoning".into(), json!({"summary": "auto"}));
+        let function = json!({"name": "read", "description": "d", "parameters": {}});
+        let tools = json!([{"type": "function", "function": function}]);
+        let mut context = Context::new("system".into(), tools);
+        context.add(&prompt("go"), true);
+        context.add(&answer("first", &["a"]), true);
+        context.add(&result("a"), true);
+        let own = vec![
+            json!({"type": "reasoning", "id": "r", "summary": [], "encrypted_content": "E"}),
+            json!({"type": "reasoning", "id": "useless", "summary": []}),
+            json!({"type": "message", "id": "m", "role": "assistant", "phase": "commentary",
+                   "content": [{"type": "output_text", "text": "second"}]}),
+            json!({"type": "function_call", "id": "f", "call_id": "its own", "name": "read",
+                   "arguments": "{ }"}),
+        ];
+        let mut entry = answer("second", &["b"]);
+        if let Entry::Answer { extra, .. } = &mut entry {
+            *extra = Some(Extra {
+                home: model.home(),
+                items: own.clone(),
+            });
+        }
+        context.add(&entry, true);
+        context.add(&result("b"), true);
+        let image = Image {
+            name: "x.png".into(),
+            mime: "image/png".into(),
+            data: "AA==".into(),
+        };
+        context.add(&Entry::Image(image), true);
+        let body =
+            |model: &Model| -> Value { serde_json::from_slice(&context.request(model)).unwrap() };
+        let sent = body(&model);
+        assert_eq!(sent["instructions"], "system");
+        assert_eq!(
+            sent["reasoning"],
+            json!({"effort": "high", "summary": "auto"})
+        );
+        assert_eq!(
+            (&sent["store"], &sent["stream"]),
+            (&json!(false), &json!(true))
+        );
+        for name in ["messages", "stream_options", "reasoning_effort"] {
+            assert!(sent.get(name).is_none(), "{name}");
+        }
+        let tool = json!({"type": "function", "name": "read", "description": "d",
+                          "parameters": {}, "strict": false});
+        assert_eq!(sent["tools"], json!([tool]));
+        let mut call = own[3].clone();
+        call["call_id"] = "b".into();
+        let input = sent["input"].as_array().unwrap();
+        assert_eq!(
+            input[0],
+            json!({"type": "message", "role": "user", "content": "go"})
+        );
+        assert_eq!(
+            input[1],
+            json!({"type": "message", "role": "assistant", "content": "first"})
+        );
+        assert_eq!(
+            input[2],
+            json!({"type": "function_call", "call_id": "a", "name": "read",
+                                    "arguments": "{}"})
+        );
+        assert_eq!(input[3]["type"], "function_call_output");
+        assert_eq!(input[3]["call_id"], "a");
+        assert_eq!(input[4..7], [own[0].clone(), own[2].clone(), call]);
+        assert_eq!(input[7]["call_id"], "b");
+        assert_eq!(
+            input[8]["content"][1],
+            json!({"type": "input_image", "image_url": "data:image/png;base64,AA=="})
+        );
+        assert_eq!(input.len(), 9);
+
+        // Another server gets what everybody understands, and with "thoughts: false" none go back.
+        let mut other = model.clone();
+        other.target = Model::new("o", "http://other/v1", "x", None)
+            .unwrap()
+            .target;
+        let sent = body(&other).to_string();
+        assert!(
+            !sent.contains("encrypted") && sent.contains("second"),
+            "{sent}"
+        );
+        model.thoughts = false;
+        let sent = body(&model).to_string();
+        assert!(
+            !sent.contains("encrypted") && sent.contains("commentary"),
+            "{sent}"
+        );
     }
 }

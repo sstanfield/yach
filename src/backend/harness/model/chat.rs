@@ -50,13 +50,17 @@ pub struct Reply {
     /// Why it ended, in the words of the server.
     pub finish: Option<String>,
     pub count: Option<Count>,
+    /// What the server wants back as it is, and nobody else understands: for each call its
+    /// `extra_content`, or all items of the Responses API.
+    pub extra: Vec<Value>,
 }
 
 impl Reply {
     /// The limit of tokens was reached.
     pub fn is_cut(&self) -> bool {
-        // The last two are from Mistral and Anthropic, through servers that pass them on.
-        let words = ["length", "model_length", "max_tokens"];
+        // The next two are from Mistral and Anthropic, through servers that pass them on, and
+        // the last one is from the Responses API.
+        let words = ["length", "model_length", "max_tokens", "max_output_tokens"];
         self.finish
             .as_deref()
             .is_some_and(|why| words.contains(&why))
@@ -94,7 +98,7 @@ pub struct Parser {
     start: usize,
     searched: usize,
     size: usize,
-    reply: Reply,
+    pub(super) reply: Reply,
     /// What the server calls each of the calls.
     indexes: Vec<Option<u64>>,
     place: Place,
@@ -103,7 +107,9 @@ pub struct Parser {
     /// Whether an event came. If not it is one JSON text, not a stream.
     is_stream: bool,
     /// The server said that it is done.
-    is_done: bool,
+    pub(super) is_done: bool,
+    /// Text of the item came that is sent now, see `responses.rs`.
+    pub(super) has_text: bool,
     tap: Option<Tap>,
 }
 
@@ -188,6 +194,9 @@ impl Parser {
     }
 
     fn event(&mut self, event: &Value, deltas: &mut Vec<Delta>) -> Result<(), Fault> {
+        if let Some(done) = self.responses_event(event, deltas) {
+            return done;
+        }
         if let Some(error) = error_text(event) {
             return Err(Fault::Server(error, error_status(event)));
         }
@@ -249,7 +258,7 @@ impl Parser {
     }
 
     /// Text, which can start with thoughts.
-    fn content(&mut self, text: &str, deltas: &mut Vec<Delta>) {
+    pub(super) fn content(&mut self, text: &str, deltas: &mut Vec<Delta>) {
         self.held.push_str(text);
         loop {
             match self.place {
@@ -302,7 +311,18 @@ impl Parser {
         let name = text(function.and_then(|f| f.get("name")));
         let arguments = text(function.and_then(|f| f.get("arguments")));
         let index = piece.get("index").and_then(Value::as_u64);
-        match self.call_of(index, &id, &name, &arguments) {
+        // Google has a signature here, and refuses the call later without it.
+        let extra = piece.get("extra_content").filter(|e| !e.is_null()).cloned();
+        let at = self.call_of(index, &id, &name, &arguments);
+        let place = at.unwrap_or(self.reply.calls.len());
+        if let Some(extra) = extra {
+            let list = &mut self.reply.extra;
+            list.resize(list.len().max(place + 1), Value::Null);
+            if let Some(old) = list.get_mut(place) {
+                *old = extra;
+            }
+        }
+        match at.and_then(|at| self.reply.calls.get_mut(at)) {
             Some(call) => {
                 if call.id.is_empty() {
                     call.id = id;
@@ -332,7 +352,7 @@ impl Parser {
         id: &str,
         name: &str,
         arguments: &str,
-    ) -> Option<&mut RawCall> {
+    ) -> Option<usize> {
         let same_index =
             |other: &Option<u64>| index.is_none() || other.is_none() || *other == index;
         let last = |is_it: &dyn Fn(&RawCall) -> bool| {
@@ -353,16 +373,16 @@ impl Parser {
                 last(&|call| call.id == id || (call.id.is_empty() && index.is_some()))
             }
         }?;
-        let call = self.reply.calls.get_mut(at)?;
+        let call = self.reply.calls.get(at)?;
         if !id.is_empty() && index.is_some() {
-            return Some(call);
+            return Some(at);
         }
         // A name after the arguments is that of another call.
         let is_whole = || serde_json::from_str::<Value>(&call.arguments).is_ok();
         let is_next = !name.is_empty()
             && !call.arguments.is_empty()
             && (call.name != name || (!arguments.is_empty() && is_whole()));
-        (!is_next).then_some(call)
+        (!is_next).then_some(at)
     }
 
     /// The end of the answer came.
@@ -385,7 +405,7 @@ impl Parser {
                 tap(Way::FromAgent, &rest);
             }
             self.event(&whole, &mut deltas)?;
-            if whole.pointer("/choices/0").is_none() {
+            if whole.pointer("/choices/0").is_none() && !self.is_done {
                 // An error in a form of its own. Not cut, that could be in the middle of a key.
                 let status = error_status(&json!({ "error": whole }));
                 return Err(Fault::Server(message(&rest), status));
@@ -407,7 +427,12 @@ impl Parser {
 }
 
 /// Add to a text, without space at its start.
-fn add(all: &mut String, text: &str, delta: fn(String) -> Delta, deltas: &mut Vec<Delta>) {
+pub(super) fn add(
+    all: &mut String,
+    text: &str,
+    delta: fn(String) -> Delta,
+    deltas: &mut Vec<Delta>,
+) {
     let text = if all.is_empty() {
         text.trim_start()
     } else {
@@ -439,13 +464,15 @@ fn text_of_parts(value: Option<&Value>, out: &mut String) {
 
 /// The error in an event. Some servers have it in the place of the whole event.
 fn error_in(value: &Value) -> Option<&Value> {
+    // Google sends a list with one.
+    let value = value.get(0).unwrap_or(value);
     let is_error = || value.get("object").and_then(Value::as_str) == Some("error");
     let error = value.get("error").filter(|error| !error.is_null());
     error.or_else(|| is_error().then_some(value))
 }
 
 /// What a server says is wrong. There are many forms.
-fn error_text(value: &Value) -> Option<String> {
+pub(super) fn error_text(value: &Value) -> Option<String> {
     let error = error_in(value)?;
     let text = error.get("message").unwrap_or(error);
     Some(
@@ -969,5 +996,52 @@ mod tests {
         let line = format!("data: {{\"a\": \"{}\"}}\n", "x".repeat(1024 * 1024));
         let fault = (0..100).find_map(|_| parser.feed(line.as_bytes()).err());
         assert!(matches!(fault, Some(Fault::Useless(_))), "{fault:?}");
+    }
+
+    /// Google's signatures, with the first of several calls, whenever they come.
+    #[test]
+    fn what_goes_back_with_a_call() {
+        let signature = json!({"google": {"thought_signature": "S"}});
+        let call = |index: u64, id: &str, extra: Value| {
+            let function = json!({"name": "read", "arguments": "{}"});
+            json!({"index": index, "id": id, "function": function, "extra_content": extra})
+        };
+        let late = json!({"index": 1, "extra_content": signature});
+        for (calls, expected) in [
+            (
+                vec![call(0, "a", signature.clone()), call(0, "b", Value::Null)],
+                vec![signature.clone()],
+            ),
+            (
+                vec![call(0, "a", Value::Null), call(1, "b", Value::Null), late],
+                vec![Value::Null, signature.clone()],
+            ),
+            (vec![call(0, "a", Value::Null)], vec![]),
+        ] {
+            let mut parser = Parser::new(None);
+            for call in calls {
+                let event = json!({"choices": [{"delta": {"tool_calls": [call]}}]});
+                parser
+                    .feed(format!("data: {event}\n\n").as_bytes())
+                    .unwrap();
+            }
+            parser.feed(b"data: [DONE]\n\n").unwrap();
+            let (reply, _) = parser.finish().unwrap();
+            assert_eq!(reply.extra, expected);
+            assert!(reply.calls.iter().all(|call| call.arguments == "{}"));
+        }
+    }
+
+    #[test]
+    fn an_error_in_a_list() {
+        let body = json!([{"error": {"code": 400, "message": "a valid API key", "status": "X"}}]);
+        assert_eq!(
+            error_message(body.to_string().as_bytes()),
+            "a valid API key"
+        );
+        let mut parser = Parser::new(None);
+        let fault = parser.feed(format!("data: {body}\n\n").as_bytes());
+        let expected = Fault::Server("a valid API key".into(), Some(400));
+        assert_eq!(fault, Err(expected));
     }
 }

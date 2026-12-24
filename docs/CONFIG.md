@@ -5,7 +5,8 @@ yach reads one file when it starts:
 - `~/.config/yach/config.yaml`, or `config.yml` or `config.json` in the same directory;
 - in `$XDG_CONFIG_HOME/yach` if that variable is set.
 
-There can be only one of them. No file is fine too: then yach runs `goose acp`. Every key can be
+There can be only one of them. No file is fine too: then yach
+looks for a model server on this machine, see below. Every key can be
 left out. A change is used at the next start, and `/restart` does not read the file again.
 
 [config.yaml](config.yaml) is an example with every key.
@@ -15,12 +16,16 @@ left out. A change is used at the next start, and `/restart` does not read the f
 A server on this machine. yach asks the server which models it has:
 
 ```yaml
-agent: yach
 models:
   local:
     url: http://127.0.0.1:8000/v1
     key: "1234"
 ```
+
+**Without `models`** yach asks at 127.0.0.1 on the ports 8000 (oMLX, vLLM), 8080 and 9931 (llama.cpp),
+1234 (LM Studio) and 11434 (Ollama), and says at the start what it uses. Each server becomes an entry
+`local-PORT`, the first of them in this order is used. One that wants a key has to be in the file. As
+soon as there is anything in `models`, yach does not look.
 
 If the server has one model, that is used. If it has several, take one with `/model`. To start
 with it the next time:
@@ -43,7 +48,7 @@ agents:
 
 | Key | Value | Without it |
 |---|---|---|
-| `agent` | The agent to start: `yach`, or a name in `agents` | `goose` |
+| `agent` | The agent to start: `yach`, or a name in `agents` | `yach` |
 | `agents` | Names, each with a list: a program and its arguments | `goose: [goose, acp]`, which is always there |
 | `editor` | `emacs` or `vi`, the keys for writing prompts | `emacs` |
 | `thinking` | `true` or `false`, whether thoughts are shown. `/thinking` changes it. | `true` |
@@ -55,7 +60,7 @@ and yach does not change it.
 
 | Key | Value | Without it |
 |---|---|---|
-| `models` | Names, each with a model or a server, see below | The agent `yach` cannot start |
+| `models` | Names, each with a model or a server, see below | yach looks for servers on this machine |
 | `model` | The one to start with: a name in `models`, or `NAME/MODEL` for any model of that server | The first name in the alphabet |
 | `mode` | `plan`, `ask`, `edit` or `auto`, what may happen without a question | `ask` |
 | `effort` | How much the model thinks, one of its `efforts` | `default` |
@@ -183,7 +188,8 @@ description: How to make a release of this project. Use it for a new version.
 
 | Key | Value | Without it |
 |---|---|---|
-| `url` | The address of an OpenAI chat API, the part before `/chat/completions` | It has to be there |
+| `url` | The address of an OpenAI chat API, the part before `/chat/completions` or `/responses` | It has to be there |
+| `api` | `chat` for OpenAI chat completions, or `responses` for the Responses API of OpenAI, see below | `chat` |
 | `model` | The server's name for the model | You choose from the list of the server |
 | `key` | The key for the server, if it needs one | None is sent |
 | `key_env` | The environment variable with the key. Only one of `key` and `key_env` can be there. | |
@@ -207,6 +213,18 @@ write it down. Ollama cuts off the start of a conversation without an error.
 hides that variable from the commands of the agent. If it is not set, yach does not start with a model or a
 helper that needs it, and leaves others with it out of `/model`. It cannot hide the file from them, they may
 read what you may read. If the file has a key: `chmod 600 ~/.config/yach/config.yaml`.
+
+**`api: responses`** is for OpenAI itself: its newest models call tools only there. yach keeps the
+conversation and has nothing stored at OpenAI. The thoughts of the model go back to it encrypted, unless
+`thoughts` is `false`. To see a summary of them, add `request: {reasoning: {summary: auto}}`; OpenAI may
+want your organization to be verified for that.
+
+**Google Gemini** works with `chat`. Its signatures for calls go back with them. If you change to a
+Gemini model while another one is in the middle of its work, Google can refuse the next request, since
+the calls of the other one have none. Send a prompt again then.
+
+Both are made from the documentation. Nobody has tried them with the real servers yet; the Responses
+API was tried with that of oMLX.
 
 ### Helpers
 
