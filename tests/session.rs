@@ -442,6 +442,19 @@ fn a_question_while_choosing() {
     t.wait_for("stop it first");
     t.keys(&["C-c"]);
     t.wait_for("idle");
+
+    t.prompt("ask soon");
+    t.wait_for("tick");
+    t.prompt("/mode");
+    t.wait_for("Never ask");
+    let screen = t.wait_for("Allow this?");
+    assert!(!screen.contains("Never ask"), "{screen}");
+    // Keys that come at once are no answer.
+    std::thread::sleep(Duration::from_millis(700));
+    t.keys(&["1"]);
+    t.wait("the list again", |s| {
+        s.contains("answer: yes") && s.contains("Never ask")
+    });
 }
 
 /// A click on the status line cannot put a list behind a question, where it would

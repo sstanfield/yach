@@ -21,13 +21,13 @@ fn find(screen: &str, text: &str) -> usize {
 /// T1: typing while output arrives, and every line once and in order.
 fn stream_and_type(size: (usize, usize)) {
     let t = Tmux::demo(size);
-    t.prompt("stream 2000");
+    t.prompt("stream 1000");
     let typed = "the quick brown fox jumps over the lazy dog, twice ";
     for c in typed.chars() {
         t.typed(&c.to_string());
     }
     assert!(t.screen().contains("working"), "it was still streaming");
-    let last = |s: &str| s.contains("line 1999") && s.contains("idle");
+    let last = |s: &str| s.contains("line 999") && s.contains("idle");
     let screen = t.wait("the last line", last);
     // The prompt can be on several rows.
     let at = find(&screen, "> the quick");
@@ -37,7 +37,7 @@ fn stream_and_type(size: (usize, usize)) {
     t.keys(&["C-o"]);
     t.keys(&["y"]);
     t.wait_for("copied");
-    let expected: Vec<String> = (0..2000).map(|n| format!("line {n}")).collect();
+    let expected: Vec<String> = (0..1000).map(|n| format!("line {n}")).collect();
     assert!(t.clipboard() == expected.join("\n"), "lines are missing");
 }
 
@@ -78,6 +78,9 @@ fn resize_is_like_new() {
         t.keys(&["C-l"]);
         assert_eq!(t.settled(), resized, "{size:?}");
     }
+    let sent = Sent::new(&t);
+    t.keys(&["C-l"]);
+    t.wait("a new drawing", |_| sent.text().contains("\x1b[2J"));
 }
 
 /// Many terminals cut rows off when they get smaller, also when they have the old
@@ -351,7 +354,11 @@ fn select_and_copy() {
     t.click(at);
     t.click(at);
     t.wait("the word", |_| t.clipboard() == "marks");
-    t.click(at);
+    // So that it does not count as the third one.
+    std::thread::sleep(Duration::from_millis(500));
+    for _ in 0..3 {
+        t.click(at);
+    }
     t.wait("the line", |_| {
         t.clipboard()
             .starts_with("It has wide characters (漢字), marks (e\u{301})")

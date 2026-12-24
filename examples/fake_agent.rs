@@ -63,7 +63,11 @@ fn prompt(text: &str, input: &Receiver<Value>) -> Value {
                 "status": "completed"}),
             );
         }
-        "ask" => {
+        "ask" | "ask soon" => {
+            if text == "ask soon" {
+                say("tick ");
+                thread::sleep(Duration::from_secs(2));
+            }
             let options = json!([
                 {"optionId": "yes", "name": "Yes", "kind": "allow_once"},
                 {"optionId": "no", "name": "No", "kind": "reject_once"}

@@ -154,7 +154,7 @@ fn both_protocols() {
             call("fail", ""),
             call("again", ""),
             call("ask", ""),
-            call("env", "YACH_TEST_KEY"),
+            call("env", "HOME"),
             call("env", "MCP_LOG"),
             call("big", ""),
             Say::call("mcp__s__echo", "{}"),
@@ -162,7 +162,8 @@ fn both_protocols() {
         ]]);
         let mut settings = server.settings();
         settings.servers = vec![project.entry(mode)];
-        settings.hidden = vec!["YACH_TEST_KEY".into()];
+        // One that is always there.
+        settings.hidden = vec!["HOME".into()];
         settings.outputs = Some(project.0.join("outputs"));
         let mut agent = project.agent(settings);
         set(&mut agent, "mode", "auto");

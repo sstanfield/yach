@@ -178,7 +178,8 @@ Rules:
 - **What is wrong with an `edit`** tells something about the text of the file. For a file outside of
   the project, a `.env` or one in `.agents` the model learns it only after a yes.
 - **Temporary files:** yach makes one directory when it starts, `yach-<pid>-<n>` in the
-  directory of the system for them, with mode 0700. In there nothing asks, in any mode. Commands
+  directory of the system for them, with mode 0700. In there nothing asks, in any mode, except for
+  `.env` and `.agents`. Commands
   have it as `TMPDIR`, and all tools with a path understand `$TMPDIR/name` too. So the
   instructions need no path: it is another one after `--resume`, and the server would have to
   read the whole session again (H11). The rest of `/tmp` is outside as everything else. yach removes the directory at
@@ -782,7 +783,7 @@ read" cannot be promised, and nothing needs it. Open:
 | H6 | `edit` changes nothing but the places it names: line ends, BOM, mode and the last newline stay. | random test against a simple reference |
 | H7 | A file that changed after it was read is not overwritten. | test |
 | H8 | Any bytes from the model or a tool give an error for the model or the user, never a panic or endless memory. | random bytes at the stream, the arguments and the output |
-| H9 | A result is at most 50 KiB in the context, and a short note. All output of a command or an MCP tool is in a file, up to 256 MiB. | test with 100 MB of output |
+| H9 | A result is at most 50 KiB in the context, and a short note. All output of a command or an MCP tool is in a file, up to 256 MiB, of an MCP tool up to 16 MiB. | test with 100 MB of output |
 | H10 | The key of a server is never in arguments of a process, the log, the session or the environment of a tool. | test that looks for it |
 | H11 | The start of the request stays the same bytes for the whole session, except where room is made (4.4) and when the shell is turned on or off. | test that compares requests, also after a session was opened again |
 | H12 | The instructions and all built-in tools, of both layers, are at most 1,500 tokens (estimated as bytes / 4). | test |

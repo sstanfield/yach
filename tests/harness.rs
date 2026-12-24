@@ -1489,11 +1489,11 @@ fn the_key_is_secret() {
     let project = Project::new();
     let server = steps(vec![vec![Say::call(
         "shell",
-        r#"{"command": "env; ps -axww -o command"}"#,
+        r#"{"command": "env; ps -ww -o command= -p $PPID"}"#,
     )]]);
     let config = project.0.join("config/yach");
     fs::create_dir_all(&config).unwrap();
-    let models = json!({"agent": "yach", "models": {
+    let models = json!({"agent": "yach", "mode": "auto", "sandbox": "off", "models": {
         "m": {"url": server.url(), "model": "x", "key_env": "YACH_TEST_KEY"}}});
     fs::write(config.join("config.json"), models.to_string()).unwrap();
     let run = |key: Option<&str>| {
@@ -1511,11 +1511,12 @@ fn the_key_is_secret() {
     assert_eq!((code, out.as_str()), (Some(1), ""));
     assert!(err.contains("YACH_TEST_KEY is not set"), "{err}");
 
-    // `--print` refuses the command, so this is only the log.
     let (code, [out, err]) = run(Some(KEY));
     assert_eq!((code, out.as_str()), (Some(0), "end\n"), "{err}");
     let heads = server.heads();
     assert!(heads.len() == 2 && heads[0].contains(&format!("Bearer {KEY}")));
+    let seen = &results(&server)[0];
+    assert!(seen.contains("TMPDIR=") && !seen.contains(KEY), "{seen}");
     let (mut logs, mut sessions) = (0, 0);
     let mut dirs = vec![project.0.join("state")];
     while let Some(dir) = dirs.pop() {
@@ -2486,12 +2487,16 @@ fn commands_in_the_background() {
     assert!(common::is_running(pid.trim()), "a cancel is about the turn");
     fs::write(&go, "").unwrap();
     // It ends while nobody works, and the next request says so.
-    std::thread::sleep(Duration::from_millis(500));
     let shown = |agent: &mut Agent, text: &str| {
         agent.prompt(text).unwrap();
         format!("{:?}", agent.wait_for(is_idle))
     };
-    let list = shown(&mut agent, "/jobs");
+    let start = Instant::now();
+    let mut list = shown(&mut agent, "/jobs");
+    while !list.contains("- 2, ended") && start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(50));
+        list = shown(&mut agent, "/jobs");
+    }
     assert!(list.contains("- 1, runs since") && list.contains("- 2, ended, exit code 2: until"));
     work(&mut agent, "no");
     let body = server.bodies().pop().unwrap();
@@ -4229,6 +4234,30 @@ fn reads_until_seen(project: &Project, names: Vec<String>, limit: usize) -> (usi
     (rounds.load(Ordering::SeqCst), summaries)
 }
 
+/// It is remembered at once, not with the next prompt.
+#[test]
+fn a_shell_turned_off_at_the_end() {
+    let project = Project::new();
+    let server = steps(vec![]);
+    let settings = || {
+        let mut settings = server.settings();
+        settings.sessions = Some(project.0.join("sessions"));
+        settings
+    };
+    let mut agent = project.agent(settings());
+    work(&mut agent, "yes");
+    agent.prompt("/shell off").unwrap();
+    agent.wait_for(is_idle);
+    let id = agent.session.clone();
+    agent.shutdown();
+    let mut agent = project.agent(settings());
+    load(&mut agent, &id, project.cwd());
+    agent.session = id;
+    work(&mut agent, "yes");
+    let last = server.bodies().pop().unwrap();
+    assert!(!offered(&last).contains(&"shell".into()));
+}
+
 /// All results of an answer fit, however many there are.
 #[test]
 fn many_calls_in_one_answer() {
@@ -4239,13 +4268,17 @@ fn many_calls_in_one_answer() {
     let name = |n: usize| format!("f{n}");
     for n in 0..32 {
         fs::write(project.cwd().join(name(n)), line.repeat(700)).unwrap();
-        fs::write(sub.join(name(n)), line.repeat(700)).unwrap();
     }
     let names = (0..32).map(name).collect();
     assert_eq!(reads_until_seen(&project, names, 32_000), (1, 0));
     // Instructions that come with the files count too.
-    fs::write(sub.join("AGENTS.md"), "Be kind. ".repeat(4500)).unwrap();
-    let names = (0..6).map(|n| format!("sub/{}", name(n))).collect();
+    for n in 0..12 {
+        let dir = sub.join(name(n));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("f"), line).unwrap();
+        fs::write(dir.join("AGENTS.md"), "Be kind. ".repeat(4500)).unwrap();
+    }
+    let names = (0..12).map(|n| format!("sub/{}/f", name(n))).collect();
     assert_eq!(reads_until_seen(&project, names, 32_000), (1, 0));
 }
 
@@ -4299,9 +4332,8 @@ fn a_window_that_nobody_knows() {
 fn a_line_without_room() {
     let project = Project::new();
     let line = "    let value = \"text\";\tcall(x);\n";
-    for name in ["a", "b"] {
-        fs::write(project.cwd().join(name), line.repeat(1250)).unwrap();
-    }
+    fs::write(project.cwd().join("b"), line.repeat(1250)).unwrap();
+    fs::write(project.cwd().join("a"), line.repeat(900)).unwrap();
     let long = format!("{}IMPORTANT\nend\n", "word ".repeat(3000));
     fs::write(project.cwd().join("c"), long).unwrap();
     let server = steps(vec![
@@ -4314,8 +4346,7 @@ fn a_line_without_room() {
     work(&mut project.agent(settings), "yes");
     let all = results(&server);
     let together = &all[2];
-    let is_told =
-        together.contains("again in an answer of its own") || together.contains("Not run");
+    let is_told = together.contains("again in an answer of its own");
     assert!(is_told, "{together}");
     assert!(all.last().unwrap().contains("IMPORTANT"));
 }

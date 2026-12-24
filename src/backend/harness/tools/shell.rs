@@ -590,8 +590,8 @@ mod tests {
     #[test]
     fn it_can_be_stopped() {
         let p = Project::new();
-        let script = "trap '' TERM; (trap '' TERM; echo $$; while :; do sleep 60; done) & \
-                      while :; do sleep 60; done";
+        let script = "trap '' TERM; (trap '' TERM; while :; do sleep 60; done) & \
+                      echo $$ $!; while :; do sleep 60; done";
         let args = json!({"command": script});
         let intent = tool("shell").plan(&args, &p.place).unwrap();
         let cancel = Cancel::default();
@@ -617,7 +617,9 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
-        let session = session.lock().unwrap().trim().to_string();
+        let started = session.lock().unwrap().clone();
+        let started: Vec<_> = started.split_whitespace().collect();
+        assert_eq!(started.len(), 2, "{started:?}");
         let ps = std::process::Command::new("ps")
             .args(["-axo", "pid=,ppid="])
             .output()
@@ -625,9 +627,9 @@ mod tests {
         let ps = String::from_utf8(ps.stdout).unwrap();
         let left = ps
             .lines()
-            .filter(|l| l.split_whitespace().any(|pid| pid == session))
+            .filter(|l| l.split_whitespace().any(|pid| started.contains(&pid)))
             .count();
-        assert_eq!(left, 0, "{session}");
+        assert_eq!(left, 0, "{started:?}");
 
         let start = Instant::now();
         let args = json!({"command": "echo a; sleep 60", "timeout": 1});

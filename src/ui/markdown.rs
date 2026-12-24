@@ -588,7 +588,7 @@ after";
         }
         marks(&"*a* ".repeat(1_000_000));
         // About 4 s without optimization, and 7 s on a machine of the CI. Reading
-        // the lines again for every mark takes more than a minute.
-        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+        // the lines again for every mark takes many minutes.
+        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
     }
 }

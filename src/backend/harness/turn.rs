@@ -203,13 +203,17 @@ impl Turns {
         self.record(&Entry::Prompt(text), true);
     }
 
-    /// Tell the model when it may change files and run commands, if that is news.
-    fn tell_mode(&mut self) {
+    fn tell_shell(&mut self) {
         let has_shell = self.tools.has_shell;
         if has_shell != self.knows_shell {
             self.knows_shell = has_shell;
             self.note(if has_shell { SHELL_AGAIN } else { NO_SHELL });
         }
+    }
+
+    /// Tell the model when it may change files and run commands, if that is news.
+    fn tell_mode(&mut self) {
+        self.tell_shell();
         let is_plan = self.session.settings().mode == Mode::Plan;
         if is_plan != self.told_to_plan {
             self.told_to_plan = is_plan;
@@ -821,6 +825,10 @@ impl Turns {
             ("on" | "off", now) if now == (what == "on") => "The shell is already",
             ("on" | "off", _) => {
                 self.set_shell(what == "on");
+                // At once: when the session is opened again it stays like that.
+                if self.context.has_prompt() {
+                    self.tell_shell();
+                }
                 "The shell is now"
             }
             ("", _) => "The shell is",

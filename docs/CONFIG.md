@@ -12,7 +12,7 @@ left out. A change is used at the next start, and `/restart` does not read the f
 
 ## Quick start
 
-Another agent, as `yach`, or as `yach --agent opencode` when it is not the first:
+Another agent, as `yach`, or as `yach --agent opencode` when `agent` names another one:
 
 ```yaml
 agent: opencode
@@ -71,7 +71,7 @@ and yach does not change it.
 What a session starts with can be changed in it: `/model`, `/mode`, `/effort`, `/sandbox`, `/shell`
 and `/project add DIR`. `/skills` and `/mcp` show what the model has, `/jobs` the commands that run
 in the background, and `/jobs stop NUMBER` stops one. `/help` lists all commands. A session that goes on with
-`--resume` keeps its model and added projects, and a shell that was turned off stays off. The rest is
+`--resume` keeps the model of its last answer and added projects, and a shell that was turned off stays off. The rest is
 as in the file.
 
 With `mode: auto`, `yach --print` runs commands without a question too.
@@ -202,8 +202,8 @@ the entry names a `model`.
 write it down. Ollama cuts off the start of a conversation without an error.
 
 **The key in the file** is fine for a server on your own machine. Otherwise use `key_env`: yach
-hides that variable from the commands of the agent. If it is not set, yach does not start with a model
-that needs it, and leaves others with it out of `/model`. It cannot hide the file from them, they may
+hides that variable from the commands of the agent. If it is not set, yach does not start with a model or a
+helper that needs it, and leaves others with it out of `/model`. It cannot hide the file from them, they may
 read what you may read. If the file has a key: `chmod 600 ~/.config/yach/config.yaml`.
 
 ### Helpers

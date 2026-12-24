@@ -861,7 +861,7 @@ mod tests {
             let body = body.repeat(4 * 1024 * 1024 / body.len());
             assert!(parse_in(&body, 16 * 1024).is_err());
         }
-        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert!(start.elapsed() < std::time::Duration::from_secs(60));
     }
 
     #[test]

@@ -737,6 +737,12 @@ mod tests {
         let expected = body.clone();
         let serve = thread::spawn(move || {
             let (socket, _) = server.accept().unwrap();
+            // H10: everybody can see the arguments of a program.
+            let mut ps = std::process::Command::new("ps");
+            let ps = ps.args(["-axww", "-o", "command="]).output().unwrap();
+            let ps = String::from_utf8_lossy(&ps.stdout).into_owned();
+            assert!(ps.contains("--suppress-connect-headers"));
+            assert!(!ps.contains("Bearer k\"\\"));
             let mut reader = BufReader::new(socket);
             let (mut head, mut length) = (String::new(), 0);
             while !head.ends_with("\r\n\r\n") {

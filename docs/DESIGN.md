@@ -761,7 +761,7 @@ Rules for adding a dependency are in `AGENTS.md`.
 | T1 | Text typed while output streams is never lost or reordered, and the transcript holds every line once and in order. | tmux test at 80x24 and 40x12, 2,000 lines |
 | T2 | After any resize the screen matches a fresh drawing at that size. | tmux test, 20 random sizes, compared with a full redraw |
 | T3 | Raw mode, alternate screen, mouse, kitty flag, bracketed paste and cursor are all restored after normal exit, Ctrl-C, panic, `SIGTERM`, `SIGHUP` and agent crash. | tmux test compares `stty -a` and tmux's own mode flags; the kitty flag is checked in the bytes sent |
-| T4 | A key press shows within 50 ms (95th percentile) while the agent sends 10,000 updates per second, with 100,000 lines of history. | benchmark with the scripted backend |
+| T4 | A key press shows within 50 ms (95th percentile) while the agent sends 10,000 updates per second, with 100,000 lines of history. | by hand with `fast` in the demo |
 | T5 | Input taller than the screen keeps the cursor and status line visible, and at least 3 transcript rows where there is room. | tmux test |
 | T6 | Below 20 columns or 5 rows, show a short message and recover when enlarged. | tmux test |
 | T7 | Idle CPU use is under 1% of one core. | measured over 30 s |

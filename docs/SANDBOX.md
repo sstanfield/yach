@@ -112,7 +112,7 @@ it.
 ### Temporary files
 
 **Decided and built:** yach makes one directory when it starts, only for the user. Commands have
-it as `TMPDIR`, the built-in tools understand `$TMPDIR/name`, and nothing in it asks. The rest of
+it as `TMPDIR`, the built-in tools understand `$TMPDIR/name`, and nothing in it asks except for `.env` and `.agents`. The rest of
 `/tmp` is outside. At its end yach removes the directory only if it is empty.
 
 ### Inside of the project
@@ -269,7 +269,7 @@ configuration gets no command without it.
   starts with.
 - On Linux it needs the package `bubblewrap`. Ubuntu since 24.04 may also forbid what it does, see
   its AppArmor setting `kernel.apparmor_restrict_unprivileged_userns`. The warning has the reason.
-- **Caches** are what tools have downloaded or built: `registry` and `git` in `$CARGO_HOME`,
+- **Caches** are what tools have downloaded or built: `registry`, `git` and the locks of cargo in `$CARGO_HOME`,
   `$XDG_CACHE_HOME` (`~/.cache`), `$GOMODCACHE` (`~/go/pkg`), `~/.npm` and `~/Library/Caches`. Not
   `~/.cargo/bin`: what is in there runs later. So `cargo install` fails.
 - Started in the home directory or above it, commands can change only `$TMPDIR` and caches.

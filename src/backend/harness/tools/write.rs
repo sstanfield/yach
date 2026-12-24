@@ -269,7 +269,7 @@ mod tests {
             assert!(error.contains("Line 1 of a is too long"), "{error}");
         }
         // Each byte becomes three, and the middle is cut out.
-        fs::write(&file, b"\xe9\n".repeat(3500)).unwrap();
+        fs::write(&file, b"\xe9\n".repeat(1100)).unwrap();
         let mut place = p.place.apart();
         place.room = 8000;
         run("read", json!({"path": "a"}), &place).unwrap();

@@ -1118,7 +1118,15 @@ write: [/a]
         // Every piece of YAML in it can be used.
         let pieces = docs.split("```yaml\n").skip(1);
         for piece in pieces.map(|piece| piece.split("```").next().unwrap()) {
-            yaml::parse(piece).unwrap_or_else(|e| panic!("{piece}: {e}"));
+            // Some are only a part of a model, or of a file with this model.
+            let model = "models:\n  local:\n    url: \"http://127.0.0.1:1/v1\"\n";
+            let indented = piece.replace('\n', "\n    ");
+            let file = match piece {
+                _ if piece.starts_with("efforts:") => format!("{model}    {indented}"),
+                _ if piece.starts_with("model:") => format!("{piece}{model}"),
+                _ => piece.to_string(),
+            };
+            Config::parse(&file).unwrap_or_else(|e| panic!("{file}: {e}"));
         }
     }
 
