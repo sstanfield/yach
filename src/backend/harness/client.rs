@@ -1,0 +1,257 @@
+//! Asks a model and shows what comes. The session has one, and each helper.
+
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+use super::Common;
+use super::model::Model;
+use super::model::chat::{self, Delta, Parser, Reply};
+use super::model::http::{self, Piece};
+use super::tools::{Cancel, TICK};
+use crate::backend::Way;
+use crate::model::{
+    AgentEvent, MessageId, Role, SessionId, StopReason, ToolContent, ToolId, ToolPatch, ToolStatus,
+};
+
+/// A server that sends nothing for so long is gone. Some send a call only when it is
+/// complete, and a long one takes minutes.
+const SILENCE: Duration = Duration::from_secs(10 * 60);
+
+/// The longest pause before the next try.
+const MAX_PAUSE: Duration = Duration::from_secs(60);
+
+/// Tries before giving up on a server that never answered: the address is wrong then.
+const FIRST_TRIES: u32 = 3;
+
+/// Why there is no answer.
+pub enum Failure {
+    Cancelled,
+    /// The context is larger than the server takes.
+    TooLong(String),
+    /// It can work the next time. And how long to wait, if the server says so.
+    Later(String, Option<Duration>),
+    Final(String),
+}
+
+impl From<Failure> for StopReason {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Cancelled => Self::Cancelled,
+            Failure::TooLong(why) | Failure::Later(why, _) | Failure::Final(why) => {
+                Self::Error(why)
+            }
+        }
+    }
+}
+
+pub struct Client {
+    pub id: SessionId,
+    pub common: Arc<Common>,
+    pub events: Sender<AgentEvent>,
+    pub next_message: u64,
+    /// A request has worked. Then a server that does not answer will come back.
+    pub has_worked: bool,
+    /// Where an answer is shown that is not for the user.
+    pub aside: Option<ToolId>,
+    /// What the user has seen of an answer that was cancelled.
+    pub partial: Option<String>,
+}
+
+impl Client {
+    /// Another one, for a helper that is shown in this tool.
+    pub fn apart(&self, aside: ToolId, has_worked: bool) -> Self {
+        Self {
+            id: self.id.clone(),
+            common: Arc::clone(&self.common),
+            events: self.events.clone(),
+            next_message: 0,
+            has_worked,
+            aside: Some(aside),
+            partial: None,
+        }
+    }
+
+    pub fn send(&self, event: AgentEvent) {
+        // Nobody listens any more: the turn is cancelled as well.
+        let _ = self.events.send(event);
+    }
+
+    pub fn message(&self) -> MessageId {
+        MessageId(format!("m{}", self.next_message))
+    }
+
+    pub fn tool_event(&self, id: &ToolId, patch: ToolPatch) {
+        self.send(AgentEvent::Tool {
+            session: self.id.clone(),
+            id: id.clone(),
+            patch,
+        });
+    }
+
+    pub fn ended(&self, id: &ToolId, text: String, failed: bool) {
+        let status = if failed {
+            ToolStatus::Failed
+        } else {
+            ToolStatus::Completed
+        };
+        self.tool_event(
+            id,
+            ToolPatch {
+                status: Some(status),
+                content: Some(vec![ToolContent::Text(text)]),
+                ..ToolPatch::default()
+            },
+        );
+    }
+
+    /// Ask until there is an answer. A server that is away or busy gets time.
+    pub fn ask(&mut self, model: &Model, body: &[u8], cancel: &Cancel) -> Result<Reply, Failure> {
+        let start = Instant::now();
+        let mut tries = 0;
+        loop {
+            let (why, wait) = match self.ask_once(model, body, cancel) {
+                Err(Failure::Later(why, wait)) => (why, wait),
+                other => {
+                    self.has_worked |= other.is_ok();
+                    return other;
+                }
+            };
+            tries += 1;
+            let is_hopeless = !self.has_worked && tries >= FIRST_TRIES;
+            let pause = self.common.pause * 2_u32.saturating_pow(tries.min(16) - 1);
+            // A server may say 0 seconds, again and again.
+            let pause = wait.map_or(pause, |wait| wait.max(self.common.pause));
+            let pause = pause.min(MAX_PAUSE);
+            if is_hopeless || start.elapsed() + pause > self.common.patience {
+                return Err(Failure::Final(why));
+            }
+            let text = format!("{why}. Trying again in {:.0} s", pause.as_secs_f32().ceil());
+            // The user needs to know once.
+            self.send(match tries {
+                1 => AgentEvent::Warning(text),
+                _ => AgentEvent::Log(text),
+            });
+            let until = Instant::now() + pause;
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(Failure::Cancelled);
+                }
+                if Instant::now() >= until {
+                    break;
+                }
+                std::thread::sleep(TICK.min(pause));
+            }
+        }
+    }
+
+    fn ask_once(&mut self, model: &Model, body: &[u8], cancel: &Cancel) -> Result<Reply, Failure> {
+        if let Some(tap) = &self.common.tap {
+            tap(Way::ToAgent, body);
+        }
+        self.next_message += 1;
+        let answer = http::post(
+            &model.target,
+            "/chat/completions",
+            model.key.as_deref(),
+            body.to_vec(),
+        );
+        let mut parser = Parser::new(self.common.tap.clone());
+        let mut refusal: Option<(u16, Option<Duration>, Vec<u8>)> = None;
+        let mut heard = Instant::now();
+        loop {
+            if cancel.is_cancelled() {
+                self.partial = self.aside.is_none().then(|| parser.text().into());
+                return Err(Failure::Cancelled);
+            }
+            let piece = match answer.next(TICK) {
+                Some(piece) => piece.map_err(|why| Failure::Later(why, None))?,
+                None if heard.elapsed() >= SILENCE => {
+                    let minutes = SILENCE.as_secs() / 60;
+                    let why = format!("the model server sent nothing for {minutes} minutes");
+                    return Err(Failure::Later(why, None));
+                }
+                None => continue,
+            };
+            heard = Instant::now();
+            match (piece, &mut refusal) {
+                (Piece::Status(200..=299, _), _) => {}
+                (Piece::Status(status, later), _) => refusal = Some((status, later, Vec::new())),
+                (Piece::Data(part), Some((_, _, text))) => {
+                    let room = (64 * 1024_usize).saturating_sub(text.len());
+                    text.extend(part.into_iter().take(room));
+                }
+                (Piece::Data(part), None) => {
+                    let deltas = parser.feed(&part).map_err(|why| {
+                        if chat::is_too_long(&why) {
+                            Failure::TooLong(why)
+                        } else {
+                            Failure::Final(why)
+                        }
+                    })?;
+                    self.show(deltas);
+                }
+                (Piece::End, None) => {
+                    let (reply, deltas) =
+                        parser.finish().map_err(|why| Failure::Later(why, None))?;
+                    self.show(deltas);
+                    return Ok(reply);
+                }
+                (Piece::End, Some((status, later, text))) => {
+                    return Err(refused(model, *status, *later, text));
+                }
+            }
+        }
+    }
+
+    fn show(&self, deltas: Vec<Delta>) {
+        for delta in deltas {
+            let (role, text) = match delta {
+                Delta::Text(text) => (Role::Agent, text),
+                Delta::Thought(text) => (Role::Thought, text),
+            };
+            if let Some(id) = &self.aside {
+                if role == Role::Agent {
+                    let patch = ToolPatch {
+                        live_output: Some(text),
+                        ..ToolPatch::default()
+                    };
+                    self.tool_event(id, patch);
+                }
+                continue;
+            }
+            self.send(AgentEvent::Text {
+                session: self.id.clone(),
+                role,
+                message: Some(self.message()),
+                text,
+            });
+        }
+    }
+}
+
+/// An error status, and whether another try can help.
+fn refused(model: &Model, status: u16, later: Option<Duration>, body: &[u8]) -> Failure {
+    let said = match chat::error_message(body) {
+        text if text.is_empty() => format!("status {status}"),
+        text => format!("status {status}, {text}"),
+    };
+    let server = model.target.authority();
+    match status {
+        400 | 413 | 422 | 500 if chat::is_too_long(&said) => Failure::TooLong(format!(
+            "{server} says that the context is too long: {said}"
+        )),
+        408 | 429 | 500 | 502..=504 | 529 => {
+            Failure::Later(format!("{server} cannot answer now: {said}"), later)
+        }
+        401 | 403 => Failure::Final(format!(
+            "{server} does not accept the key: {said}. Check \"key\" or \"key_env\" of the model {:?}",
+            model.name
+        )),
+        404 => Failure::Final(format!(
+            "{server} does not know this: {said}. Check \"url\" and \"model\" of the model {:?}",
+            model.name
+        )),
+        _ => Failure::Final(format!("{server} refuses the request: {said}")),
+    }
+}

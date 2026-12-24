@@ -147,7 +147,12 @@ fn script(prompt: &str) -> Vec<Step> {
             };
             let output: String = (1..=8).map(|n| format!("read file {n}\n")).collect();
             vec![
-                helper("a", "Helper: first", ToolStatus::Running, &output),
+                helper(
+                    "a",
+                    "Helper: first of the two, with a task that takes many words to say what it is about",
+                    ToolStatus::Running,
+                    &output,
+                ),
                 tool("b", "cargo test", ToolStatus::Pending, ""),
                 pause(60_000),
             ]

@@ -120,6 +120,12 @@ impl Context {
                 self.user(text);
             }
             Entry::Project { .. } => {}
+            Entry::Helper { task, text, .. } => {
+                self.close();
+                self.user(&format!(
+                    "[yach: a helper has ended. Its task: {task}]\n{text}"
+                ));
+            }
             Entry::Image(image) => {
                 self.close();
                 let about = format!("[yach: the image {}]", image.name);
@@ -186,7 +192,18 @@ impl Context {
     }
 
     fn result(&mut self, id: &str, text: &str) {
-        self.push(json!({"role": "tool", "tool_call_id": id, "content": text}));
+        let message = json!({"role": "tool", "tool_call_id": id, "content": text});
+        // Calls can end in any order, but some servers do not look at the ids.
+        let last = self.last_answer();
+        let calls = last.checked_sub(1).and_then(|at| self.messages.get(at));
+        let calls = calls.and_then(|answer| answer["tool_calls"].as_array());
+        let place = |id: &Value| calls?.iter().position(|call| call["id"] == *id);
+        let own = place(&message["tool_call_id"]);
+        let after = self.messages.get(last..).unwrap_or_default().iter();
+        let before = after.take_while(|other| place(&other["tool_call_id"]) < own);
+        let at = last + before.count();
+        self.bytes += size(&message);
+        self.messages.insert(at, message);
     }
 
     // ----- the size -----
@@ -1024,7 +1041,7 @@ mod tests {
     /// H12
     #[test]
     fn instructions_and_tools_are_short() {
-        let size = INSTRUCTIONS.len() + Tools::new(true, &[]).declared().to_string().len();
+        let size = INSTRUCTIONS.len() + Tools::new(true, &[], &[]).declared().to_string().len();
         assert!(size / 4 <= 1500, "{} tokens", size / 4);
     }
 }

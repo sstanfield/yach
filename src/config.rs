@@ -34,6 +34,9 @@ const PROJECT_FILES: [&str; 3] = ["yach.yaml", "yach.yml", "yach.json"];
 /// The most seconds that a tool may take.
 const MAX_TIMEOUT: u64 = 3600;
 
+/// The most helpers with one model at the same time.
+const MAX_PARALLEL: usize = 16;
+
 /// Names, and what each adds to a request.
 pub type Efforts = Vec<(String, Map<String, Value>)>;
 
@@ -57,6 +60,16 @@ pub struct Model {
     pub thoughts: bool,
     /// It can see images.
     pub images: bool,
+    /// How many helpers may work with it at the same time. `None` if the file does not say.
+    pub parallel: Option<usize>,
+}
+
+/// A helper of the agent that is built in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Helper {
+    /// As `model` of the file.
+    pub model: String,
+    pub description: String,
 }
 
 /// A part of a command: a word, or some that are there once for each project.
@@ -141,6 +154,7 @@ pub struct Config {
     /// The one to use, there is one if there are models. It can be `NAME/MODEL`, a model
     /// of the server of that name.
     pub model: Option<String>,
+    pub helpers: BTreeMap<String, Helper>,
     /// What a session of the agent that is built in starts with.
     pub mode: Option<String>,
     pub effort: Option<String>,
@@ -173,6 +187,7 @@ impl Default for Config {
             agents: BTreeMap::from([(name.into(), command)]),
             models: BTreeMap::new(),
             model: None,
+            helpers: BTreeMap::new(),
             mode: None,
             effort: None,
             sandbox: None,
@@ -254,6 +269,7 @@ impl Config {
                         config.agents.insert(name.name.clone(), command);
                     }
                 }
+                "helpers" => config.helpers = parse_helpers(key, value)?,
                 "models" => {
                     let models = value.map();
                     for (name, model) in
@@ -332,6 +348,15 @@ impl Config {
         {
             return Err(error(line_of("agent"), message));
         }
+        for (name, helper) in &config.helpers {
+            if config.server_of(&helper.model).is_none() {
+                let model = &helper.model;
+                let text = format!(
+                    "the helper {name:?} needs the model {model:?}, it is not in \"models\""
+                );
+                return Err(error(line_of("helpers"), text));
+            }
+        }
         match &config.model {
             Some(name) if config.server_of(name).is_none() => {
                 let text = format!("there is no model {name:?} in \"models\"");
@@ -365,12 +390,15 @@ impl Config {
 }
 
 /// All keys of the file, and those of a model.
-const KEYS: [&str; 16] = [
+const HELPER_KEYS: [&str; 2] = ["description", "model"];
+
+const KEYS: [&str; 17] = [
     "agent",
     "agents",
     "auto",
     "editor",
     "effort",
+    "helpers",
     "mcpServers",
     "mode",
     "model",
@@ -383,8 +411,9 @@ const KEYS: [&str; 16] = [
     "trusted",
     "write",
 ];
-const MODEL_KEYS: [&str; 9] = [
-    "context", "efforts", "images", "key", "key_env", "model", "request", "thoughts", "url",
+const MODEL_KEYS: [&str; 10] = [
+    "context", "efforts", "images", "key", "key_env", "model", "parallel", "request", "thoughts",
+    "url",
 ];
 
 const TOOL_KEYS: [&str; 8] = [
@@ -429,6 +458,7 @@ fn parse_model(name: &Key, value: &Node) -> Result<Model, ConfigError> {
         efforts: None,
         thoughts: true,
         images: false,
+        parallel: None,
     };
     for (key, value) in value.map().ok_or_else(no_url)? {
         let wrong = |what: &str| wrong(key, what);
@@ -451,6 +481,13 @@ fn parse_model(name: &Key, value: &Node) -> Result<Model, ConfigError> {
             "images" => {
                 model.images = value.bool().ok_or_else(|| wrong("true or false"))?;
             }
+            "parallel" => {
+                let number = value.count().and_then(|n| usize::try_from(n).ok());
+                let off = || (value.bool() == Some(false)).then_some(1);
+                let number = number.or_else(off).filter(|n| *n <= MAX_PARALLEL);
+                let what = "a number from 1 to 16, or off";
+                model.parallel = Some(number.ok_or_else(|| wrong(what))?);
+            }
             "thoughts" => {
                 model.thoughts = value.bool().ok_or_else(|| wrong("true or false"))?;
             }
@@ -465,6 +502,32 @@ fn parse_model(name: &Key, value: &Node) -> Result<Model, ConfigError> {
         return Err(no_url());
     }
     Ok(model)
+}
+
+fn parse_helpers(key: &Key, value: &Node) -> Result<BTreeMap<String, Helper>, ConfigError> {
+    let mut helpers = BTreeMap::new();
+    let all = value.map();
+    for (name, value) in all.ok_or_else(|| wrong(key, "names of helpers and what they are"))? {
+        let mut helper = Helper {
+            model: String::new(),
+            description: String::new(),
+        };
+        let what = "must have a \"model\" and a \"description\", which says when to use it";
+        let less = || error(name.line, format!("{:?} {what}", name.name));
+        for (key, value) in value.map().ok_or_else(less)? {
+            let field = match key.name.as_str() {
+                "model" => &mut helper.model,
+                "description" => &mut helper.description,
+                _ => return Err(unknown(key, &HELPER_KEYS)),
+            };
+            *field = value.text().ok_or_else(|| wrong(key, "a text"))?.into();
+        }
+        if helper.model.is_empty() || helper.description.is_empty() {
+            return Err(less());
+        }
+        helpers.insert(name.name.clone(), helper);
+    }
+    Ok(helpers)
 }
 
 fn parse_tools(key: &Key, value: &Node) -> Result<BTreeMap<String, Tool>, ConfigError> {
@@ -844,7 +907,7 @@ mod tests {
             "agent": "yach", "models": {
                 "b": { "url": "http://x/v1", "model": "q:low" },
                 "a": { "url": "https://y", "model": "z", "key_env": "K", "context": 1000,
-                       "request": { "stream_options": null }, "thoughts": false, "images": true }
+                       "request": { "stream_options": null }, "thoughts": false, "images": true, "parallel": 1 }
             }
         }"#;
         let config = Config::parse(text).unwrap();
@@ -956,6 +1019,7 @@ write: [/a]
         for key in KEYS
             .iter()
             .chain(&MODEL_KEYS)
+            .chain(&HELPER_KEYS)
             .chain(&TOOL_KEYS)
             .chain(&SERVER_KEYS)
         {
@@ -1105,6 +1169,35 @@ write: [/a]
             "{both}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn helpers() {
+        let parse = |helper: &str, more: &str| {
+            let text = format!(
+                "models:\n  a: {{url: \"http://a/v1\"{more}}}\nhelpers:\n  quick: {{{helper}}}"
+            );
+            Config::parse(&text)
+        };
+        let config = parse("model: a/b, description: for names", ", parallel: 2").unwrap();
+        let quick = &config.helpers["quick"];
+        assert_eq!(
+            (quick.model.as_str(), quick.description.as_str()),
+            ("a/b", "for names")
+        );
+        assert_eq!(config.models["a"].parallel, Some(2));
+        let one = parse("model: a, description: d", ", parallel: off").unwrap();
+        assert_eq!(one.models["a"].parallel, Some(1));
+        for (helper, more, part) in [
+            ("model: a", "", "must have a \"model\" and"),
+            ("model: b, description: d", "", "needs the model \"b\""),
+            ("model: a, description: d, x: 1", "", "\"x\" is not known"),
+            ("model: a, description: d", ", parallel: 0", "from 1 to 16"),
+            ("model: a, description: d", ", parallel: 17", "from 1 to 16"),
+        ] {
+            let error = parse(helper, more).unwrap_err();
+            assert!(error.message.contains(part), "{error}");
+        }
     }
 
     #[test]

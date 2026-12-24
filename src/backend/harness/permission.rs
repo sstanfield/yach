@@ -95,7 +95,7 @@ pub const PROJECT: &str = "project";
 const NO: &str = "no";
 
 /// What the user has allowed in this session.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Rules {
     all: BTreeSet<&'static str>,
     /// Exactly this command, or this file.

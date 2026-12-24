@@ -250,15 +250,29 @@ In the order of what they give for the work, by my judgement:
 **Rules for `agent`:**
 
 - It gets the task, short instructions of its own and where the projects are. Not the conversation,
-  and not `AGENTS.md`. The model and the effort are the same.
+  and not `AGENTS.md`.
+- **Which model:** that of the session, or a helper of the configuration with one of its own. The
+  main model chooses by name and description.
 - It has `read`, `grep` and `find`, and no `agent`. **It never asks**: what would need a question is
-  refused, and it says in its answer what is missing. So the tool needs no permission.
+  refused, and it says in its answer what is missing. So the tool needs no permission. What the user
+  has allowed by the time it starts counts for it.
+- **All helpers of an answer work at the same time**, and the other calls of that answer run
+  meanwhile. The results are in the order of the calls in the request, since some servers do not
+  look at the ids.
+- **With `background` the model goes on over several steps.** The answer comes as a message with the
+  next request. If the model has nothing else to do the turn waits for all of them, and goes on. A
+  prompt of the user does not wait.
+- **The limit is per model**, `parallel` in the configuration, 4 without it: the server is the
+  bottleneck. With 1 the model waits for a helper on its own server, also if it wanted to go on.
+  Two entries of one server share the count.
+- They belong to the turn. When it ends in any other way they are stopped, and the model is told.
+  After a crash too.
 - Only its last text comes back, and only that is in the file of the session. The user sees each
   call as the output of the tool while it works. Its tokens count for the turn.
 - What it has read does not count as read for `edit` and `write`: the model has not seen it (H7).
 - It ends after 40 steps, when it repeats itself, when its context is full and the old results are
   gone already, on cancel, and with the time of the turn. A helper that fails is a failed call, and
-  the turn goes on.
+  the turn goes on. At most 16 are in the background.
 
 **Rules for images:**
 
@@ -615,7 +629,8 @@ backend/
     turn.rs       the loop
     context.rs    messages, their size, what is left out, prompt
     compact.rs    when room is made, and the summary
-    agent.rs      the helper, agent.md are its instructions
+    agent.rs      helpers: threads, limits and their loop. agent.md are their instructions
+    client.rs     asks a model, for the session and each helper
     image.rs      kinds and limits of images
     models.rs     the models of the configuration and of their servers, effort
     session.rs    the file of a session
@@ -683,6 +698,17 @@ one that hangs, floods or dies. *Done on 2026-12-23*, see section 9.
 
 **Step 7. Layer 2, second half:** background commands, `ask`, images, `agent`. Each on
 its own, when missed in daily use. *Done on 2026-12-23*, see section 9. The owner wanted all four.
+
+**Step 8. Helpers that do more.** *Planned.* The owner wants to spread work over several models and
+ACP agents. Helpers at the same time and with other models are done, in step 7. Open:
+
+- **An ACP agent as a helper**, for example `agent: goose` in the place of `model`. `helpers` in the
+  configuration has room for it. The hard part is not to start it: it has tools of its own, so
+  "can only read" cannot be promised, and it asks for permissions. Its questions have to reach the
+  user with the name of who asks, and in `auto` nobody answers. `harness` and `acp` do not know each
+  other, so what joins them belongs above both.
+- **Helpers that change files.** Two at once in one directory get in each other's way. Each one needs
+  a git worktree, or only one may write.
 
 ### Requirements
 
@@ -884,8 +910,12 @@ With the same model at `low`:
 - **Background:** a small web server was started, asked with `curl`, its log read with `job`,
   and stopped, all in 10 s.
 
-The instructions and all tools have 1,476 tokens now, and H12 allows 1,500. **The next built-in tool
+The instructions and all tools have 1,492 tokens now, and H12 allows 1,500. **The next built-in tool
 needs shorter texts elsewhere, or a decision about the limit.**
+
+- **Helpers at the same time**: two in the background with different settings of this model,
+  a command meanwhile, and one answer about all three, in 58 s. Not measured: how much faster it is
+  with two servers, since there was only one.
 
 Not tried: a server that refuses an image (only the one of the tests does), other models that see,
 and a helper in a large project.

@@ -63,6 +63,13 @@ pub enum Entry {
     },
     /// Something to see, after the results of all calls.
     Image(Image),
+    /// The answer of a helper that worked in the background, to the call with this id.
+    Helper {
+        id: String,
+        task: String,
+        text: String,
+        failed: bool,
+    },
     /// The server did not take the images since the last answer.
     Unseen,
     /// Results before the last `keep` messages were left out from here on.
@@ -94,6 +101,13 @@ impl Entry {
             }
             Self::Image(image) => json!({"type": "image", "text": image.name, "mime": image.mime,
                                          "data": image.data}),
+            Self::Helper {
+                id,
+                task,
+                text,
+                failed,
+            } => json!({"type": "helper", "id": id, "task": task, "text": text,
+                        "failed": failed}),
             Self::Unseen => json!({"type": "unseen", "text": ""}),
             Self::Cleared { keep } => json!({"type": "cleared", "text": "", "keep": keep}),
             Self::Summary { text, keep } => {
@@ -118,6 +132,12 @@ impl Entry {
                 mime: of(value, "mime")?,
                 data: of(value, "data")?,
             }),
+            "helper" => Self::Helper {
+                id: of(value, "id")?,
+                task: of(value, "task")?,
+                text,
+                failed: value.get("failed")?.as_bool()?,
+            },
             "unseen" => Self::Unseen,
             "cleared" => Self::Cleared { keep: keep()? },
             "summary" => Self::Summary {

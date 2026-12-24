@@ -43,15 +43,28 @@ pub const TICK: Duration = Duration::from_millis(50);
 
 /// The user has stopped the turn.
 #[derive(Debug, Clone, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+pub struct Cancel {
+    is_cancelled: Arc<AtomicBool>,
+    /// That of the turn, for a part of it that can also end alone.
+    whole: Option<Arc<AtomicBool>>,
+}
 
 impl Cancel {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.is_cancelled.store(true, Ordering::Relaxed);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        let mut both = self.whole.iter().chain([&self.is_cancelled]);
+        both.any(|one| one.load(Ordering::Relaxed))
+    }
+
+    /// For a part of the turn.
+    pub fn part(&self) -> Self {
+        Self {
+            is_cancelled: Arc::default(),
+            whole: Some(Arc::clone(&self.is_cancelled)),
+        }
     }
 }
 
@@ -85,8 +98,9 @@ pub struct Place {
 }
 
 impl Place {
-    /// For the start of a server, which happens in another thread.
-    pub fn for_server(&self) -> Self {
+    /// For another thread: the start of a server, or a helper. What was read and what runs
+    /// is not in it.
+    pub fn apart(&self) -> Self {
         Self {
             cwd: self.cwd.clone(),
             is_home: self.is_home,
@@ -227,7 +241,7 @@ const SHELL: [&str; 2] = ["shell", background::NAME];
 
 impl Tools {
     /// The built-in ones, and commands from the configuration.
-    pub fn new(has_shell: bool, commands: &[Entry]) -> Self {
+    pub fn new(has_shell: bool, helpers: &[agent::Entry], commands: &[Entry]) -> Self {
         let mut tools = Self {
             all: vec![
                 Arc::new(read::Read::new()),
@@ -237,7 +251,7 @@ impl Tools {
                 Arc::new(search::Search::find()),
                 Arc::new(plan::Plan::new()),
                 Arc::new(ask::Ask::new()),
-                Arc::new(agent::Agent::new()),
+                Arc::new(agent::Agent::new(helpers)),
                 Arc::new(shell::Shell::new()),
                 Arc::new(background::JobTool::new()),
             ],
@@ -391,7 +405,7 @@ pub mod tests {
     }
 
     pub fn tool(name: &str) -> Arc<dyn Tool> {
-        let mut tools = Tools::new(true, &[]).all.into_iter();
+        let mut tools = Tools::new(true, &[], &[]).all.into_iter();
         tools.find(|tool| tool.spec().name == name).unwrap()
     }
 
@@ -409,7 +423,7 @@ pub mod tests {
 
     #[test]
     fn specs_are_complete() {
-        for tool in Tools::new(true, &[]).all {
+        for tool in Tools::new(true, &[], &[]).all {
             let spec = tool.spec();
             assert_eq!(spec.input["type"], "object", "{}", spec.name);
             assert_eq!(spec.input["additionalProperties"], false, "{}", spec.name);

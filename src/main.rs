@@ -9,7 +9,7 @@ use std::time::Duration;
 use yach::app;
 use yach::backend::acp::AcpBackend;
 use yach::backend::harness::{
-    Brought, HarnessBackend, Mode, Settings, ToolEntry, mcp, model, sandbox,
+    Brought, HarnessBackend, HelperEntry, Mode, Settings, ToolEntry, mcp, model, sandbox,
 };
 use yach::backend::{Backend, Tap, Way};
 use yach::cli::{self, Action, Agent};
@@ -106,11 +106,13 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
     let used = config.server_of(first);
     for (name, model) in &config.models {
         let is_used = Some(name.as_str()) == used;
+        let mut helpers = config.helpers.values();
+        let helps = helpers.any(|one| config.server_of(&one.model) == Some(name));
         let key = match &model.key_env {
             // Only the one that is used has to be there.
             Some(variable) => match std::env::var(variable) {
                 Ok(key) => Some(key.trim().to_string()),
-                Err(_) if !is_used => continue,
+                Err(_) if !is_used && !helps => continue,
                 Err(_) => {
                     return Err(format!(
                         "the model {name:?} needs a key, but the environment variable \
@@ -130,6 +132,7 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
         };
         made.thoughts = model.thoughts;
         made.images = model.images;
+        made.parallel = model.parallel.unwrap_or(made.parallel);
         // The first one is used.
         if is_used {
             let id = first.strip_prefix(&format!("{name}/"));
@@ -183,6 +186,12 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
     settings.servers = config.servers.iter().map(server_entry).collect();
     settings.read.clone_from(&config.read);
     settings.write.clone_from(&config.write);
+    let helper = |(name, helper): (&String, &config::Helper)| HelperEntry {
+        name: name.clone(),
+        model: helper.model.clone(),
+        description: helper.description.clone(),
+    };
+    settings.helpers = config.helpers.iter().map(helper).collect();
     settings.auto_steps = config.auto_steps;
     let minutes = |n: u32| Duration::from_secs(60 * u64::from(n));
     settings.auto_time = config.auto_minutes.map(minutes);

@@ -34,6 +34,7 @@ models:
     context: 262144       # tokens
     efforts: [low, high]
     images: false         # true if it can see images
+    parallel: 4           # helpers at the same time, off for one after another
     thoughts: true        # send its thoughts back to it
     request:              # added to every request
       temperature: 0.7
@@ -44,6 +45,12 @@ models:
     efforts:
       off: {chat_template_kwargs: {enable_thinking: false}}
       on: {chat_template_kwargs: {enable_thinking: true}}
+
+# The model can give searches to these. Without any there is one with its own model.
+helpers:
+  deep:
+    model: cloud
+    description: Questions about how the code works
 
 # Commands run in a sandbox: on, offline (no network), off, or a program.
 sandbox: on

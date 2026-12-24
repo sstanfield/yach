@@ -9,7 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command as Process;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use common::agent::{Agent, is_idle};
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use yach::backend::BackendError;
 use yach::backend::harness::model::Model;
 use yach::backend::harness::sandbox::{Setting, Word};
-use yach::backend::harness::{HarnessBackend, Mode, Settings};
+use yach::backend::harness::{HarnessBackend, HelperEntry, Mode, Settings};
 use yach::model::*;
 
 /// A project directory that goes away.
@@ -2650,4 +2650,327 @@ fn a_helper_that_fails() {
     agent.cancel();
     agent.wait_for(is_idle);
     assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+/// Waits until so many are there at the same time. False if that takes too long.
+#[derive(Default)]
+struct Meeting(Mutex<usize>, Condvar);
+
+impl Meeting {
+    fn meet(&self, all: usize) -> bool {
+        let mut here = self.0.lock().unwrap();
+        *here += 1;
+        self.1.notify_all();
+        let limit = Duration::from_secs(10);
+        let (_here, end) = self
+            .1
+            .wait_timeout_while(here, limit, |here| *here < all)
+            .unwrap();
+        !end.timed_out()
+    }
+}
+
+fn in_background(task: &str) -> Say {
+    Say::call(
+        "agent",
+        &json!({"task": task, "background": true}).to_string(),
+    )
+}
+
+/// Helpers of one answer work at the same time, and so do its other calls. The results are
+/// in the order of the calls, however they end.
+#[test]
+fn helpers_at_the_same_time() {
+    let project = Project::new();
+    let (meeting, done) = (Meeting::default(), project.cwd().join("done"));
+    let server = ModelServer::start(move |request| {
+        let body = request.to_string();
+        if is_helper(&body) {
+            let all_here = meeting.meet(3);
+            // The command after them runs before they have ended.
+            let start = Instant::now();
+            while !done.exists() && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let is_good = all_here && done.exists();
+            return vec![match (is_good, body.contains("first")) {
+                (true, true) => {
+                    std::thread::sleep(Duration::from_millis(200));
+                    Say::Text("one")
+                }
+                (true, false) => Say::Text("more"),
+                _ => Say::Text("alone"),
+            }];
+        }
+        match body.contains("tool_call_id") {
+            true => vec![Say::Text("end")],
+            false => vec![
+                helper("first"),
+                helper("b"),
+                shell("touch done"),
+                helper("c"),
+            ],
+        }
+    });
+    let mut agent = project.agent(server.settings());
+    set_mode(&mut agent, "auto");
+    let (events, reason) = work(&mut agent, "yes");
+    assert_eq!(reason, StopReason::Done);
+    assert_eq!(results(&server), ["one", "more", "[no output]", "more"]);
+    let body = server.bodies().pop().unwrap();
+    check_history(&body);
+    let said = messages(&body);
+    let calls = said
+        .iter()
+        .find_map(|m| m["tool_calls"].as_array())
+        .unwrap();
+    let ids: Vec<_> = calls.iter().map(|call| &call["id"]).collect();
+    let answers = said.iter().filter(|m| m["role"] == "tool");
+    assert_eq!(ids, answers.map(|m| &m["tool_call_id"]).collect::<Vec<_>>());
+    let tokens = events.iter().find_map(|event| match event {
+        AgentEvent::Tokens { tokens, .. } => Some(tokens.total),
+        _ => None,
+    });
+    assert_eq!(tokens, Some(550), "of five answers");
+}
+
+/// For a server that does one thing at a time: not two at once, also not in the background.
+#[test]
+fn helpers_one_after_another() {
+    let project = Project::new();
+    let (now, most) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+    let seen = Arc::clone(&most);
+    let server = ModelServer::start(move |request| {
+        let count = now.fetch_add(1, Ordering::SeqCst) + 1;
+        seen.fetch_max(count, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(50));
+        now.fetch_sub(1, Ordering::SeqCst);
+        let body = request.to_string();
+        match (is_helper(&body), body.contains("tool_call_id")) {
+            (true, _) => vec![Say::Text("found")],
+            (_, true) => vec![Say::Text("end")],
+            _ => vec![helper("a"), in_background("b"), in_background("c")],
+        }
+    });
+    let mut settings = server.settings();
+    settings.models[0].parallel = 1;
+    let mut agent = project.agent(settings);
+    work(&mut agent, "yes");
+    assert_eq!(results(&server), ["found"; 3]);
+    assert_eq!(most.load(Ordering::SeqCst), 1);
+
+    // With two of four at once the others wait, and all come to an end.
+    let (now, most) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+    let seen = Arc::clone(&most);
+    let server = ModelServer::start(move |request| {
+        let body = request.to_string();
+        if is_helper(&body) {
+            let count = now.fetch_add(1, Ordering::SeqCst) + 1;
+            seen.fetch_max(count, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(100));
+            now.fetch_sub(1, Ordering::SeqCst);
+            return vec![Say::Text("found")];
+        }
+        match body.contains("tool_call_id") {
+            true => vec![Say::Text("end")],
+            false => ["a", "b", "c", "d"].map(helper).into(),
+        }
+    });
+    let mut settings = server.settings();
+    settings.models[0].parallel = 2;
+    work(&mut project.agent(settings), "yes");
+    assert_eq!(results(&server), ["found"; 4]);
+    assert_eq!(most.load(Ordering::SeqCst), 2);
+}
+
+/// The model goes on while a helper works, and the turn does not end without its answer.
+#[test]
+fn helpers_in_the_background() {
+    let project = Project::new();
+    let (go_on, next) = (Arc::new(Meeting::default()), AtomicUsize::new(0));
+    let server = ModelServer::start(move |request| {
+        if is_helper(&request.to_string()) {
+            // Until the model has worked and has nothing else to do.
+            return vec![Say::Text(if go_on.meet(2) { "found" } else { "alone" })];
+        }
+        match next.fetch_add(1, Ordering::SeqCst) {
+            0 => vec![in_background("Look for it.")],
+            1 => vec![shell("echo busy")],
+            2 => {
+                let go_on = Arc::clone(&go_on);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    go_on.meet(2)
+                });
+                vec![Say::Text("I wait")]
+            }
+            _ => vec![Say::Text("end")],
+        }
+    });
+    let settings = || {
+        let mut settings = server.settings();
+        settings.sessions = Some(project.0.join("sessions"));
+        settings
+    };
+    let mut agent = project.agent(settings());
+    let (events, reason) = work(&mut agent, "yes");
+    assert_eq!(reason, StopReason::Done);
+    let told = results(&server);
+    assert!(
+        told[0].starts_with("The helper has started") && told[1] == "busy\n",
+        "{told:?}"
+    );
+    let own = |server: &ModelServer| {
+        let bodies = server.bodies();
+        bodies
+            .into_iter()
+            .filter(|body| !is_helper(body))
+            .collect::<Vec<_>>()
+    };
+    let bodies = own(&server);
+    assert_eq!(bodies.len(), 4);
+    let said = messages(bodies.last().unwrap());
+    let last = said.last().unwrap()["content"].as_str().unwrap();
+    assert_eq!(
+        last,
+        "[yach: a helper has ended. Its task: Look for it.]\nfound"
+    );
+    // It is shown as one that works until it has ended.
+    let shown = format!("{events:?}");
+    assert!(shown.contains("found") && !shown.contains("The helper has started"));
+    let id = agent.session.clone();
+    agent.shutdown();
+
+    // H11, and it is shown again as it was.
+    let mut agent = project.agent(settings());
+    let events = format!("{:?}", load(&mut agent, &id, project.cwd()));
+    assert!(events.contains("found") && !events.contains("The helper has started"));
+    agent.session = id.clone();
+    work(&mut agent, "yes");
+    assert!(messages(own(&server).last().unwrap()).starts_with(&said));
+    agent.shutdown();
+
+    // yach died before the answer came.
+    let file = fs::read_dir(project.0.join("sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let text = fs::read_to_string(&file).unwrap();
+    let at = text.find("\"type\":\"helper\"").unwrap();
+    let start = text[..at].rfind('\n').unwrap() + 1;
+    fs::write(&file, &text[..start]).unwrap();
+    let mut agent = project.agent(settings());
+    load(&mut agent, &id, project.cwd());
+    agent.session = id;
+    work(&mut agent, "yes");
+    let last = own(&server).pop().unwrap();
+    assert!(
+        last.contains("yach was started again before it was done"),
+        "{last}"
+    );
+}
+
+/// H3: they belong to the turn. And a word of the user does not wait for them.
+#[test]
+fn helpers_end_with_the_turn() {
+    let project = Project::new();
+    let next = AtomicUsize::new(0);
+    let server = ModelServer::start(move |request| {
+        if is_helper(&request.to_string()) {
+            return vec![Say::Text("I look"), Say::Hang];
+        }
+        match next.fetch_add(1, Ordering::SeqCst) {
+            0 => vec![in_background("a"), in_background("b")],
+            1 => vec![Say::Text("waiting")],
+            2 => vec![Say::Text("yes?")],
+            _ => vec![Say::Text("end")],
+        }
+    });
+    let mut agent = project.agent(server.settings());
+    agent.prompt("go").unwrap();
+    agent.wait_for(|event| format!("{event:?}").contains("waiting"));
+    let session = agent.session.clone();
+    agent.submit(Command::Steer {
+        session,
+        id: SteerId(1),
+        text: "hello?".into(),
+    });
+    agent.wait_for(|event| format!("{event:?}").contains("yes?"));
+    let start = Instant::now();
+    agent.cancel();
+    let events = agent.wait_for(is_idle);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    let failed = |event: &AgentEvent| matches!(event, AgentEvent::Tool { patch, .. } if patch.status == Some(ToolStatus::Failed));
+    assert_eq!(count(&events, failed), 2, "{events:?}");
+    let (_, reason) = work(&mut agent, "yes");
+    assert_eq!(reason, StopReason::Done);
+    let last = server.bodies().pop().unwrap();
+    check_history(&last);
+    assert_eq!(last.matches("a helper has ended").count(), 2);
+    assert_eq!(last.matches("Not done: the turn was stopped.").count(), 2);
+}
+
+/// Helpers with models of their own, on other servers. Each server has its own limit.
+#[test]
+fn helpers_with_other_models() {
+    let project = Project::new();
+    let meeting = Arc::new(Meeting::default());
+    let other = || {
+        let meeting = Arc::clone(&meeting);
+        ModelServer::start(move |_| vec![Say::Text(if meeting.meet(2) { "both" } else { "alone" })])
+    };
+    let (quick, deep) = (other(), other());
+    let call = |name: &str| {
+        let args = json!({"task": "x", "helper": name});
+        Say::call("agent", &args.to_string())
+    };
+    let server = steps(vec![vec![call("quick"), call("deep"), call("other")]]);
+    let mut settings = server.settings();
+    settings.models[0].parallel = 1;
+    for (name, server) in [("quick", &quick), ("deep", &deep)] {
+        let mut model = server.settings().models.remove(0);
+        (model.name, model.server) = (format!("m-{name}"), format!("m-{name}"));
+        (model.id, model.parallel) = (format!("id-{name}"), 1);
+        settings.models.push(model);
+        settings.helpers.push(HelperEntry {
+            name: name.into(),
+            model: format!("m-{name}"),
+            description: format!("for {name} things"),
+        });
+    }
+    let mut agent = project.agent(settings);
+    let (events, _) = work(&mut agent, "yes");
+    let told = results(&server);
+    assert_eq!(told[..2], ["both", "both"]);
+    assert!(
+        told[2].contains("quick") && told[2].contains("deep"),
+        "{}",
+        told[2]
+    );
+    assert_eq!((quick.bodies().len(), deep.bodies().len()), (1, 1));
+    assert!(quick.bodies()[0].contains("\"id-quick\""));
+    let first = &server.bodies()[0];
+    assert!(first.contains("deep: for deep things") && first.contains("quick: for quick things"));
+    assert!(format!("{events:?}").contains("Helper quick: x"));
+}
+
+/// A limit ends the turn: then nothing waits for helpers, and none goes on.
+#[test]
+fn helpers_end_with_a_limit() {
+    let project = Project::new();
+    let server = ModelServer::start(|request| match is_helper(&request.to_string()) {
+        true => vec![Say::Text("I look"), Say::Hang],
+        false => vec![in_background("a")],
+    });
+    let mut settings = server.settings();
+    settings.max_steps = 2;
+    let mut agent = project.agent(settings);
+    let start = Instant::now();
+    let (events, reason) = work(&mut agent, "yes");
+    assert_eq!(reason, StopReason::MaxRequests);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let failed = |event: &AgentEvent| matches!(event, AgentEvent::Tool { patch, .. } if patch.status == Some(ToolStatus::Failed));
+    assert_eq!(count(&events, failed), 2);
 }

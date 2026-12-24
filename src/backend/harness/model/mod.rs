@@ -7,6 +7,9 @@ use serde_json::{Map, Value};
 
 use self::http::Target;
 
+/// How many helpers a model has at the same time, if nobody says something else.
+pub const PARALLEL: usize = 4;
+
 /// A model on a server. Nothing in the code knows a model or a server by its name: what
 /// one needs is in these fields.
 #[derive(Clone)]
@@ -29,6 +32,8 @@ pub struct Model {
     pub thoughts: bool,
     /// It can see images.
     pub images: bool,
+    /// How many helpers may work with it at the same time.
+    pub parallel: usize,
 }
 
 impl Model {
@@ -54,6 +59,7 @@ impl Model {
             efforts: Vec::new(),
             thoughts: true,
             images: false,
+            parallel: PARALLEL,
         })
     }
 

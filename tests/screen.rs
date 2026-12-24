@@ -787,7 +787,7 @@ fn agents_and_tasks() {
     // More than one: a list.
     t.click(field("tasks 2"));
     let screen = t.wait_for("cargo test  waits since");
-    assert!(screen.contains("Helper: first  runs since"), "{screen}");
+    assert!(screen.contains("...  runs since"), "{screen}");
     assert!(screen.contains(": read file 8"), "{screen}");
     t.keys(&["Escape"]);
     t.wait("the editor", |s| !s.contains("waits since"));

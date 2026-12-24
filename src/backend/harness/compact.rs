@@ -2,11 +2,12 @@
 //! place of what is old. The file of the session keeps everything, and the user still sees
 //! it. Only the model forgets.
 
+use super::client::Failure;
 use super::context::{self, Room};
 use super::model::Model;
 use super::session::Entry;
 use super::tools::{Cancel, plan};
-use super::turn::{Failure, NO_SHELL, PLAN, Turns};
+use super::turn::{NO_SHELL, PLAN, Turns};
 use crate::model::{AgentEvent, Tokens, ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus};
 
 const QUESTION: &str = include_str!("summary.md");
@@ -68,9 +69,9 @@ impl Turns {
             self.ended(&id, self.freed(before), false);
         } else {
             let id = self.aside(SUMMARY);
-            self.aside = Some(id.clone());
+            self.client.aside = Some(id.clone());
             let text = self.summary(model, room, reason, cancel, tokens);
-            self.aside = None;
+            self.client.aside = None;
             let text = match text {
                 Ok(text) => self.frame(&text, keep, room),
                 Err(why) => {
@@ -197,6 +198,12 @@ impl Turns {
         let jobs = self.place.jobs.list_running();
         if !jobs.is_empty() {
             text.push_str(&format!("\n\n[yach: these run in the background:]\n{jobs}"));
+        }
+        let tasks = self.helpers.tasks();
+        if !tasks.is_empty() {
+            text.push_str(&format!(
+                "\n\n[yach: helpers still work on these, their answers come by themselves:]\n{tasks}"
+            ));
         }
         if self.told_to_plan {
             text.push_str(&format!("\n\n{PLAN}"));

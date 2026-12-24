@@ -3,30 +3,95 @@
 
 use serde_json::{Value, json};
 
-use super::{Intent, Job, Need, Output, Place, Spec, Tool, ToolError, text_of};
+use super::{Intent, Job, Known, Need, Output, Place, Spec, Tool, ToolError, text_of};
 use crate::model::ToolKind;
 
 pub const NAME: &str = "agent";
 
+/// A helper with a model of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    /// The name of the model.
+    pub model: String,
+    /// What it is good for, so that the model can choose.
+    pub description: String,
+}
+
 pub struct Agent(Spec);
 
 impl Agent {
-    pub fn new() -> Self {
+    pub fn new(helpers: &[Entry]) -> Self {
+        let about = "Go on meanwhile, its answer comes by itself";
+        let mut fields = json!({"task": {"type": "string"},
+                                "background": {"type": "boolean", "description": about}});
+        if !helpers.is_empty() {
+            let names: Vec<_> = helpers.iter().map(|one| one.name.as_str()).collect();
+            let about = helpers
+                .iter()
+                .map(|one| format!("{}: {}", one.name, one.description));
+            let about = about.collect::<Vec<_>>().join("; ");
+            let about = format!("Who does it. {about}. Without it one like you");
+            fields["helper"] = json!({"type": "string", "enum": names, "description": about});
+        }
         Self(Spec {
             name: NAME.into(),
             description: "Let a helper search the project and answer a question. Only its answer \
-                          comes back, so use it for broad searches whose details you do not need. \
-                          It can read and search, and knows only the task: say all that matters."
+                          comes back: for broad searches whose details you do not need. It can \
+                          only read and search, and knows only the task."
                 .into(),
             input: json!({
                 "type": "object",
-                "properties": {"task": {"type": "string"}},
+                "properties": fields,
                 "required": ["task"],
                 "additionalProperties": false
             }),
             kind: ToolKind::Agent,
         })
     }
+}
+
+/// The result of a call that did not wait.
+pub const STARTED: &str = "The helper has started. Its answer comes by itself: go on with other \
+                           work, and do not do the same. If nothing is left, end your answer, and \
+                           you get it then.";
+pub const GONE: &str = "It has no answer: yach was started again before it was done.";
+
+/// What a helper has to do.
+pub struct Task {
+    pub text: String,
+    /// `None` for one with the model of the session.
+    pub helper: Option<String>,
+    pub is_background: bool,
+}
+
+/// The task, if a call has one that a helper can start with.
+pub fn of(known: &Result<Known, ToolError>) -> Option<Task> {
+    let (tool, args) = known.as_ref().ok()?;
+    (tool.spec().name == NAME && !task(args).is_empty()).then(|| Task {
+        text: task(args).into(),
+        helper: helper(args).map(str::to_string),
+        is_background: args.get("background") == Some(&Value::Bool(true)),
+    })
+}
+
+/// The task in the arguments that a session has kept.
+pub fn task_in(arguments: &str) -> String {
+    let args = serde_json::from_str(arguments).unwrap_or_default();
+    short(task(&args))
+}
+
+/// As much of a task as tells it from others.
+pub fn short(task: &str) -> String {
+    let line = task.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(200) {
+        Some((at, _)) => format!("{}...", &line[..at]),
+        None => line,
+    }
+}
+
+fn helper(args: &Value) -> Option<&str> {
+    args.get("helper").and_then(Value::as_str)
 }
 
 pub fn task(args: &Value) -> &str {
@@ -41,10 +106,17 @@ impl Tool for Agent {
     fn view(&self, args: &Value, _: &Place) -> Intent {
         let task = task(args);
         let line = task.lines().next().unwrap_or_default();
+        let mut input = vec![("task".into(), task.into())];
+        let name = helper(args)
+            .map(|name| format!(" {name}"))
+            .unwrap_or_default();
+        if let Some(name) = helper(args) {
+            input.push(("helper".into(), name.into()));
+        }
         Intent {
-            input: vec![("task".into(), task.into())],
+            input,
             // It only does what needs no question.
-            ..Intent::new(format!("Helper: {line}"), Need::Nothing)
+            ..Intent::new(format!("Helper{name}: {line}"), Need::Nothing)
         }
     }
 

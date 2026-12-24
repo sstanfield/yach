@@ -5,19 +5,20 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use super::agent::{Helpers, is_apart};
+use super::client::{Client, Failure};
 use super::compact::{self, Reason};
 use super::context::{self, Context, LOST};
 use super::image;
 use super::mcp;
 use super::model::Model;
-use super::model::chat::{self, Delta, Parser, RawCall, Reply};
-use super::model::http::{self, Piece};
+use super::model::chat::{RawCall, Reply};
 use super::models;
 use super::permission::{self, Decision, Mode, Rules};
 use super::places;
@@ -28,28 +29,16 @@ use super::tools::{
     shell,
 };
 use super::{Answered, Common, Open, Prompt, Session};
-use crate::backend::Way;
 use crate::model::{
-    AgentEvent, Fate, MessageId, PermissionAnswer, PermissionAsk, PlanEntry, Role, SessionId,
-    SteerId, StopReason, Tokens, ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState,
-    Usage,
+    AgentEvent, Fate, PermissionAnswer, PermissionAsk, PlanEntry, Role, SessionId, SteerId,
+    StopReason, Tokens, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState, Usage,
 };
-
-/// A server that sends nothing for so long is gone. Some send a call only when it is
-/// complete, and a long one takes minutes.
-const SILENCE: Duration = Duration::from_secs(10 * 60);
 
 /// How long to wait for MCP servers without a word about it.
 const SERVER_PATIENCE: Duration = Duration::from_secs(2);
 
 /// Tokens of their tools from which the user should know about it.
 const MANY_TOKENS: usize = 5000;
-
-/// The longest pause before the next try.
-const MAX_PAUSE: Duration = Duration::from_secs(60);
-
-/// Tries before giving up on a server that never answered: the address is wrong then.
-const FIRST_TRIES: u32 = 3;
 
 /// The same call with the same result: so many of the last ones, then the model is told,
 /// and at the second number the turn ends.
@@ -85,40 +74,17 @@ const SHELL_AGAIN: &str = "[yach: the tool shell is there again.]";
 const JOBS_GONE: &str = "[yach: the program was started again. All jobs in the background have \
                          ended with it.]";
 
-/// Why there is no answer.
-pub enum Failure {
-    Cancelled,
-    /// The context is larger than the server takes.
-    TooLong(String),
-    /// It can work the next time. And how long to wait, if the server says so.
-    Later(String, Option<Duration>),
-    Final(String),
-}
-
-impl From<Failure> for StopReason {
-    fn from(failure: Failure) -> Self {
-        match failure {
-            Failure::Cancelled => Self::Cancelled,
-            Failure::TooLong(why) | Failure::Later(why, _) | Failure::Final(why) => {
-                Self::Error(why)
-            }
-        }
-    }
-}
-
 pub struct Turns {
     pub id: SessionId,
     pub session: Arc<Session>,
     pub common: Arc<Common>,
-    pub events: Sender<AgentEvent>,
+    pub client: Client,
+    pub helpers: Helpers,
     pub place: Place,
     pub context: Context,
     pub journal: Journal,
     pub rules: Rules,
-    pub next_message: u64,
     pub next_tool: u64,
-    /// A request has worked. Then a server that does not answer will come back.
-    pub has_worked: bool,
     /// The model knows that nothing may be changed.
     pub told_to_plan: bool,
     /// The last one that the model wrote, and whether that was in this turn.
@@ -135,8 +101,6 @@ pub struct Turns {
     pub servers: Vec<String>,
     /// Entries that wait until they can follow a prompt or the results of all calls.
     pub pending: Vec<Entry>,
-    /// Where an answer is shown that is not for the user.
-    pub aside: Option<ToolId>,
 }
 
 /// The tools of a server.
@@ -169,8 +133,7 @@ pub fn own_command(prompt: &str) -> Option<Own<'_>> {
 
 impl Turns {
     pub fn send(&self, event: AgentEvent) {
-        // Nobody listens any more: the turn is cancelled as well.
-        let _ = self.events.send(event);
+        self.client.send(event);
     }
 
     /// The model gets this, and the session keeps it.
@@ -205,6 +168,7 @@ impl Turns {
 
     /// What happened in the background. It follows the results of all calls.
     fn tell_news(&mut self) {
+        self.collect();
         let news = self.place.jobs.news();
         self.pending.extend(news.into_iter().map(Entry::Note));
     }
@@ -230,6 +194,9 @@ impl Turns {
         let mut plans = HashMap::new();
         // Of jobs: the calls, how many were started, and whether the model thinks they run.
         let (mut jobs, mut started, mut runs) = (HashSet::new(), 0, false);
+        // Helpers in the background, by their call: the task, and where they are shown.
+        let mut helpers: HashMap<String, (String, ToolId)> = HashMap::new();
+        let mut tasks = HashMap::new();
         let mut used = None;
         for entry in entries {
             if let (Entry::Prompt(text), true) = (&entry, self.context.is_empty()) {
@@ -279,11 +246,26 @@ impl Turns {
                         if let Some(plan) = plan_of(&known) {
                             plans.insert(call.id.clone(), plan);
                         }
+                        if call.name == agent::NAME {
+                            tasks.insert(call.id.clone(), agent::task_in(&call.arguments));
+                        }
                         if is_background(&known) {
                             jobs.insert(call.id.clone());
                         }
                         self.tool_event(&id, self.announced(&call.name, &call.arguments, &known));
                         tools.insert(call.id, id);
+                    }
+                }
+                Entry::Helper {
+                    id, text, failed, ..
+                } => {
+                    if let Some((_, id)) = helpers.remove(&id) {
+                        self.ended(&id, text, failed);
+                    }
+                }
+                Entry::Result { id, text, .. } if text == agent::STARTED => {
+                    if let (Some(task), Some(tool)) = (tasks.remove(&id), tools.remove(&id)) {
+                        helpers.insert(id, (task, tool));
                     }
                 }
                 Entry::Result { id, text, failed } => {
@@ -298,6 +280,15 @@ impl Turns {
                     plan.into_iter().for_each(|plan| self.set_plan(plan));
                 }
             }
+        }
+        for (id, (task, tool)) in helpers {
+            self.ended(&tool, agent::GONE.into(), true);
+            self.pending.push(Entry::Helper {
+                id,
+                task,
+                text: agent::GONE.into(),
+                failed: true,
+            });
         }
         self.place.jobs.skip(started);
         if runs {
@@ -335,40 +326,20 @@ impl Turns {
 
     /// A message of its own.
     fn text(&mut self, role: Role, text: String) {
-        self.next_message += 1;
+        self.client.next_message += 1;
         if !text.is_empty() {
             self.send(AgentEvent::Text {
                 session: self.id.clone(),
                 role,
-                message: Some(self.message()),
+                message: Some(self.client.message()),
                 text,
             });
         }
     }
 
-    fn message(&self) -> MessageId {
-        MessageId(format!("m{}", self.next_message))
-    }
-
     pub fn tool_id(&mut self) -> ToolId {
         self.next_tool += 1;
         ToolId(format!("t{}", self.next_tool))
-    }
-
-    pub fn ended(&self, id: &ToolId, text: String, failed: bool) {
-        let status = if failed {
-            ToolStatus::Failed
-        } else {
-            ToolStatus::Completed
-        };
-        self.tool_event(
-            id,
-            ToolPatch {
-                status: Some(status),
-                content: Some(vec![ToolContent::Text(text)]),
-                ..ToolPatch::default()
-            },
-        );
     }
 
     /// Work until the session is closed.
@@ -409,6 +380,12 @@ impl Turns {
                 self.flush();
                 loop {
                     let reason = self.turn(&cancel, &mut tokens);
+                    if reason != StopReason::Done {
+                        self.stop_helpers();
+                    }
+                    let more = std::mem::take(&mut self.helpers.tokens);
+                    tokens.total += more.total;
+                    tokens.written += more.written;
                     // Prompts that came with the last answer go on in the same turn.
                     let goes_on = reason == StopReason::Done && !cancel.is_cancelled();
                     if self.session.end_turn(goes_on) {
@@ -468,7 +445,7 @@ impl Turns {
         for entry in entries {
             let (sender, listed) = mpsc::channel();
             let servers = Arc::clone(&self.common.servers);
-            let (one, place) = (entry.clone(), self.place.for_server());
+            let (one, place) = (entry.clone(), self.place.apart());
             thread::spawn(move || {
                 // Nobody has to cancel it: it has a limit, and ends when the servers do.
                 let _ = sender.send(servers.list(&one, &place, &Cancel::default()));
@@ -683,7 +660,7 @@ impl Turns {
 
     /// Write what waits, where it fits: not before the first prompt, which is the title,
     /// and not between a call and its result.
-    fn flush(&mut self) {
+    pub fn flush(&mut self) {
         if !self.context.is_empty() && self.context.open().is_empty() {
             for entry in std::mem::take(&mut self.pending) {
                 self.record(&entry, true);
@@ -691,7 +668,7 @@ impl Turns {
         }
     }
 
-    fn take_steers(&mut self) {
+    pub fn take_steers(&mut self) {
         let steers = self.session.take_steers();
         self.take(steers);
     }
@@ -765,6 +742,13 @@ impl Turns {
                 } else if reply.finish.as_deref() == Some("content_filter") {
                     return StopReason::Refused;
                 } else {
+                    // Their answers are why it has started them.
+                    if self.wait_for_helpers(cancel) {
+                        continue;
+                    }
+                    if cancel.is_cancelled() {
+                        return StopReason::Cancelled;
+                    }
                     if reply.text.is_empty() {
                         self.send(AgentEvent::Warning("the model gave an empty answer".into()));
                     }
@@ -779,7 +763,7 @@ impl Turns {
             }
             cut = 0;
             (has_worked, reminders) = (true, 0);
-            self.calls(&reply, model, cancel, tokens, &mut last);
+            self.calls(&reply, model, cancel, &mut last);
             if cancel.is_cancelled() {
                 return StopReason::Cancelled;
             }
@@ -830,8 +814,14 @@ impl Turns {
     /// The one that the user has chosen, and as much as it should think.
     fn model(&self, cancel: &Cancel) -> Result<Model, Failure> {
         let chosen = self.session.settings();
+        let model = self.ready(chosen.model, cancel)?;
+        Ok(model.with_effort(chosen.effort.as_deref()))
+    }
+
+    /// A model that can be asked: its server may have to say first what it has.
+    pub fn ready(&self, index: usize, cancel: &Cancel) -> Result<Model, Failure> {
         let models = &self.common.models;
-        let known = || models.get(chosen.model);
+        let known = || models.get(index);
         let mut model = known().ok_or_else(|| Failure::Final("there is no model".into()))?;
         if model.id.is_empty() {
             // The server may be there now, or have only one.
@@ -842,7 +832,7 @@ impl Turns {
                 Failure::Final(format!("no model is chosen, and {why}. {hint}"))
             })?;
             models.learn(&model, &list);
-            let options = super::options(&self.common, &self.id, &chosen);
+            let options = super::options(&self.common, &self.id, &self.session.settings());
             self.send(options);
             model = known().ok_or(Failure::Cancelled)?;
             if model.id.is_empty() {
@@ -853,7 +843,7 @@ impl Turns {
                 }));
             }
         }
-        Ok(model.with_effort(chosen.effort.as_deref()))
+        Ok(Model::clone(&model))
     }
 
     /// The next answer to all that was said, with room for it.
@@ -886,145 +876,27 @@ impl Turns {
         }
     }
 
-    /// Ask until there is an answer. A server that is away or busy gets time.
     pub fn ask(&mut self, model: &Model, body: &[u8], cancel: &Cancel) -> Result<Reply, Failure> {
-        let start = Instant::now();
-        let mut tries = 0;
-        loop {
-            let (why, wait) = match self.ask_once(model, body, cancel) {
-                Err(Failure::Later(why, wait)) => (why, wait),
-                other => {
-                    self.has_worked |= other.is_ok();
-                    return other;
-                }
-            };
-            tries += 1;
-            let is_hopeless = !self.has_worked && tries >= FIRST_TRIES;
-            let pause = self.common.pause * 2_u32.saturating_pow(tries.min(16) - 1);
-            // A server may say 0 seconds, again and again.
-            let pause = wait.map_or(pause, |wait| wait.max(self.common.pause));
-            let pause = pause.min(MAX_PAUSE);
-            if is_hopeless || start.elapsed() + pause > self.common.patience {
-                return Err(Failure::Final(why));
-            }
-            let text = format!("{why}. Trying again in {:.0} s", pause.as_secs_f32().ceil());
-            // The user needs to know once.
-            self.send(match tries {
-                1 => AgentEvent::Warning(text),
-                _ => AgentEvent::Log(text),
-            });
-            let until = Instant::now() + pause;
-            loop {
-                if cancel.is_cancelled() {
-                    return Err(Failure::Cancelled);
-                }
-                if Instant::now() >= until {
-                    break;
-                }
-                std::thread::sleep(TICK.min(pause));
-            }
-        }
-    }
-
-    fn ask_once(&mut self, model: &Model, body: &[u8], cancel: &Cancel) -> Result<Reply, Failure> {
-        if let Some(tap) = &self.common.tap {
-            tap(Way::ToAgent, body);
-        }
-        self.next_message += 1;
-        let answer = http::post(
-            &model.target,
-            "/chat/completions",
-            model.key.as_deref(),
-            body.to_vec(),
-        );
-        let mut parser = Parser::new(self.common.tap.clone());
-        let mut refusal: Option<(u16, Option<Duration>, Vec<u8>)> = None;
-        let mut heard = Instant::now();
-        loop {
-            if cancel.is_cancelled() {
-                if self.aside.is_none() {
-                    // The user has seen this part, so the model should know it too.
-                    let reply = Reply {
-                        text: parser.text().into(),
-                        ..Reply::default()
-                    };
-                    self.record(&entry(&reply, Vec::new(), model), false);
-                }
-                return Err(Failure::Cancelled);
-            }
-            let piece = match answer.next(TICK) {
-                Some(piece) => piece.map_err(|why| Failure::Later(why, None))?,
-                None if heard.elapsed() >= SILENCE => {
-                    let minutes = SILENCE.as_secs() / 60;
-                    let why = format!("the model server sent nothing for {minutes} minutes");
-                    return Err(Failure::Later(why, None));
-                }
-                None => continue,
-            };
-            heard = Instant::now();
-            match (piece, &mut refusal) {
-                (Piece::Status(200..=299, _), _) => {}
-                (Piece::Status(status, later), _) => refusal = Some((status, later, Vec::new())),
-                (Piece::Data(part), Some((_, _, text))) => {
-                    let room = (64 * 1024_usize).saturating_sub(text.len());
-                    text.extend(part.into_iter().take(room));
-                }
-                (Piece::Data(part), None) => {
-                    let deltas = parser.feed(&part).map_err(|why| {
-                        if chat::is_too_long(&why) {
-                            Failure::TooLong(why)
-                        } else {
-                            Failure::Final(why)
-                        }
-                    })?;
-                    self.show(deltas);
-                }
-                (Piece::End, None) => {
-                    let (reply, deltas) =
-                        parser.finish().map_err(|why| Failure::Later(why, None))?;
-                    self.show(deltas);
-                    return Ok(reply);
-                }
-                (Piece::End, Some((status, later, text))) => {
-                    return Err(refused(model, *status, *later, text));
-                }
-            }
-        }
-    }
-
-    fn show(&self, deltas: Vec<Delta>) {
-        for delta in deltas {
-            let (role, text) = match delta {
-                Delta::Text(text) => (Role::Agent, text),
-                Delta::Thought(text) => (Role::Thought, text),
-            };
-            if let Some(id) = &self.aside {
-                if role == Role::Agent {
-                    let patch = ToolPatch {
-                        live_output: Some(text),
-                        ..ToolPatch::default()
-                    };
-                    self.tool_event(id, patch);
-                }
-                continue;
-            }
-            self.send(AgentEvent::Text {
-                session: self.id.clone(),
-                role,
-                message: Some(self.message()),
+        let answer = self.client.ask(model, body, cancel);
+        if let Some(text) = self.client.partial.take() {
+            // The user has seen this part, so the model should know it too.
+            let reply = Reply {
                 text,
-            });
+                ..Reply::default()
+            };
+            self.record(&entry(&reply, Vec::new(), model), false);
         }
+        answer
     }
 
     // ----- tools -----
 
     pub fn tool_event(&self, id: &ToolId, patch: ToolPatch) {
-        self.send(AgentEvent::Tool {
-            session: self.id.clone(),
-            id: id.clone(),
-            patch,
-        });
+        self.client.tool_event(id, patch);
+    }
+
+    pub fn ended(&self, id: &ToolId, text: String, failed: bool) {
+        self.client.ended(id, text, failed);
     }
 
     /// How a call is shown first.
@@ -1050,14 +922,7 @@ impl Turns {
     }
 
     /// Run the calls of an answer, one after another. Each one gets a result.
-    fn calls(
-        &mut self,
-        reply: &Reply,
-        model: &Model,
-        cancel: &Cancel,
-        tokens: &mut Tokens,
-        last: &mut VecDeque<u64>,
-    ) {
+    fn calls(&mut self, reply: &Reply, model: &Model, cancel: &Cancel, last: &mut VecDeque<u64>) {
         let mut calls = Vec::new();
         for raw in &reply.calls {
             let RawCall {
@@ -1083,7 +948,33 @@ impl Turns {
         }
         let list = calls.iter().map(|(call, ..)| call.clone()).collect();
         self.record(&entry(reply, list, model), model.thoughts);
+        // Helpers work while the other calls run.
+        let mut waiting = Vec::new();
+        let mut others = Vec::new();
         for (call, id, known) in calls {
+            let Some(task) = agent::of(&known) else {
+                others.push((call, id, known));
+                continue;
+            };
+            let started = self.helper_model(&task, model, cancel).and_then(|own| {
+                if !is_apart(&own, model) {
+                    return Ok(None);
+                }
+                let answer = self.start_helper(&id, &call.id, task, (own, model), cancel)?;
+                Ok(Some(answer))
+            });
+            match started {
+                // In its turn, the model waits for it.
+                Ok(None) => others.push((call, id, known)),
+                Ok(Some(Some(answer))) => waiting.push((call, id, answer)),
+                Ok(Some(None)) => self.result(call, agent::STARTED.into(), false, last),
+                Err(ToolError(why)) => {
+                    self.ended(&id, why.clone(), true);
+                    self.result(call, why, true, last);
+                }
+            }
+        }
+        for (call, id, known) in others {
             let plan = plan_of(&known);
             self.place.sees = model.images.then(|| {
                 let waiting = self.pending.iter().map(|entry| match entry {
@@ -1093,7 +984,7 @@ impl Turns {
                 let used = self.context.image_bytes() + waiting.sum::<usize>();
                 image::MAX_ALL.saturating_sub(used)
             });
-            let (failed, mut text) = match self.call(&id, known, model, cancel, tokens) {
+            let (failed, mut text) = match self.call(&id, known, model, cancel) {
                 Ok(Output {
                     text,
                     is_stopped,
@@ -1109,12 +1000,21 @@ impl Turns {
             if let Some(plan) = plan.filter(|_| !failed) {
                 self.set_plan(plan);
             }
-            watch(last, &call, &mut text);
-            let id = call.id;
-            self.record(&Entry::Result { id, text, failed }, true);
+            self.result(call, text, failed, last);
+        }
+        for (call, id, answer) in waiting {
+            let (failed, text) = self.helped(&id, &answer);
+            self.result(call, text, failed, last);
         }
         self.tell_news();
         self.flush();
+    }
+
+    /// Keep the result of a call.
+    fn result(&mut self, call: Call, mut text: String, failed: bool, last: &mut VecDeque<u64>) {
+        watch(last, &call, &mut text);
+        let id = call.id;
+        self.record(&Entry::Result { id, text, failed }, true);
     }
 
     /// Show a question and wait for its answer.
@@ -1168,7 +1068,6 @@ impl Turns {
         known: Result<Known, ToolError>,
         model: &Model,
         cancel: &Cancel,
-        tokens: &mut Tokens,
     ) -> Result<Output, ToolError> {
         let (tool, args) = known?;
         let stopped = || ToolError("Not run: the user stopped the turn.".into());
@@ -1235,7 +1134,20 @@ impl Turns {
             return self.question(id, &args, &intent, cancel);
         }
         if tool.spec().name == agent::NAME {
-            return self.agent(id, agent::task(&args), model, cancel, tokens);
+            let known = Ok((tool, args));
+            let task = agent::of(&known).map(|task| agent::Task {
+                is_background: false,
+                ..task
+            });
+            let task = task.ok_or_else(|| ToolError("The task is empty.".into()))?;
+            let own = self.helper_model(&task, model, cancel)?;
+            let Some(answer) = self.start_helper(id, "", task, (own, model), cancel)? else {
+                return Err(ToolError("There is no helper.".into()));
+            };
+            return match self.helped(id, &answer) {
+                (false, text) => Ok(Output::text(text)),
+                (true, text) => Err(ToolError(text)),
+            };
         }
         // As it is now, also if the user changed it while the question was open.
         self.place.sandboxed = self.session.settings().sandbox;
@@ -1308,32 +1220,6 @@ pub fn as_kept(raw: &RawCall, known: &Result<Known, ToolError>) -> (String, Stri
     match known {
         Ok((tool, args)) => (tool.spec().name.to_string(), args.to_string()),
         Err(_) => (raw.name.clone(), valid(&raw.arguments)),
-    }
-}
-
-/// An error status, and whether another try can help.
-fn refused(model: &Model, status: u16, later: Option<Duration>, body: &[u8]) -> Failure {
-    let said = match chat::error_message(body) {
-        text if text.is_empty() => format!("status {status}"),
-        text => format!("status {status}, {text}"),
-    };
-    let server = model.target.authority();
-    match status {
-        400 | 413 | 422 | 500 if chat::is_too_long(&said) => Failure::TooLong(format!(
-            "{server} says that the context is too long: {said}"
-        )),
-        408 | 429 | 500 | 502..=504 | 529 => {
-            Failure::Later(format!("{server} cannot answer now: {said}"), later)
-        }
-        401 | 403 => Failure::Final(format!(
-            "{server} does not accept the key: {said}. Check \"key\" or \"key_env\" of the model {:?}",
-            model.name
-        )),
-        404 => Failure::Final(format!(
-            "{server} does not know this: {said}. Check \"url\" and \"model\" of the model {:?}",
-            model.name
-        )),
-        _ => Failure::Final(format!("{server} refuses the request: {said}")),
     }
 }
 

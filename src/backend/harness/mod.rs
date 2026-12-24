@@ -8,6 +8,7 @@
 //! show.
 
 mod agent;
+mod client;
 mod compact;
 mod context;
 mod image;
@@ -43,6 +44,7 @@ use self::permission::Rules;
 use self::sandbox::Sandbox;
 use self::session::{Entry, Journal, Loaded};
 pub use self::tools::Entry as ToolEntry;
+pub use self::tools::agent::Entry as HelperEntry;
 use self::tools::{Cancel, Jobs, Place, Seen, TICK, Tools};
 use self::turn::Turns;
 use super::{Backend, BackendError, EventSink, Tap};
@@ -103,6 +105,8 @@ pub struct Settings {
     /// The same for the mode `auto`, and how long a turn may take. `None` is no limit.
     pub auto_steps: Option<u32>,
     pub auto_time: Option<Duration>,
+    /// Helpers with a model of their own, besides the one with the model of the session.
+    pub helpers: Vec<HelperEntry>,
     /// How long to wait for a server that is away.
     pub patience: Duration,
     /// The first pause before another try, the next ones are longer.
@@ -133,6 +137,7 @@ impl Settings {
             max_steps: 100,
             auto_steps: None,
             auto_time: None,
+            helpers: Vec::new(),
             patience: Duration::from_secs(60 * 60),
             pause: Duration::from_secs(1),
             answer_time: Duration::from_secs(10 * 60),
@@ -162,6 +167,7 @@ struct Common {
     max_steps: u32,
     auto_steps: Option<u32>,
     auto_time: Option<Duration>,
+    helpers: Vec<HelperEntry>,
     patience: Duration,
     pause: Duration,
     answer_time: Duration,
@@ -355,6 +361,7 @@ impl HarnessBackend {
             max_steps,
             auto_steps,
             auto_time,
+            helpers,
             patience,
             pause,
             answer_time,
@@ -415,6 +422,7 @@ impl HarnessBackend {
                 max_steps,
                 auto_steps,
                 auto_time,
+                helpers,
                 patience,
                 pause,
                 answer_time,
@@ -503,7 +511,7 @@ impl HarnessBackend {
             }
             let (others, readable) = open_directories(&common, &cwd, &mut warnings);
             let (commands, servers) = brought(&common, &cwd, &mut warnings);
-            let tools = Tools::new(common.shell, &commands);
+            let tools = Tools::new(common.shell, &common.helpers, &commands);
             let mut turns = Turns {
                 place: Place {
                     cwd,
@@ -522,9 +530,7 @@ impl HarnessBackend {
                 context: Context::new(system, tools.declared()),
                 journal,
                 rules: Rules::default(),
-                next_message: 0,
                 next_tool: 0,
-                has_worked: false,
                 told_to_plan: false,
                 plan: Vec::new(),
                 has_planned: false,
@@ -534,11 +540,19 @@ impl HarnessBackend {
                 starting: Vec::new(),
                 servers: Vec::new(),
                 pending: Vec::new(),
-                aside: None,
                 id: id.clone(),
                 session: Arc::clone(&session),
+                client: client::Client {
+                    id: id.clone(),
+                    common: Arc::clone(&common),
+                    events: events.clone(),
+                    next_message: 0,
+                    has_worked: false,
+                    aside: None,
+                    partial: None,
+                },
+                helpers: agent::Helpers::default(),
                 common,
-                events: events.clone(),
             };
             // Meanwhile the user can write. The first request waits for them.
             turns.start_servers(servers);

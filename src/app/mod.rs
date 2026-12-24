@@ -290,6 +290,9 @@ enum List {
     Overwrite(PathBuf),
 }
 
+/// Characters of a title in the list of tasks.
+const LISTED_TITLE: usize = 36;
+
 /// How much there is to save.
 type Progress = (u32, usize, u64);
 
@@ -704,7 +707,13 @@ impl App {
             if let Some(last) = last {
                 detail.push_str(&format!(": {last}"));
             }
-            Some((*at, item(&tool.title, &detail)))
+            // What it does now is the news, so it has to fit too.
+            let mut title = SafeText::one_line(&tool.title).as_str().to_string();
+            if let Some((end, _)) = title.char_indices().nth(LISTED_TITLE) {
+                title.truncate(end);
+                title.push_str("...");
+            }
+            Some((*at, item(&title, &detail)))
         };
         let (blocks, items) = blocks.iter().filter_map(one).unzip();
         self.show("Tasks", items, 0, List::Blocks(blocks));

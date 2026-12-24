@@ -62,6 +62,7 @@ and yach does not change it.
 | `read` | A list of directories that may be read without a question | Only what [SANDBOX.md](SANDBOX.md) lists |
 | `write` | A list of directories that count as projects, besides the one yach starts in | None |
 | `tools` | Names, each with a command that the model can use as a tool, see below | None |
+| `helpers` | Names, each with a model that the main one can give tasks to, see below | One with the model of the session |
 | `mcpServers` | Names, each with a program that brings tools over MCP, see below | None |
 | `trusted` | A list of directories. Projects in them may bring tools and MCP servers of their own. | None |
 | `auto` | `steps` and `minutes`, limits of a turn in the mode `auto` | No limits |
@@ -87,6 +88,7 @@ Directories start with `/` or `~/`. `sandbox` with a program of your own is in
 | `context` | How many tokens fit | What the server's list says |
 | `efforts` | What `/effort` offers, see below | `[none, low, medium, high, xhigh]` |
 | `images` | `true` if the model can see images. Then `read` shows it PNG, JPEG, GIF and WebP files up to 4 MiB, and images from MCP servers. | `false` |
+| `parallel` | How many helpers may work with this model at the same time, 1 to 16. `off` is 1: for a server that does one thing at a time. | `4` |
 | `thoughts` | `true` or `false`, whether the model gets its own thoughts back | `true` |
 | `request` | Fields that are added to every request. `null` removes one that yach sends. | Nothing |
 
@@ -101,6 +103,35 @@ write it down. Ollama cuts off the start of a conversation without an error.
 **The key in the file** is fine for a server on your own machine. Otherwise use `key_env`: yach
 hides that variable from the commands of the agent. It cannot hide the file from them, they may
 read what you may read. If the file has a key: `chmod 600 ~/.config/yach/config.yaml`.
+
+### Helpers
+
+The model can give a search to a helper, with the tool `agent`. A helper has a context of its own,
+can only read and search, and asks nothing. Several work at the same time, and the model can go on
+meanwhile. There is always one with the model of the session. More of them can spread the work over
+other machines, or a mix of local and hosted models:
+
+```yaml
+models:
+  desk: {url: "http://127.0.0.1:8000/v1", model: some-model, parallel: off}
+  rack: {url: "http://192.168.1.5:8080/v1", model: other-model, parallel: 2}
+  cloud: {url: "https://api.example.com/v1", model: big-model, key_env: EXAMPLE_KEY}
+helpers:
+  quick: {model: rack, description: Find names and files}
+  deep: {model: cloud, description: Questions about how the code works}
+```
+
+| Key | Value | Without it |
+|---|---|---|
+| `model` | A name of `models`, or `NAME/MODEL` for another one of its server | It has to be there |
+| `description` | When to use it. The main model reads this to choose. | It has to be there |
+
+- **`parallel` belongs to the model**, since the server is what gets busy. It counts the helpers and
+  not the main model. More of them wait for their turn.
+- With `parallel: off` the main model waits for a helper on its own server. One on another server
+  still works at the same time.
+- A helper reads your files, and what it reads goes to its server. Think about that before you make
+  one with a hosted model.
 
 ### Efforts
 
