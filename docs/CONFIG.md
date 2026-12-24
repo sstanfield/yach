@@ -57,7 +57,7 @@ and yach does not change it.
 | `model` | The one to start with: a name in `models`, or `NAME/MODEL` for any model of that server | The first name in the alphabet |
 | `mode` | `plan`, `ask`, `edit` or `auto`, what may happen without a question | `ask` |
 | `effort` | How much the model thinks, one of its `efforts` | `default` |
-| `sandbox` | `on`, `offline` (no network), `off`, or a name in `sandboxes`, see below | `on` if the system has one, else `off` with a warning |
+| `sandbox` | `on`, `offline` (no network), `off`, a name in `sandboxes`, or a program of your own as a list, see below | `on` if the system has one, else `off` with a warning |
 | `sandboxes` | Names, each with a program of your own that is put in front of commands, see below | None |
 | `shell` | `on` or `off`, whether the model can run any command. `/shell` changes it for a session. | `on` |
 | `read` | A list of directories that may be read without a question | Only what [SANDBOX.md](SANDBOX.md) lists |
@@ -365,7 +365,7 @@ read in the same way, and may even have comments.
 - Lists: `[a, b]`, or a line with `- ` for each. `{a: 1, b: 2}` for keys in one line.
 - `# comments`, at the start of a line or after a space.
 - A text needs quotes, `"…"` or `'…'`, only if it has `: ` or ` #` in it, starts with a character
-  such as `*`, `&`, `!`, `@`, `%`, `{` or `[`, or is `true`, `null` or `~` and meant as a text. In
+  such as `*`, `&`, `!`, `@`, `%`, `{` or `[`, or is `true`, `null`, `~` or a number (`12`, `.5`, `0x1f`) and meant as a text. In
   brackets also if it has a comma or a bracket.
 - `true` and `false` can also be `on` and `off`, but not inside of `request`, `efforts` and `input`:
   what is there goes on as it is, and `on` can be a text for the server.

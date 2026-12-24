@@ -35,6 +35,10 @@ impl Glob {
         if text.trim().is_empty() {
             return Err("The pattern for names is empty.".into());
         }
+        if text.starts_with('!') {
+            // For rg it means all others. A letter would find nothing without a word about it.
+            return Err("A pattern for names cannot leave out some with !.".into());
+        }
         if text.len() > MAX_LENGTH {
             return Err(format!(
                 "The pattern for names is longer than {MAX_LENGTH} bytes."
@@ -252,6 +256,7 @@ mod tests {
             no.iter().for_each(|p| assert!(!made.fits(p), "{glob} {p}"));
         }
         assert!(Glob::new("  ").is_err());
+        assert!(Glob::new("!*.txt").is_err());
         assert!(Glob::new(&"{a,b}".repeat(7)).is_err());
         assert!(Glob::new(&"{a}".repeat(100_000)).is_err());
     }

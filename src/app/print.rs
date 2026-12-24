@@ -38,7 +38,10 @@ pub fn run(prompt: &str, mut start: super::Start, cwd: &Path) -> Result<(), Stri
     let on_signal = thread::spawn(move || {
         let mut signal = [0];
         if signals.read_exact(&mut signal).is_ok() {
-            stop(&to_stop);
+            if !stop(&to_stop) {
+                // The main thread stops it, and is over soon. If not, this is.
+                thread::sleep(Duration::from_secs(10));
+            }
             std::process::exit(128 + i32::from(signal[0]));
         }
     });

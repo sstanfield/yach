@@ -49,7 +49,11 @@ fn before(path: &Path, shown: &str, place: &Place) -> Result<Option<fs::Metadata
     match place.seen.is_same(path, Stamp::from(&data)) {
         Some(true) => match place.seen.unseen(path) {
             None => Ok(Some(data)),
-            Some(line) => Err(ToolError(format!(
+            Some((line, true)) => Err(ToolError(format!(
+                "Line {line} of {shown} is too long to read, and this would replace all of it. Use \
+                 a command to replace it, or edit to change a part."
+            ))),
+            Some((line, false)) => Err(ToolError(format!(
                 "You have not read all of {shown}, and this would replace all of it. Read it from \
                  line {line} on first, or use edit to change a part."
             ))),
@@ -197,6 +201,27 @@ mod tests {
         for path in [".agents/new", ".agents/a/b", "real/new"] {
             assert!(matches!(need(path), Ok(Need::WriteOutside(_))), "{path}");
         }
+        fs::remove_file(cwd.join(".agents")).unwrap();
+        fs::create_dir_all(cwd.join(".agents/skills")).unwrap();
+        fs::create_dir_all(cwd.join("one")).unwrap();
+        run("read", json!({"path": "real/yach.yaml"}), &p.place).unwrap();
+        symlink("../real/yach.yaml", cwd.join(".agents/yach.yaml")).unwrap();
+        symlink("../../one", cwd.join(".agents/skills/one")).unwrap();
+        // It would be about everything.
+        symlink("..", cwd.join(".agents/all")).unwrap();
+        for path in [
+            ".agents/yach.yaml",
+            "real/yach.yaml",
+            "one/SKILL.md",
+            ".agents/all/x",
+        ] {
+            assert!(
+                matches!(need(path), Ok(Need::WriteOutside(_))),
+                "{path}: {:?}",
+                need(path)
+            );
+        }
+        assert_eq!(need("real/new").unwrap(), Need::Write);
         symlink("../real", cwd.join(".git/hooks")).unwrap();
         assert!(need(".git/hooks/pre-commit").is_err());
     }
@@ -228,6 +253,18 @@ mod tests {
         read(json!({"path": "a", "limit": 1}));
         edit("fifty", "50");
         assert!(write(&p, "a", "x").contains("from line 1 on"));
+        // One that no `read` shows as a whole, nor in a small context.
+        for (text, room) in [("x".repeat(60_000), usize::MAX), ("y".repeat(9000), 8000)] {
+            fs::write(&file, format!("{text}\nend\n")).unwrap();
+            let mut place = p.place.apart();
+            place.room = room;
+            let read = |args| run("read", args, &place).unwrap().text;
+            assert!(read(json!({"path": "a"})).len() <= room.min(60_000));
+            read(json!({"path": "a", "offset": 2}));
+            let args = json!({"path": "a", "content": "x"});
+            let ToolError(error) = run("write", args, &place).unwrap_err();
+            assert!(error.contains("Line 1 of a is too long"), "{error}");
+        }
         // The advice for others cannot be to read them.
         fs::write(p.place.cwd.join("b"), b"\0\x01").unwrap();
         assert!(write(&p, "b", "x").contains("Use a command"));

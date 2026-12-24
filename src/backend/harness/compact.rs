@@ -87,7 +87,7 @@ impl Turns {
         }
         let now = self.context.size();
         self.usage(Some(now), model.context);
-        if reason == Reason::Full && now > room.limit() {
+        if reason == Reason::Full && !self.context.fits(room) {
             return Err(Failure::Final(format!(
                 "the instructions and the last messages alone fill the context of {} tokens. \
                  Use a model with a larger one, or shorter files with instructions",

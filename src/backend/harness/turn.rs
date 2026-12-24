@@ -975,13 +975,14 @@ impl Turns {
         let (mut has_worked, mut reminders) = (false, 0);
         let mut last = VecDeque::new();
         let (mut cut, mut told_in_text) = (0, false);
-        let mut steps = 0;
+        // In the mode auto, and in the others.
+        let (mut alone, mut watched) = (0, 0);
         let start = Instant::now();
         loop {
             let settings = self.session.settings();
-            let limit = match settings.mode {
-                Mode::Auto => self.common.auto_steps,
-                Mode::Plan | Mode::Ask | Mode::Edit => Some(self.common.max_steps),
+            let (limit, steps) = match settings.mode {
+                Mode::Auto => (self.common.auto_steps, &mut alone),
+                Mode::Plan | Mode::Ask | Mode::Edit => (Some(self.common.max_steps), &mut watched),
             };
             let time = self
                 .common
@@ -991,10 +992,10 @@ impl Turns {
             if self.until.is_some_and(|until| Instant::now() >= until) {
                 return StopReason::Other("the time for a turn in the mode auto is over".into());
             }
-            if limit.is_some_and(|limit| steps >= limit) {
+            if limit.is_some_and(|limit| *steps >= limit) {
                 return StopReason::MaxRequests;
             }
-            steps += 1;
+            *steps += 1;
             let model = match self.model(cancel) {
                 Ok(model) => model,
                 Err(why) => return why.into(),
@@ -1136,7 +1137,7 @@ impl Turns {
         cancel: &Cancel,
         tokens: &mut Tokens,
     ) -> Result<Reply, Failure> {
-        if self.context.size() > compact::room(model).limit() {
+        if self.context.is_full(compact::room(model)) {
             self.compact(model, Reason::Full, cancel, tokens)?;
         }
         match self.ask(model, &self.context.request(model), cancel) {
@@ -1231,6 +1232,8 @@ impl Turns {
         // Helpers work while the other calls run.
         let mut waiting = Vec::new();
         let mut others = Vec::new();
+        let room = compact::room(model);
+        let mut used = 0;
         for (call, id, known) in calls {
             let Some(task) = agent::of(&known) else {
                 others.push((call, id, known));
@@ -1256,6 +1259,7 @@ impl Turns {
         }
         for (call, id, known) in others {
             let plan = plan_of(&known);
+            self.place.room = room.next_result(used);
             self.place.sees = model.images.then(|| {
                 let waiting = self.pending.iter().map(|entry| match entry {
                     Entry::Image(image) => image.url().len(),
@@ -1275,7 +1279,8 @@ impl Turns {
                 }
                 Err(ToolError(text)) => (true, text),
             };
-            tools::limit(&mut text, compact::room(model).result());
+            tools::limit(&mut text, self.place.room);
+            used += text.len();
             self.ended(&id, text.clone(), failed);
             if let Some(plan) = plan.filter(|_| !failed) {
                 self.set_plan(plan);
@@ -1283,7 +1288,9 @@ impl Turns {
             self.result(call, text, failed, last);
         }
         for (call, id, answer) in waiting {
-            let (failed, text) = self.helped(&id, &answer);
+            let (failed, mut text) = self.helped(&id, &answer);
+            tools::limit(&mut text, room.next_result(used));
+            used += text.len();
             self.result(call, text, failed, last);
         }
         self.tell_news();

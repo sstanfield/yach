@@ -94,7 +94,15 @@ impl Room {
 
     /// The most of one result, in bytes.
     pub fn result(self) -> usize {
-        usize::try_from(self.window / 4).map_or(usize::MAX, |tokens| tokens * PER_TOKEN)
+        usize::try_from(self.window / 4).map_or(usize::MAX, |t| t.saturating_mul(PER_TOKEN))
+    }
+
+    /// The same when other results of the same answer have used so much. All of them have to fit,
+    /// or they would go before the model has read them. Each one has some, to say what is missing.
+    pub fn next_result(self, used: usize) -> usize {
+        let all = self.result().saturating_mul(2);
+        all.saturating_sub(used)
+            .clamp(self.result() / 16, self.result())
     }
 }
 
@@ -270,9 +278,50 @@ impl Context {
         start
     }
 
+    /// The answer whose results the model has not read yet, if it is the last one.
+    fn unread(&self) -> Option<usize> {
+        let last = self.last_answer();
+        let results = self.messages.get(last..).unwrap_or_default();
+        let has_some = results.iter().any(|message| message["role"] == "tool");
+        last.checked_sub(1).filter(|_| has_some)
+    }
+
+    /// The size without the messages before this one.
+    fn without(&self, start: usize) -> u64 {
+        let before = self.messages.iter().take(start).map(size).sum();
+        self.size().saturating_sub(self.share(before))
+    }
+
+    /// Whether to make room before the next request. If only results that the model has not
+    /// read take it up, they are read first.
+    pub fn is_full(&self, room: Room) -> bool {
+        let size = self.size();
+        size > room.limit()
+            && (size > room.most()
+                || self.unread().is_none_or(|answer| {
+                    self.clear_some(room).is_some() || self.without(answer) <= room.limit()
+                }))
+    }
+
+    /// Whether what is left can be asked after room was made.
+    pub fn fits(&self, room: Room) -> bool {
+        self.size() <= room.limit() || (self.unread().is_some() && self.size() <= room.most())
+    }
+
+    /// How many messages keep their results when all that were read go.
+    pub fn clear_read(&self) -> usize {
+        self.messages.len() - self.last_answer()
+    }
+
     /// How many messages stay when room is made, and whether anything goes then.
     pub fn keep(&self, room: Room) -> Option<usize> {
-        let start = self.tail(room.keep());
+        let mut start = self.tail(room.keep());
+        if let Some(answer) = self.unread().filter(|answer| *answer < start)
+            // With room for a summary.
+            && self.without(answer) + room.window / 16 <= room.most()
+        {
+            start = answer;
+        }
         (start > 0).then(|| self.messages.len() - start)
     }
 
@@ -453,8 +502,13 @@ impl Context {
 
     /// An id for a call: the one of the server, or a new one if that is of no use.
     pub fn call_id(&mut self, id: &str) -> String {
+        // The most that OpenAI takes. The user can change to it later.
+        const LONGEST: usize = 40;
         let mut number = self.ids.len();
-        let mut new = id.to_string();
+        let mut new = String::new();
+        if id.len() <= LONGEST {
+            new.push_str(id);
+        }
         while new.is_empty() || self.ids.contains(&new) {
             new = format!("call_{number}");
             number += 1;

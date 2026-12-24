@@ -496,13 +496,14 @@ impl App {
             // What runs in it would go on where nobody sees it. An agent that is new does not
             // know it, and others have nothing for that.
             let _ = self.agents.submit(Command::Close { session });
+            self.back.append(&mut self.state.left_prompts);
         }
         if is_closed {
             let text = "Enter starts the agent again. What you typed is kept.";
             self.state.notice(Level::Info, text);
             self.give_back = true;
         }
-        if is_not_opened {
+        if is_not_opened && !self.state.wants_session() {
             // They are for the session that is not there, not for the one before it.
             self.give_back = true;
         } else {

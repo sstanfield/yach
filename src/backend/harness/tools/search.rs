@@ -84,6 +84,10 @@ impl Program {
 /// Whether git ignores all that is in this directory. `None` if it cannot tell, outside of a
 /// repository for example.
 fn is_ignored_dir(git: &str, dir: &Path, job: &Job) -> Result<Option<bool>, ToolError> {
+    // It says yes at the top of a repository when `*` is in there, whatever comes after it.
+    if dir.join(".git").exists() {
+        return Ok(Some(false));
+    }
     if !dir.ancestors().any(|dir| dir.join(".git").exists()) {
         return Ok(None);
     }
@@ -468,7 +472,7 @@ fn find(program: &Program, args: &Value, path: &Path, job: &Job) -> Result<Outpu
     let glob = Glob::new(text_of(args, "pattern")).map_err(ToolError)?;
     let mut names = BTreeSet::new();
     let mut is_more = false;
-    let end = run(find_command(program), path, job, next_name, |found| {
+    let mut end = run(find_command(program), path, job, next_name, |found| {
         let below = below(&found.path);
         // git also names links, and files that are gone.
         let is_file = || {
@@ -483,6 +487,10 @@ fn find(program: &Program, args: &Value, path: &Path, job: &Job) -> Result<Outpu
         }
         !is_more
     })?;
+    if *program == Program::Plain && end.code == Some(1) {
+        // For the others it is "nothing found", here a directory that it cannot read.
+        end.code = Some(2);
+    }
     let mut text = String::new();
     let mut shown = 0;
     for name in &names {
@@ -906,6 +914,16 @@ mod tests {
             let text = text_with(&program, "grep", &args, &p.place);
             assert_eq!(text, "target/x/t.txt\n1\tneedle in target");
         }
+        // Only what is named there counts, but not from the top.
+        let rules = fs::read(cwd.join(".gitignore")).unwrap();
+        put(&p, ".gitignore", "*\n!.gitignore\n!src/\n!src/**\n");
+        let program = Program::choose(cwd, &job).unwrap();
+        let args = json!({"pattern": "in target"});
+        assert_eq!(
+            text_with(&program, "grep", &args, &p.place),
+            "[Nothing found.]"
+        );
+        fs::write(cwd.join(".gitignore"), rules).unwrap();
         // The way that tools for Python write it.
         put(&p, ".venv/.gitignore", "*\n");
         put(&p, ".venv/lib/a.py", "needle in venv\n");

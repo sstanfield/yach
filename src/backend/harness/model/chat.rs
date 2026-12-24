@@ -3,7 +3,7 @@
 //! The parser takes every form that is known, at any time. It never asks which server or
 //! model it is.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::backend::{Tap, Way};
 
@@ -55,7 +55,11 @@ pub struct Reply {
 impl Reply {
     /// The limit of tokens was reached.
     pub fn is_cut(&self) -> bool {
-        self.finish.as_deref() == Some("length")
+        // The last two are from Mistral and Anthropic, through servers that pass them on.
+        let words = ["length", "model_length", "max_tokens"];
+        self.finish
+            .as_deref()
+            .is_some_and(|why| words.contains(&why))
     }
 }
 
@@ -157,6 +161,12 @@ impl Parser {
 
     /// Take a line of a stream.
     fn line(&mut self, line: &[u8], deltas: &mut Vec<Delta>) -> Result<(), Fault> {
+        // Older versions of llama.cpp.
+        if let Some(error) = line.strip_prefix(b"error:")
+            && let Ok(error @ Value::Object(_)) = serde_json::from_slice(error)
+        {
+            return self.event(&json!({ "error": error }), deltas);
+        }
         let Some(data) = line.strip_prefix(b"data:") else {
             // An empty line, a comment, a field like "event:", or this is no stream.
             return Ok(());
@@ -191,7 +201,10 @@ impl Parser {
         let Some(choice) = event.get("choices").and_then(|list| list.get(0)) else {
             return Ok(());
         };
-        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+        // Some have an empty one in each piece.
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
+            && !reason.is_empty()
+        {
             self.reply.finish = Some(reason.into());
         }
         // The second one is an answer in one piece.
@@ -208,8 +221,21 @@ impl Parser {
                 break;
             }
         }
-        if let Some(text) = delta.get("content").and_then(Value::as_str) {
-            self.content(text, deltas);
+        match delta.get("content") {
+            Some(Value::String(text)) => self.content(text, deltas),
+            // In parts, thoughts can be among them.
+            Some(Value::Array(parts)) => {
+                for part in parts {
+                    let mut thoughts = String::new();
+                    text_of_parts(part.get("thinking"), &mut thoughts);
+                    let all = &mut self.reply.thoughts;
+                    add(all, &thoughts, Delta::Thought, deltas);
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        self.content(text, deltas);
+                    }
+                }
+            }
+            _ => {}
         }
         for call in delta
             .get("tool_calls")
@@ -309,15 +335,28 @@ impl Parser {
     ) -> Option<&mut RawCall> {
         let same_index =
             |other: &Option<u64>| index.is_none() || other.is_none() || *other == index;
-        let mut calls = self.reply.calls.iter_mut().zip(&self.indexes).rev();
-        if !id.is_empty() {
+        let last = |is_it: &dyn Fn(&RawCall) -> bool| {
+            let calls = self.reply.calls.iter().zip(&self.indexes);
+            calls
+                .enumerate()
+                .filter(|(_, (call, at))| same_index(at) && is_it(call))
+                .last()
+                .map(|(number, _)| number)
+        };
+        let any = || last(&|_| true);
+        let at = match (id.is_empty(), name.is_empty()) {
+            (true, _) => any(),
+            // Some have another id in each piece. Without a name it is no new call.
+            (false, true) => last(&|call| call.id == id).or_else(any),
             // Its id can also come later than the rest.
-            let is_it = |(call, at): &(&mut RawCall, &Option<u64>)| {
-                same_index(at) && (call.id == id || (call.id.is_empty() && index.is_some()))
-            };
-            return calls.find(is_it).map(|(call, _)| call);
+            (false, false) => {
+                last(&|call| call.id == id || (call.id.is_empty() && index.is_some()))
+            }
+        }?;
+        let call = self.reply.calls.get_mut(at)?;
+        if !id.is_empty() && index.is_some() {
+            return Some(call);
         }
-        let (call, _) = calls.find(|(_, at)| same_index(at))?;
         // A name after the arguments is that of another call.
         let is_whole = || serde_json::from_str::<Value>(&call.arguments).is_ok();
         let is_next = !name.is_empty()
@@ -342,6 +381,11 @@ impl Parser {
                 tap(Way::FromAgent, &rest);
             }
             self.event(&whole, &mut deltas)?;
+            if whole.pointer("/choices/0").is_none() {
+                // An error in a form of its own.
+                let status = error_status(&json!({ "error": whole }));
+                return Err(Fault::Server(error_message(&rest), status));
+            }
             self.is_done = true;
         }
         let held = std::mem::take(&mut self.held);
@@ -377,9 +421,28 @@ fn partial(text: &str, tag: &str) -> usize {
     (1..tag.len()).rev().find(could).unwrap_or(0)
 }
 
+/// The texts in the parts of a thought.
+fn text_of_parts(value: Option<&Value>, out: &mut String) {
+    match value {
+        Some(Value::String(text)) => out.push_str(text),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text")?.as_str())
+            .for_each(|text| out.push_str(text)),
+        _ => {}
+    }
+}
+
+/// The error in an event. Some servers have it in the place of the whole event.
+fn error_in(value: &Value) -> Option<&Value> {
+    let is_error = || value.get("object").and_then(Value::as_str) == Some("error");
+    let error = value.get("error").filter(|error| !error.is_null());
+    error.or_else(|| is_error().then_some(value))
+}
+
 /// What a server says is wrong. There are many forms.
 fn error_text(value: &Value) -> Option<String> {
-    let error = value.get("error").filter(|error| !error.is_null())?;
+    let error = error_in(value)?;
     let text = error.get("message").unwrap_or(error);
     Some(
         text.as_str()
@@ -389,7 +452,7 @@ fn error_text(value: &Value) -> Option<String> {
 
 /// The status that such an error would have had.
 fn error_status(value: &Value) -> Option<u16> {
-    let error = value.get("error")?;
+    let error = error_in(value)?;
     let number = ["code", "status"].iter().find_map(|name| {
         let field = error.get(name)?;
         let text = || field.as_str()?.parse().ok();
@@ -412,8 +475,12 @@ fn error_status(value: &Value) -> Option<u16> {
 pub fn is_too_long(error: &str) -> bool {
     let error = error.to_lowercase();
     let has = |part: &str| error.contains(part);
+    // OpenAI, about the id of a call: "string too long".
+    let is_id = has("].id");
     let is_size = ["length", "size", "window", "exceed", "too large"];
-    has("too long") || has("too many tokens") || (has("context") && is_size.into_iter().any(has))
+    (has("too long") && !is_id)
+        || has("too many tokens")
+        || (has("context") && is_size.into_iter().any(has))
 }
 
 /// The message in the body of an answer with an error status.
@@ -634,6 +701,26 @@ mod tests {
                     call("b", "read", "{\"p\":2}"),
                 ],
             ),
+            // Another id in each piece.
+            (
+                vec![
+                    json!({"tool_calls": [{"index": 0, "id": "a", "function": f(json!("read"), json!(null))}]}),
+                    json!({"tool_calls": [{"index": 0, "id": "b", "function": f(json!(null), json!("{\"p\": "))}]}),
+                    json!({"tool_calls": [{"index": 0, "id": "c", "function": f(json!(null), json!("1}"))}]}),
+                ],
+                vec![call("a", "read", "{\"p\": 1}")],
+            ),
+            // The name of the function as id, and no index.
+            (
+                vec![
+                    json!({"tool_calls": [{"id": "read", "function": f(json!("read"), json!("{\"p\":1}"))},
+                        {"id": "read", "function": f(json!("read"), json!("{\"p\":2}"))}]}),
+                ],
+                vec![
+                    call("read", "read", "{\"p\":1}"),
+                    call("read", "read", "{\"p\":2}"),
+                ],
+            ),
             // Neither index nor id, also twice the same tool.
             (
                 vec![
@@ -826,6 +913,51 @@ mod tests {
             let body = format!("data: {}\n\n", json!({"error": error}));
             assert_eq!(parse(&body), Err(Fault::Server("x".into(), expected)));
         }
+        for (body, text, status) in [
+            (
+                r#"{"code":500,"msg":"gone","success":false}"#,
+                "gone",
+                Some(500),
+            ),
+            (r#"{"detail":"Not Found"}"#, "Not Found", None),
+            (
+                r#"{"object":"error","message":"boom","code":400}"#,
+                "boom",
+                Some(400),
+            ),
+            (
+                "data: {\"object\":\"error\",\"message\":\"boom\",\"code\":400}\n\n",
+                "boom",
+                Some(400),
+            ),
+            (
+                "error: {\"code\":500,\"message\":\"full\"}\n\n",
+                "full",
+                Some(500),
+            ),
+        ] {
+            let Err(Fault::Server(why, code)) = parse(body) else {
+                panic!("{body}");
+            };
+            assert!(why.contains(text), "{why}");
+            assert_eq!(code, status, "{body}");
+        }
+        assert!(!is_too_long(
+            "Invalid 'messages[2].tool_calls[0].id': string too long. Expected maximum length 40"
+        ));
+        assert!(is_too_long("prompt is too long"));
+        // Half an answer, by a server that always has the field.
+        let half = json!({"choices": [{"delta": {"content": "a"}, "finish_reason": ""}]});
+        assert!(matches!(
+            parse(&format!("data: {half}\n\n")),
+            Err(Fault::Cut(_))
+        ));
+        let parts = json!({"choices": [{"finish_reason": "model_length", "delta": {"content": [
+            {"type": "thinking", "thinking": [{"type": "text", "text": "hm"}]},
+            {"type": "text", "text": "hello"}]}}]});
+        let reply = parse(&format!("data: {parts}\n\n")).unwrap();
+        assert!(reply.is_cut());
+        assert_eq!((&*reply.thoughts, &*reply.text), ("hm", "hello"));
         let mut parser = Parser::default();
         let line = format!("data: {{\"a\": \"{}\"}}\n", "x".repeat(1024 * 1024));
         let fault = (0..100).find_map(|_| parser.feed(line.as_bytes()).err());

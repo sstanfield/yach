@@ -104,7 +104,7 @@ fn schema(input: Value) -> Value {
         _ => serde_json::Map::new(),
     };
     fields.insert("type".into(), "object".into());
-    if !fields.contains_key("properties") {
+    if !fields.get("properties").is_some_and(Value::is_object) {
         fields.insert("properties".into(), json!({}));
         // Nothing was said about the arguments, so there can be any.
         fields.entry("additionalProperties").or_insert(true.into());

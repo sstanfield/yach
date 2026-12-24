@@ -165,6 +165,13 @@ fn picture(file: File, intent: &Intent, job: &Job) -> io::Result<Result<Output, 
     }))
 }
 
+/// The most bytes of text. What does not fit into the context must not count as seen.
+fn most(job: &Job) -> usize {
+    // For the note at the end.
+    const NOTE: usize = 200;
+    MAX_BYTES.min(job.place.room.saturating_sub(NOTE))
+}
+
 fn list(path: &Path, offset: usize, limit: usize, job: &Job) -> io::Result<String> {
     let mut names = Vec::new();
     for entry in fs::read_dir(path)? {
@@ -182,10 +189,14 @@ fn list(path: &Path, offset: usize, limit: usize, job: &Job) -> io::Result<Strin
     if names.is_empty() {
         return Ok("[The directory is empty.]".into());
     }
+    if offset > names.len() {
+        return Ok(format!("[It has only {} names.]", names.len()));
+    }
+    let most = most(job);
     let mut out = String::new();
     let mut shown = 0;
     for name in names.iter().skip(offset - 1).take(limit) {
-        if out.len() + name.len() > MAX_BYTES {
+        if out.len() + name.len() > most {
             break;
         }
         out.push_str(name);
@@ -235,6 +246,7 @@ fn lines(
     let mut number = 1;
     let mut note = String::new();
     let mut is_all = false;
+    let most = most(job);
     while !job.cancel.is_cancelled() {
         if number < offset {
             if reader.skip_until(b'\n').map_err(failed)? == 0 {
@@ -251,7 +263,7 @@ fn lines(
         let room = if is_full {
             0
         } else {
-            MAX_BYTES.saturating_sub(out.len() + label.len())
+            most.saturating_sub(out.len() + label.len())
         };
         let Some((line, is_whole)) = next_line(&mut reader, room).map_err(failed)? else {
             is_all = true;
@@ -269,7 +281,7 @@ fn lines(
         out.extend_from_slice(&line);
         if !is_whole {
             note = format!(
-                "[Line {number} is longer than {MAX_BYTES} bytes, the rest of it is left out. \
+                "[Line {number} is longer than {most} bytes, the rest of it is left out. \
                  Go on with offset={}.]",
                 number + 1
             );
@@ -292,6 +304,12 @@ fn lines(
         }
     };
     if text.is_empty() && note.is_empty() {
+        if offset > 1 {
+            return Err(ToolError(format!(
+                "The file has only {} lines.",
+                offset - 1
+            )));
+        }
         return Ok(("[The file is empty.]".into(), None));
     }
     if !note.is_empty() {
@@ -329,6 +347,8 @@ mod tests {
             read(&p, json!({"path": ".", "limit": 2})),
             "a.txt\nempty\n[3 names in all. Go on with offset=3.]"
         );
+        let past = read(&p, json!({"path": ".", "offset": 4}));
+        assert_eq!(past, "[It has only 3 names.]");
         // Exactly as it is after the numbers: an edit needs that.
         assert_eq!(
             read(&p, json!({"path": "a.txt"})),
@@ -345,6 +365,7 @@ mod tests {
         assert_eq!(read(&p, json!({"path": "empty"})), "[The file is empty.]");
         for (args, part) in [
             (json!({"path": "a.txt", "offset": 6}), "only 4 lines"),
+            (json!({"path": "a.txt", "offset": 5}), "only 4 lines"),
             (json!({"path": "empty", "offset": 2}), "is empty"),
             (json!({"path": "b.txt"}), "There is no b.txt"),
             (json!({"path": "a.txt", "offset": 0}), "offset must be 1"),

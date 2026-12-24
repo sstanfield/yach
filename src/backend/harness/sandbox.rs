@@ -11,8 +11,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 
 use super::places;
-use super::tools::Place;
 use super::tools::search::installed;
+use super::tools::{Place, files};
 use crate::model::{Choice, SessionOption};
 use crate::process::one_start;
 
@@ -258,7 +258,11 @@ impl Access {
         let fixed = git.iter().flat_map(|dir| names.map(|name| dir.join(name)));
         // Where a project tells agents what to do.
         let fixed = fixed.chain(work.iter().map(|dir| dir.join(".agents")));
-        let fixed = fixed.flat_map(with_target).collect();
+        let elsewhere = work.iter().flat_map(|dir| files::agents_elsewhere(dir));
+        let fixed = fixed.flat_map(with_target).chain(elsewhere);
+        let mut fixed: Vec<_> = fixed.collect();
+        fixed.sort();
+        fixed.dedup();
         for dir in git {
             if !work.iter().any(|known| dir.starts_with(known)) {
                 work.push(dir);

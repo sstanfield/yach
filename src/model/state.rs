@@ -249,6 +249,8 @@ pub struct State {
     lost: Option<SessionId>,
     /// To do when the agent is ready.
     wanted: Option<Open>,
+    /// Prompts for a session that was left before the agent took them. For the editor.
+    pub left_prompts: Vec<String>,
     /// What was tried last while there was no session. It is what the user wants, also after
     /// it has failed.
     tried: Option<Open>,
@@ -298,6 +300,7 @@ impl State {
             session: None,
             lost: None,
             wanted: Some(Open::New),
+            left_prompts: Vec::new(),
             tried: None,
             opening: None,
             epoch: 0,
@@ -537,6 +540,11 @@ impl State {
         self.activity() == Activity::NoSession
     }
 
+    /// Another one is to be opened as soon as the agent can.
+    pub fn wants_session(&self) -> bool {
+        self.wanted.is_some()
+    }
+
     /// The session that the user can come back to.
     pub fn session_id(&self) -> Option<&SessionId> {
         self.session.as_ref().or(self.lost.as_ref())
@@ -609,8 +617,13 @@ impl State {
             }
             return;
         }
-        // The agent keeps those for the session that we left.
-        self.queue.retain(|q| !matches!(q.offer, Offer::Kept(_)));
+        // The agent kept those for the session that we left.
+        let is_kept = |q: &Queued| matches!(q.offer, Offer::Kept(_));
+        let (kept, rest) = self.queue.drain(..).partition(is_kept);
+        self.queue = rest;
+        let kept: VecDeque<Queued> = kept;
+        self.left_prompts
+            .extend(kept.into_iter().map(|queued| queued.text));
         self.title = new.title;
         self.usage = new.usage;
         // Without a transcript there are only messages about the start.
@@ -2100,5 +2113,17 @@ mod tests {
         state.not_sent("c".into());
         assert_eq!(state.give_back(), ["b", "c"]);
         assert!(!texts(&state).contains(&"b"));
+        // One that the agent keeps does not go into another session, and is not lost.
+        let kept = Queued {
+            offer: Offer::Kept(SteerId(9)),
+            ..Queued::from("d".to_string())
+        };
+        state.queue.push_back(kept);
+        state.wanted = Some(Open::New);
+        state.next_session().unwrap();
+        let session = SessionId("other".into());
+        state.apply(AgentEvent::SessionStarted { session }, now);
+        assert_eq!(state.left_prompts, ["d"]);
+        assert!(state.queue.is_empty());
     }
 }

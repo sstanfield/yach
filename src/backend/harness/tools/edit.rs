@@ -241,6 +241,10 @@ fn without_numbers(text: &str) -> Option<String> {
     last.is_some().then_some(out)
 }
 
+fn first_number(text: &str) -> Option<usize> {
+    text.split_once('\t')?.0.trim_start().parse().ok()
+}
+
 fn has_number(line: &str) -> bool {
     let number = line.split_once('\t').map(|(number, _)| number.trim_start());
     number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -282,6 +286,15 @@ fn apply(file: &[u8], edits: &[(&str, &str)]) -> Result<(Vec<u8>, Vec<usize>), S
         let mut old = old.replace("\r\n", "\n");
         let mut new = new.to_string();
         let mut places = plain.places(old.as_bytes());
+        if let [at] = places.as_slice()
+            && !old.lines().any(has_number)
+            && without_numbers(&new).is_some()
+            && first_number(&new) == Some(plain.line(*at))
+        {
+            return Err(format!(
+                "{which}new has the line numbers that read puts in front. Give it without them."
+            ));
+        }
         if places.is_empty()
             && let Some(text) = without_numbers(&old)
         {
@@ -527,6 +540,10 @@ mod tests {
     #[test]
     fn line_numbers() {
         let file = "a\nb\nc\n";
+        let error = apply(file.as_bytes(), &[("b\n", "2\tb\n3\tnew\n")]).unwrap_err();
+        assert!(error.contains("new has the line numbers"), "{error}");
+        // These are no numbers of lines.
+        assert!(apply(file.as_bytes(), &[("b\n", "7\tb\n")]).is_ok());
         for (old, new) in [
             ("1\ta\n2\tb\n3\tc\n", "1\ta\n3\tc\n"),
             ("1\ta\n2\tb\n", "1\ta\nnew\n2\tb\n"),

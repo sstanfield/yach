@@ -335,12 +335,13 @@ impl Helper {
                 context.add(&Entry::Note(LAST_STEP.into()), true);
             }
             let room = room(model);
-            if context.size() > room.limit() {
-                let keep = context.clear_some(room).unwrap_or(0);
+            if context.is_full(room) {
+                let keep = context.clear_some(room);
+                let keep = keep.unwrap_or_else(|| context.clear_read());
                 context.add(&Entry::Cleared { keep }, true);
                 let text = "it has forgotten old results, to make room";
                 self.client.apart_event(AgentEvent::Warning(text.into()));
-                if context.size() > room.limit() {
+                if !context.fits(room) {
                     return Err(no_answer("its context is full. Give it a smaller task"));
                 }
             }
@@ -383,13 +384,16 @@ impl Helper {
             }
             let list = calls.iter().map(|(call, _)| call.clone()).collect();
             context.add(&turn::entry(&reply, list, model), model.thoughts);
+            let mut used = 0;
             for (call, known) in calls {
+                self.place.room = room.next_result(used);
                 self.shown(&call.id, with_status(ToolStatus::Running));
                 let (failed, mut text) = match self.look(id, known) {
                     Ok(Output { text, .. }) => (false, text),
                     Err(ToolError(text)) => (true, text),
                 };
-                tools::limit(&mut text, room.result());
+                tools::limit(&mut text, self.place.room);
+                used += text.len();
                 let status = match failed {
                     true => ToolStatus::Failed,
                     false => ToolStatus::Completed,

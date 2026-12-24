@@ -171,10 +171,10 @@ fn fit(value: &mut Value, schema: &Value, path: &str) -> Result<(), String> {
         let is_text = |schema: &Value| schema.pointer("/items/type") == Some(&"string".into());
         let other = match (&*value, kind) {
             // One for a list of them, unless it is the list as text.
-            (Value::String(text), "array") if is_text(schema) => {
-                let list = serde_json::from_str(text.trim()).ok();
-                let list = list.filter(Value::is_array);
-                Some(list.unwrap_or_else(|| Value::Array(vec![value.clone()])))
+            (Value::String(text), "array")
+                if is_text(schema) && !text.trim().starts_with('[') && text.trim() != "null" =>
+            {
+                Some(Value::Array(vec![value.clone()]))
             }
             (Value::String(text), "integer" | "number" | "boolean" | "array" | "object") => {
                 serde_json::from_str(text.trim()).ok()
@@ -428,6 +428,10 @@ mod tests {
             let mut value = given;
             fit(&mut value, &texts, "x").unwrap();
             assert_eq!(value, expected);
+        }
+        // Nobody knows what was meant.
+        for given in ["['a', 'b']", "[\"a\", \"b\"", "null"] {
+            assert!(fit(&mut json!(given), &texts, "x").is_err(), "{given}");
         }
         let numbers = json!({"type": "array", "items": {"type": "integer"}});
         assert!(fit(&mut json!("a"), &numbers, "x").is_err());

@@ -445,7 +445,10 @@ command or a path is never repaired.**
 - **If there is no summary** after 4 tries, the work goes on without one, and the user is told. If
   the server fails or the user stops it, nothing is left out.
 - If the instructions alone fill the window: an error, not one summary after the other.
-- One result is at most a quarter of the window, also below 50 KiB.
+- One result is at most a quarter of the window, also below 50 KiB, and all results of one answer
+  together about half of it. `read` says where to go on, so that nothing counts as read that is not.
+- **Results are read before they go.** Those that no answer has followed stay, also above the limit as
+  long as an answer still fits. What was before them goes first.
 - `/compact [what matters most]` makes a summary at any time.
 - **The user sees everything,** also what the model has forgotten, and a line where room was made
   with the summary in it. The session file has all of it too, with `cleared` and `summary` as

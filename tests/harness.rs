@@ -3837,8 +3837,11 @@ fn results_are_read_before_they_go() {
     agent.prompt("go").unwrap();
     agent.wait_for(is_idle);
     let bodies = server.bodies();
-    let has_files = |body: &String| body.matches("let value").count() > 1000;
-    assert!(bodies.iter().any(has_files), "never seen");
+    // A summary of them does not count.
+    let has_files = |body: &&String| body.matches("let value").count() > 1000;
+    let is_usual = |body: &&String| !is_for_summary(&serde_json::from_str(body).unwrap());
+    let usual = bodies.iter().filter(is_usual);
+    assert!(usual.filter(has_files).count() > 0, "never seen");
     assert!(bodies.len() < 80, "{}", bodies.len());
 }
 
@@ -4080,4 +4083,113 @@ fn answers_with_a_wrong_end() {
         matches!(&reason, StopReason::Error(why) if why.contains("does not accept the key"));
     assert!(is_it, "{reason:?}");
     assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+/// Several large results of one answer are together no larger than what fits.
+#[test]
+fn results_of_one_answer_fit() {
+    let project = Project::new();
+    let line = "    let value = \"text\";\tcall(x);\n";
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(project.cwd().join(name), line.repeat(1400)).unwrap();
+    }
+    fs::write(project.cwd().join("AGENTS.md"), "Be kind. ".repeat(2200)).unwrap();
+    let all = || vec![read("a.txt"), read("b.txt"), read("c.txt")];
+    let asked = AtomicUsize::new(0);
+    let server = ModelServer::start(move |request| {
+        let bytes = request["messages"].to_string().len() + request["tools"].to_string().len();
+        let mut say = if is_for_summary(request) {
+            vec![Say::Text("SUMMARY")]
+        } else if is_helper(&request.to_string()) {
+            // First one that is old when the others come.
+            match asked.fetch_add(1, Ordering::SeqCst) {
+                0 => vec![read("a.txt")],
+                1 => vec![read("b.txt"), read("c.txt")],
+                _ => vec![Say::Text("done")],
+            }
+        } else {
+            match messages(&request.to_string()).len() {
+                2 => vec![helper("look")],
+                4 => all(),
+                _ => vec![Say::Text("I see them")],
+            }
+        };
+        say.push(Say::Count(bytes / 3));
+        say
+    });
+    let mut settings = server.settings();
+    settings.models[0].context = Some(32_000);
+    let mut agent = project.agent(settings);
+    let (_, reason) = work(&mut agent, "yes");
+    assert_eq!(reason, StopReason::Done);
+    let bodies = server.bodies();
+    let results = |body: &str| -> Vec<String> {
+        let all = messages(body).into_iter().filter(|m| m["role"] == "tool");
+        all.map(|m| m["content"].as_str().unwrap().to_string())
+            .collect()
+    };
+    for body in bodies.iter().rev().take(1) {
+        let all = results(body);
+        assert_eq!(all.len(), 4);
+        for text in &all[1..] {
+            assert!(text.contains("let value") && text.contains("Go on with offset="));
+        }
+    }
+    let helped = bodies.iter().rfind(|body| is_helper(body)).unwrap();
+    let all = results(helped);
+    assert!(!all[0].contains("let value"), "it has read this one");
+    assert!(all[1..].iter().all(|text| text.contains("let value")));
+}
+
+/// Those of the mode auto do not count for the limit of the others.
+#[test]
+fn the_steps_of_another_mode() {
+    let project = Project::new();
+    let next = AtomicUsize::new(0);
+    let server = ModelServer::start(move |_| {
+        let n = next.fetch_add(1, Ordering::SeqCst);
+        vec![shell(&format!("sleep 0.1; echo {n}"))]
+    });
+    let mut settings = server.settings();
+    settings.max_steps = 5;
+    let mut agent = project.agent(settings);
+    set_mode(&mut agent, "auto");
+    agent.prompt("go").unwrap();
+    while server.bodies().len() < 7 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    set_mode(&mut agent, "ask");
+    let events = agent.wait_for(|event| is_idle(event) || is_question(event));
+    assert!(
+        events.last().is_some_and(is_question),
+        "{:?}",
+        events.last()
+    );
+}
+
+/// What the user wants while a session loads is not forgotten when it cannot be loaded.
+#[test]
+fn a_new_session_while_another_one_loads() {
+    skip_without_tmux!();
+    let project = Project::new();
+    let server = steps(vec![]);
+    let t = Tmux::new((90, 20), &in_shell(&project, &server));
+    t.wait_for("idle");
+    t.prompt("first words");
+    t.wait_for("end");
+    t.wait_for("idle");
+    t.prompt("/new");
+    t.wait("an empty session", |screen| !screen.contains("first words"));
+    let dir = project.0.join("state/yach/sessions");
+    let file = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let file = fs::File::options().append(true).read(true).open(file);
+    let file = file.unwrap();
+    file.lock().unwrap();
+    t.prompt("/sessions");
+    t.wait_for("first words");
+    t.keys(&["Enter"]);
+    t.wait_for("starting");
+    t.prompt("/new");
+    t.wait_for("cannot load the session");
+    t.wait_for("idle");
 }

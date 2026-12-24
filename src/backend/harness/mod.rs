@@ -549,6 +549,7 @@ impl HarnessBackend {
                 seen: Seen::default(),
                 jobs: Jobs::default(),
                 sees: None,
+                room: usize::MAX,
             };
             let (system, more) = context::instructions(&place, &common.user, journal.day());
             warnings.extend(more);

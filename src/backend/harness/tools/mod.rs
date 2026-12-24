@@ -99,6 +99,8 @@ pub struct Place {
     /// How much base64 of images a request still has room for. `None` if the model does not
     /// see any.
     pub sees: Option<usize>,
+    /// The most bytes of a result that the context has room for.
+    pub room: usize,
 }
 
 impl Place {
@@ -120,6 +122,7 @@ impl Place {
             seen: Seen::default(),
             jobs: Jobs::default(),
             sees: None,
+            room: self.room,
         }
     }
 
@@ -404,6 +407,7 @@ pub mod tests {
                     seen: Seen::default(),
                     jobs: Jobs::default(),
                     sees: None,
+                    room: usize::MAX,
                 },
                 base,
             }
