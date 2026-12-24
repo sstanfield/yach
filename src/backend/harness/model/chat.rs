@@ -69,6 +69,17 @@ enum Place {
     Text,
 }
 
+/// Why there is no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fault {
+    /// The server says so. Perhaps with a status, it can come too late for a real one.
+    Server(String, Option<u16>),
+    /// Another try would not help.
+    Useless(String),
+    /// It is not complete.
+    Cut(String),
+}
+
 /// Reads an answer piece by piece.
 #[derive(Default)]
 pub struct Parser {
@@ -80,6 +91,8 @@ pub struct Parser {
     searched: usize,
     size: usize,
     reply: Reply,
+    /// What the server calls each of the calls.
+    indexes: Vec<Option<u64>>,
     place: Place,
     /// Text that could be the start of a tag.
     held: String,
@@ -98,13 +111,18 @@ impl Parser {
         }
     }
 
+    /// The server has said that nothing follows. It may leave the connection open.
+    pub fn is_done(&self) -> bool {
+        self.is_done
+    }
+
     /// The text so far.
     pub fn text(&self) -> &str {
         &self.reply.text
     }
 
-    /// Take the next bytes. The error is for the user.
-    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Delta>, String> {
+    /// Take the next bytes.
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Delta>, Fault> {
         self.size += bytes.len();
         self.buffer.extend_from_slice(bytes);
         let mut deltas = Vec::new();
@@ -131,13 +149,14 @@ impl Parser {
         self.start -= from;
         self.searched = self.buffer.len();
         if self.size > MAX_ANSWER || self.buffer.len() > MAX_LINE {
-            return Err("the answer of the server is too long".into());
+            let why = "the answer of the server is too long".into();
+            return Err(Fault::Useless(why));
         }
         Ok(deltas)
     }
 
     /// Take a line of a stream.
-    fn line(&mut self, line: &[u8], deltas: &mut Vec<Delta>) -> Result<(), String> {
+    fn line(&mut self, line: &[u8], deltas: &mut Vec<Delta>) -> Result<(), Fault> {
         let Some(data) = line.strip_prefix(b"data:") else {
             // An empty line, a comment, a field like "event:", or this is no stream.
             return Ok(());
@@ -150,16 +169,17 @@ impl Parser {
             if let Some(tap) = &self.tap {
                 tap(Way::FromAgent, data);
             }
-            let event = serde_json::from_slice(data)
-                .map_err(|err| format!("the server sent something that is not JSON: {err}"))?;
+            let event = serde_json::from_slice(data).map_err(|err| {
+                Fault::Useless(format!("the server sent something that is not JSON: {err}"))
+            })?;
             self.event(&event, deltas)?;
         }
         Ok(())
     }
 
-    fn event(&mut self, event: &Value, deltas: &mut Vec<Delta>) -> Result<(), String> {
+    fn event(&mut self, event: &Value, deltas: &mut Vec<Delta>) -> Result<(), Fault> {
         if let Some(error) = error_text(event) {
-            return Err(error);
+            return Err(Fault::Server(error, error_status(event)));
         }
         if let Some(usage) = event.get("usage").filter(|usage| usage.is_object()) {
             let number = |name| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
@@ -255,22 +275,8 @@ impl Parser {
         let id = text(piece.get("id"));
         let name = text(function.and_then(|f| f.get("name")));
         let arguments = text(function.and_then(|f| f.get("arguments")));
-        let calls = &mut self.reply.calls;
         let index = piece.get("index").and_then(Value::as_u64);
-        let at = match index {
-            Some(index) => usize::try_from(index).unwrap_or(usize::MAX),
-            // Without an index a new id is a new call.
-            None if id.is_empty() => calls.len().saturating_sub(1),
-            None => calls.len(),
-        };
-        // Some servers give every call the index 0.
-        let is_other = |call: &RawCall| !id.is_empty() && !call.id.is_empty() && call.id != id;
-        let known = match calls.get(at) {
-            Some(call) if is_other(call) => calls.iter().position(|call| call.id == id),
-            Some(_) => Some(at),
-            None => None,
-        };
-        match known.and_then(|at| calls.get_mut(at)) {
+        match self.call_of(index, &id, &name, &arguments) {
             Some(call) => {
                 if call.id.is_empty() {
                     call.id = id;
@@ -281,16 +287,47 @@ impl Parser {
                 }
                 call.arguments.push_str(&arguments);
             }
-            None => calls.push(RawCall {
-                id,
-                name,
-                arguments,
-            }),
+            None => {
+                self.indexes.push(index);
+                self.reply.calls.push(RawCall {
+                    id,
+                    name,
+                    arguments,
+                });
+            }
         }
     }
 
+    /// The call that a piece belongs to, `None` if it is a new one. The index should say it,
+    /// but some servers count from 1, some give every call the index 0, and some have none.
+    fn call_of(
+        &mut self,
+        index: Option<u64>,
+        id: &str,
+        name: &str,
+        arguments: &str,
+    ) -> Option<&mut RawCall> {
+        let same_index =
+            |other: &Option<u64>| index.is_none() || other.is_none() || *other == index;
+        let mut calls = self.reply.calls.iter_mut().zip(&self.indexes).rev();
+        if !id.is_empty() {
+            // Its id can also come later than the rest.
+            let is_it = |(call, at): &(&mut RawCall, &Option<u64>)| {
+                same_index(at) && (call.id == id || (call.id.is_empty() && index.is_some()))
+            };
+            return calls.find(is_it).map(|(call, _)| call);
+        }
+        let (call, _) = calls.find(|(_, at)| same_index(at))?;
+        // A name after the arguments is that of another call.
+        let is_whole = || serde_json::from_str::<Value>(&call.arguments).is_ok();
+        let is_next = !name.is_empty()
+            && !call.arguments.is_empty()
+            && (call.name != name || (!arguments.is_empty() && is_whole()));
+        (!is_next).then_some(call)
+    }
+
     /// The end of the answer came.
-    pub fn finish(mut self) -> Result<(Reply, Vec<Delta>), String> {
+    pub fn finish(mut self) -> Result<(Reply, Vec<Delta>), Fault> {
         let mut deltas = Vec::new();
         let rest = std::mem::take(&mut self.buffer);
         // The last line may have no end, and be the only one with data.
@@ -298,8 +335,9 @@ impl Parser {
         if self.is_stream || last.starts_with(b"data:") {
             self.line(last, &mut deltas)?;
         } else {
-            let whole = serde_json::from_slice(&rest)
-                .map_err(|_| "the server did not send an answer of a chat model".to_string())?;
+            let whole = serde_json::from_slice(&rest).map_err(|_| {
+                Fault::Cut("the server did not send an answer of a chat model".into())
+            })?;
             if let Some(tap) = &self.tap {
                 tap(Way::FromAgent, &rest);
             }
@@ -312,7 +350,9 @@ impl Parser {
             _ => add(&mut self.reply.text, &held, Delta::Text, &mut deltas),
         }
         if !self.is_done && self.reply.finish.is_none() {
-            return Err("the server ended its answer in the middle".into());
+            return Err(Fault::Cut(
+                "the server ended its answer in the middle".into(),
+            ));
         }
         Ok((self.reply, deltas))
     }
@@ -347,7 +387,27 @@ fn error_text(value: &Value) -> Option<String> {
     )
 }
 
-/// The message in the body of an answer with an error status.
+/// The status that such an error would have had.
+fn error_status(value: &Value) -> Option<u16> {
+    let error = value.get("error")?;
+    let number = ["code", "status"].iter().find_map(|name| {
+        let field = error.get(name)?;
+        let text = || field.as_str()?.parse().ok();
+        field.as_u64().or_else(text)
+    });
+    if let Some(number) = number.and_then(|number| u16::try_from(number).ok()) {
+        return Some(number);
+    }
+    let is_bad = |name: &str| {
+        let word = error.get(name).and_then(Value::as_str).unwrap_or_default();
+        ["invalid_request_error", "BadRequestError"].contains(&word)
+    };
+    ["type", "code"]
+        .iter()
+        .any(|name| is_bad(name))
+        .then_some(400)
+}
+
 /// Whether an error says that the request does not fit. Every server has its own words.
 pub fn is_too_long(error: &str) -> bool {
     let error = error.to_lowercase();
@@ -356,6 +416,7 @@ pub fn is_too_long(error: &str) -> bool {
     has("too long") || has("too many tokens") || (has("context") && is_size.into_iter().any(has))
 }
 
+/// The message in the body of an answer with an error status.
 pub fn error_message(body: &[u8]) -> String {
     let value: Value = serde_json::from_slice(body).unwrap_or_default();
     let other = || {
@@ -415,7 +476,7 @@ mod tests {
         body
     }
 
-    fn parse_in(body: &str, step: usize) -> Result<Reply, String> {
+    fn parse_in(body: &str, step: usize) -> Result<Reply, Fault> {
         let mut parser = Parser::new(None);
         let mut deltas = Vec::new();
         for part in body.as_bytes().chunks(step) {
@@ -438,7 +499,7 @@ mod tests {
         Ok(reply)
     }
 
-    fn parse(body: &str) -> Result<Reply, String> {
+    fn parse(body: &str) -> Result<Reply, Fault> {
         let whole = parse_in(body, usize::MAX);
         // However the bytes are cut.
         for step in [1, 7] {
@@ -551,6 +612,49 @@ mod tests {
                 vec![json!({"tool_calls": [{"function": f(json!("read"), json!({"path": "x"}))}]})],
                 vec![call("", "read", "{\"path\":\"x\"}")],
             ),
+            // Counted from 1.
+            (
+                vec![
+                    json!({"tool_calls": [{"index": 1, "id": "a", "function": f(json!("read"), json!("{"))}]}),
+                    json!({"tool_calls": [{"index": 1, "function": {"arguments": "}"}}]}),
+                    json!({"tool_calls": [{"index": 2, "id": "b", "function": f(json!("shell"), json!("{}"))}]}),
+                ],
+                vec![call("a", "read", "{}"), call("b", "shell", "{}")],
+            ),
+            // All of them 0, and the id only in the first piece.
+            (
+                vec![
+                    json!({"tool_calls": [{"index": 0, "id": "a", "function": f(json!("read"), json!(""))}]}),
+                    json!({"tool_calls": [{"index": 0, "function": {"arguments": "{\"p\":1}"}}]}),
+                    json!({"tool_calls": [{"index": 0, "id": "b", "function": f(json!("read"), json!(""))}]}),
+                    json!({"tool_calls": [{"index": 0, "function": {"arguments": "{\"p\":2}"}}]}),
+                ],
+                vec![
+                    call("a", "read", "{\"p\":1}"),
+                    call("b", "read", "{\"p\":2}"),
+                ],
+            ),
+            // Neither index nor id, also twice the same tool.
+            (
+                vec![
+                    json!({"tool_calls": [{"function": f(json!("read"), json!({"p": 1}))},
+                        {"function": f(json!("shell"), json!({}))},
+                        {"function": f(json!("shell"), json!({"p": 2}))}]}),
+                ],
+                vec![
+                    call("", "read", "{\"p\":1}"),
+                    call("", "shell", "{}"),
+                    call("", "shell", "{\"p\":2}"),
+                ],
+            ),
+            // The same id for all, but an index.
+            (
+                vec![
+                    json!({"tool_calls": [{"index": 0, "id": "a", "function": f(json!("read"), json!("{}"))}]}),
+                    json!({"tool_calls": [{"index": 1, "id": "a", "function": f(json!("read"), json!("{}"))}]}),
+                ],
+                vec![call("a", "read", "{}"), call("a", "read", "{}")],
+            ),
             (vec![json!({"tool_calls": null, "content": null})], vec![]),
             (
                 vec![json!({"tool_calls": [{"index": u64::MAX, "id": "a"}, 7]})],
@@ -652,7 +756,8 @@ mod tests {
             ),
             ("{\"error\": \"busy\"}", "busy"),
         ] {
-            let error = parse(body).unwrap_err();
+            let (Fault::Server(error, _) | Fault::Useless(error) | Fault::Cut(error)) =
+                parse(body).unwrap_err();
             assert!(error.contains(part), "{body}: {error}");
         }
     }
@@ -704,5 +809,26 @@ mod tests {
             (0..20).any(|_| parser.feed(&line).is_err()),
             "a line without an end"
         );
+    }
+
+    #[test]
+    fn errors_in_an_answer() {
+        for (error, expected) in [
+            (json!({"code": 503, "message": "x"}), Some(503)),
+            (json!({"status": "429", "message": "x"}), Some(429)),
+            (
+                json!({"type": "invalid_request_error", "message": "x"}),
+                Some(400),
+            ),
+            (json!({"code": "overloaded", "message": "x"}), None),
+            (json!("x"), None),
+        ] {
+            let body = format!("data: {}\n\n", json!({"error": error}));
+            assert_eq!(parse(&body), Err(Fault::Server("x".into(), expected)));
+        }
+        let mut parser = Parser::default();
+        let line = format!("data: {{\"a\": \"{}\"}}\n", "x".repeat(1024 * 1024));
+        let fault = (0..100).find_map(|_| parser.feed(line.as_bytes()).err());
+        assert!(matches!(fault, Some(Fault::Useless(_))), "{fault:?}");
     }
 }

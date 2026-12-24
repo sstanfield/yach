@@ -6,9 +6,12 @@
 //! A thread of its own does the work. It ends when the [`Answer`] is dropped, which also
 //! closes the connection: a server stops writing an answer that nobody wants.
 
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -335,6 +338,34 @@ fn quoted(text: &str) -> String {
     out
 }
 
+/// curl does not take longer lines in its configuration than 10 MB.
+const MAX_CONFIG: usize = 4 * 1024 * 1024;
+
+/// A body for curl that is too large for its configuration. Only the user can read it.
+struct BodyFile(PathBuf);
+
+impl BodyFile {
+    fn new(body: &[u8]) -> Result<Self, String> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("yach-{}-request-{number}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let failed = |err| format!("cannot write the request for curl: {err}");
+        let mut options = OpenOptions::new();
+        let options = options.write(true).create_new(true).mode(0o600);
+        let mut file = options.open(&path).map_err(failed)?;
+        let this = Self(path);
+        file.write_all(body).map_err(failed)?;
+        Ok(this)
+    }
+}
+
+impl Drop for BodyFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 /// curl gets everything on stdin: arguments can be seen by all users.
 fn by_curl(
     target: &Target,
@@ -370,9 +401,16 @@ fn by_curl(
         let header = quoted(&format!("Authorization: Bearer {key}"));
         config.push_str(&format!("header = {header}\n"));
     }
+    // Removed when curl is done with it.
+    let mut file = None;
     if let Some(body) = body {
-        // JSON is always UTF-8.
-        let body = quoted(&String::from_utf8_lossy(body));
+        let body = if body.len() > MAX_CONFIG {
+            let path = &file.insert(BodyFile::new(body)?).0;
+            quoted(&format!("@{}", path.display()))
+        } else {
+            // JSON is always UTF-8.
+            quoted(&String::from_utf8_lossy(body))
+        };
         config.push_str(&format!(
             "header = \"Content-Type: {JSON}\"\ndata-binary = {body}\n"
         ));
@@ -686,9 +724,16 @@ mod tests {
     /// The way that is taken for https without the feature `tls`, here without TLS.
     #[test]
     fn curl_gives_the_same() {
+        // The second one does not fit into its configuration.
+        for lines in [20_000, 1_000_000] {
+            curl_with(lines);
+        }
+    }
+
+    fn curl_with(lines: usize) {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let target = Target::parse(&format!("http://{}/v1", server.local_addr().unwrap())).unwrap();
-        let body = "{\"a\": \"\\\"\\\\ \u{e4}\\n\"}\n".repeat(20_000);
+        let body = "{\"a\": \"\\\"\\\\ \u{e4}\\n\"}\n".repeat(lines);
         let expected = body.clone();
         let serve = thread::spawn(move || {
             let (socket, _) = server.accept().unwrap();

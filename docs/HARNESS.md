@@ -222,8 +222,11 @@ All of it is built. This was the order, by what they give for the work, by my ju
   one of them it has to be the `path`, and that asks.
 - What `.gitignore` names is left out with `rg` and `git`, unless `path` is in there. `grep` and
   `find` do not know it.
+- Without `rg`, `git` leaves out repositories inside of the repository and submodules, unless `path`
+  is in one.
 - yach has its own patterns for names (`tools/glob.rs`), since the programs do not agree about
-  them. For regular expressions it is up to the program. One without `\d` gives an error for it.
+  them. For regular expressions it is up to the program: `rg` has its own, `git` those
+  of Perl, and `grep` the extended ones. There `\d` is an error, or it would find nothing without a word.
 - At most 200 lines with 400 bytes of each, or 500 names, and 60 seconds.
 - No shell. The pattern goes in as `-e PATTERN`, and paths after `--`. Otherwise a pattern such as
   `--pre=CMD` makes `rg` start a program.
@@ -516,7 +519,8 @@ but the network cannot be off then, since the model is reached through it.
 
 Work should go on without the user as far as it can. In every mode:
 
-- A server that is away or busy: try again with growing pauses, for up to an hour. One
+- A server that is away or busy: try again with growing pauses, for up to an hour. It can say so in
+  the middle of an answer too, when it is too late for a status. One
   that has never answered gets 3 tries: its address may be wrong.
 - A full context: compact and go on.
 - A loop: first tell the model, stop only if it goes on.
@@ -794,6 +798,8 @@ read" cannot be promised, and nothing needs it. Open:
 **One HTTP client, three ways to connect.** Plain TCP, `rustls`, or `curl -i --raw --http1.1`,
 which gives the answer as it came, with headers and chunks. The same code reads all three, so
 `curl` is a way to connect and not a second client. It gets the key and the body on stdin.
+A body over 4 MB, with images for example, does not fit there: it goes through a temporary file that
+only the user can read, and that is removed after it.
 
 `rustls` leaves the cryptography to a provider. `graviola` was chosen from these:
 

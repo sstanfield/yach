@@ -367,7 +367,8 @@ read in the same way, and may even have comments.
 - A text needs quotes, `"…"` or `'…'`, only if it has `: ` or ` #` in it, starts with a character
   such as `*`, `&`, `!`, `@`, `%`, `{` or `[`, or is `true`, `null` or `~` and meant as a text. In
   brackets also if it has a comma or a bracket.
-- `true` and `false` can also be `on` and `off`.
+- `true` and `false` can also be `on` and `off`, but not inside of `request`, `efforts` and `input`:
+  what is there goes on as it is, and `on` can be a text for the server.
 
 Not supported: texts over several lines (`|`, `>`), anchors (`&`, `*`), tags (`!`) and more than
 one document. They are errors, and never read as something else.

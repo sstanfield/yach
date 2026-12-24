@@ -482,6 +482,7 @@ impl Server {
     }
 
     fn list(&self, cancel: &Cancel) -> Result<Vec<Described>, Failure> {
+        let deadline = Instant::now() + LIST;
         let mut all = Vec::new();
         let mut cursor: Option<Value> = None;
         for _ in 0..MAX_PAGES {
@@ -489,7 +490,10 @@ impl Server {
                 Some(cursor) => json!({"cursor": cursor}),
                 None => json!({}),
             };
-            let page = self.request("tools/list", params, LIST, cancel)?;
+            let page = {
+                let left = deadline.saturating_duration_since(Instant::now());
+                self.request("tools/list", params, left, cancel)?
+            };
             let tools = page.get("tools").and_then(Value::as_array);
             all.extend(tools.into_iter().flatten().filter_map(described));
             // An empty one goes on too.

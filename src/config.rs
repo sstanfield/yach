@@ -224,11 +224,11 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl Config {
-    /// Read the file, defaults if there is none. The error is for the user.
+    /// Read a file that is there. The error is for the user: a link to nowhere is one too, or
+    /// other settings would be used than those they have written.
     pub fn load(path: &Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
             Ok(text) => Self::parse(&text).map_err(|e| format!("{}, {e}", path.display())),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(err) => Err(format!("cannot read {}: {err}", path.display())),
         }
     }
@@ -764,7 +764,14 @@ pub fn brought(file: &Path) -> Result<Brought, String> {
 fn parse_project(text: &str) -> Result<Brought, ConfigError> {
     let root = yaml::parse(text)?;
     let mut brought = Brought::default();
-    for (key, value) in root.map().unwrap_or_default() {
+    let fields = match &root.kind {
+        // Nothing but comments.
+        Kind::Null => &[],
+        _ => root
+            .map()
+            .ok_or_else(|| error(root.line, "the file must have keys, such as \"tools: …\""))?,
+    };
+    for (key, value) in fields {
         let (open, text) = match key.name.as_str() {
             "tools" => {
                 brought.tools = parse_tools(key, value)?;
@@ -1215,6 +1222,11 @@ write: [/a]
         let server = "mcpServers: {x: {command: a, tools: [b]}}";
         assert_eq!(parse_project(server).unwrap().servers.len(), 1);
         assert_eq!(parse_project("# nothing").unwrap(), Brought::default());
+        for text in ["[]", "nonsense", "- tools: {}"] {
+            let message = parse_project(text).unwrap_err().message;
+            assert!(message.contains("must have keys"), "{text}: {message}");
+        }
+        assert!(Config::load(Path::new("/nowhere/x.yaml")).is_err());
         for text in [
             "tools: {x: {description: d, command: [a], ask: false}}",
             "tools: {x: {description: d, command: [a], sandbox: false}}",

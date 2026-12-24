@@ -49,7 +49,8 @@ const LAST: Duration = Duration::from_millis(500);
 /// A program that can search, with its path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Program {
-    Rg(String),
+    /// And whether it should look where `.gitignore` says not to.
+    Rg(String, bool),
     /// Only in a repository, and not in a directory that it ignores.
     Git(String),
     /// `grep` and `find`.
@@ -60,32 +61,41 @@ impl Program {
     /// The best one for a directory or a file.
     fn choose(path: &Path, job: &Job) -> Result<Self, ToolError> {
         if let Some(rg) = installed("rg") {
-            return Ok(Self::Rg(rg));
+            let is_ignored = match installed("git").filter(|_| path.is_dir()) {
+                Some(git) => is_ignored_dir(&git, path, job)?,
+                None => None,
+            };
+            return Ok(Self::Rg(rg, is_ignored == Some(true)));
         }
         Self::without_rg(path, job)
     }
 
     fn without_rg(path: &Path, job: &Job) -> Result<Self, ToolError> {
-        let is_in_git = || path.ancestors().any(|dir| dir.join(".git").exists());
-        let Some(git) = installed("git").filter(|_| path.is_dir() && is_in_git()) else {
+        let Some(git) = installed("git").filter(|_| path.is_dir()) else {
             return Ok(Self::Plain);
         };
-        let command = [
-            &git,
-            "-c",
-            "core.fsmonitor=false",
-            "check-ignore",
-            "-q",
-            ".",
-        ];
-        let command = command.map(str::to_string).into();
-        let end = run(command, path, job, |_| Ok(None), |_| true)?;
-        // 0: it is ignored. 128: git does not want to work here.
-        Ok(match end.code {
-            Some(1) => Self::Git(git),
+        Ok(match is_ignored_dir(&git, path, job)? {
+            Some(false) => Self::Git(git),
             _ => Self::Plain,
         })
     }
+}
+
+/// Whether git ignores all that is in this directory. `None` if it cannot tell, outside of a
+/// repository for example.
+fn is_ignored_dir(git: &str, dir: &Path, job: &Job) -> Result<Option<bool>, ToolError> {
+    if !dir.ancestors().any(|dir| dir.join(".git").exists()) {
+        return Ok(None);
+    }
+    let command = [git, "-c", "core.fsmonitor=false", "check-ignore", "-q", "."];
+    let command = command.map(str::to_string).into();
+    let end = run(command, dir, job, |_| Ok(None), |_| true)?;
+    // 128: git does not want to work here.
+    Ok(match end.code {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    })
 }
 
 /// Whether git ignores this file, as it does with what others have written and a build has
@@ -293,7 +303,7 @@ impl Tool for Search {
 /// settings start other programs.
 fn base(program: &Program, plain: &str) -> Vec<String> {
     let words: &[&str] = match program {
-        Program::Rg(rg) => &[
+        Program::Rg(rg, _) => &[
             rg,
             "--no-config",
             "--color=never",
@@ -308,17 +318,22 @@ fn base(program: &Program, plain: &str) -> Vec<String> {
             "--literal-pathspecs",
             "-c",
             "core.fsmonitor=false",
+            // It does not go together with --untracked.
+            "-c",
+            "submodule.recurse=false",
         ],
         Program::Plain => &[plain],
     };
-    words.iter().map(|word| word.to_string()).collect()
+    let all = matches!(program, Program::Rg(_, true)).then_some("--no-ignore");
+    let words = words.iter().copied().chain(all);
+    words.map(str::to_string).collect()
 }
 
 fn grep_command(program: &Program, args: &Value, target: &str) -> Vec<String> {
     let is_literal = is_set(args, "literal");
     let mut command = base(program, "grep");
     let options: &[&str] = match program {
-        Program::Rg(_) => &["--no-heading", "--with-filename", "--null", "-n"],
+        Program::Rg(..) => &["--no-heading", "--with-filename", "--null", "-n"],
         Program::Git(_) => &[
             "grep",
             "--untracked",
@@ -326,7 +341,8 @@ fn grep_command(program: &Program, args: &Value, target: &str) -> Vec<String> {
             "--no-column",
             "--no-full-name",
             "-nzI",
-            if is_literal { "-F" } else { "-E" },
+            // The others do not know all of \b, \w and \s everywhere, and say nothing.
+            if is_literal { "-F" } else { "-P" },
         ],
         Program::Plain => &[
             // Links are not followed, and pipes not opened.
@@ -338,21 +354,42 @@ fn grep_command(program: &Program, args: &Value, target: &str) -> Vec<String> {
         ],
     };
     command.extend(options.iter().map(|word| word.to_string()));
-    if is_literal && matches!(program, Program::Rg(_)) {
+    if is_literal && matches!(program, Program::Rg(..)) {
         command.push("-F".into());
     }
     if is_set(args, "ignore_case") {
         command.push("-i".into());
     }
-    let pattern = text_of(args, "pattern");
-    command.extend(["-e", pattern, "--", target].map(str::to_string));
+    let mut pattern = text_of(args, "pattern").to_string();
+    if !is_literal && *program == Program::Plain {
+        pattern = with_tabs(&pattern);
+    }
+    command.extend(["-e", &pattern, "--", target].map(str::to_string));
     command
+}
+
+/// `\t` as a real tab: it is a letter for `grep`.
+fn with_tabs(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match (c, chars.as_str().chars().next()) {
+            ('\\', Some('t')) => out.push('\t'),
+            ('\\', Some(next)) => out.extend([c, next]),
+            _ => {
+                out.push(c);
+                continue;
+            }
+        }
+        chars.next();
+    }
+    out
 }
 
 fn find_command(program: &Program) -> Vec<String> {
     let mut command = base(program, "find");
     let options: &[&str] = match program {
-        Program::Rg(_) => &["--files", "--null", "--", "."],
+        Program::Rg(..) => &["--files", "--null", "--", "."],
         Program::Git(_) => &["ls-files", "-zco", "--exclude-standard", "--", "."],
         Program::Plain => &[
             ".", "-name", ".git", "-prune", "-o", "-type", "f", "-print0",
@@ -364,8 +401,7 @@ fn find_command(program: &Program) -> Vec<String> {
 
 fn grep(program: &Program, args: &Value, path: &Path, job: &Job) -> Result<Output, ToolError> {
     let is_literal = is_set(args, "literal");
-    if !matches!(program, Program::Rg(_)) && !is_literal && text_of(args, "pattern").contains(r"\d")
-    {
+    if *program == Program::Plain && !is_literal && text_of(args, "pattern").contains(r"\d") {
         // They would look for the letter, and find nothing without a word about it.
         let text = r"\d is not known here, write [0-9]. This system has no rg.";
         return Err(ToolError(text.into()));
@@ -415,6 +451,10 @@ fn grep(program: &Program, args: &Value, path: &Path, job: &Job) -> Result<Outpu
         below.clone_into(&mut last);
         true
     })?;
+    if matches!(program, Program::Git(_)) && end.errors.contains("Perl-compatible") {
+        // It was built without them.
+        return grep(&Program::Plain, args, path, job);
+    }
     if is_more {
         text.push_str(&format!(
             "[These are the first {count} lines, there are more. Use a narrower pattern, path \
@@ -687,7 +727,7 @@ fn run(
 mod tests {
     use super::*;
     use crate::backend::harness::tools::Cancel;
-    use crate::backend::harness::tools::tests::{Project, tool};
+    use crate::backend::harness::tools::tests::{Project, run as tests_run, tool};
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::process::Command;
@@ -695,7 +735,7 @@ mod tests {
     /// Every program that is there. CI has all of them.
     fn programs() -> Vec<Program> {
         let found = [
-            installed("rg").map(Program::Rg),
+            installed("rg").map(|rg| Program::Rg(rg, false)),
             installed("git").map(Program::Git),
             Some(Program::Plain),
         ];
@@ -866,6 +906,36 @@ mod tests {
             let text = text_with(&program, "grep", &args, &p.place);
             assert_eq!(text, "target/x/t.txt\n1\tneedle in target");
         }
+        // The way that tools for Python write it.
+        put(&p, ".venv/.gitignore", "*\n");
+        put(&p, ".venv/lib/a.py", "needle in venv\n");
+        for path in [".venv", ".venv/lib"] {
+            let args = json!({"pattern": "in venv", "path": path});
+            let text = tests_run("grep", args, &p.place).unwrap().text;
+            assert_eq!(text, ".venv/lib/a.py\n1\tneedle in venv");
+            let args = json!({"pattern": "*.py", "path": path});
+            let text = tests_run("find", args, &p.place).unwrap().text;
+            assert_eq!(text, ".venv/lib/a.py");
+        }
+    }
+
+    /// What is written in a pattern means the same with each program, or is an error.
+    #[test]
+    fn classes_in_patterns() {
+        let p = project();
+        put(&p, "classes", "a needle\nteedle\n\ttab\n");
+        for program in programs() {
+            for (pattern, line) in [
+                (r"\bneedle", "1\ta needle"),
+                (r"\w+\s+needle", "1\ta needle"),
+                (r"\ttab", "3\t\ttab"),
+                (r"\teedle", "[Nothing found.]"),
+            ] {
+                let args = json!({"pattern": pattern, "glob": "classes"});
+                let text = text_with(&program, "grep", &args, &p.place);
+                assert!(text.ends_with(line), "{program:?} {pattern}: {text}");
+            }
+        }
     }
 
     #[test]
@@ -936,7 +1006,7 @@ mod tests {
         }
         if let Some(rg) = installed("rg") {
             let args = json!({"pattern": r"needle\(x\) \d+"});
-            let text = text_with(&Program::Rg(rg), "grep", &args, &p.place);
+            let text = text_with(&Program::Rg(rg, false), "grep", &args, &p.place);
             assert_eq!(text, "src/deep/b.c\n1\tneedle(x) 12");
             let text = text_with(&Program::Plain, "grep", &args, &p.place);
             assert!(text.contains("write [0-9]"), "{text}");

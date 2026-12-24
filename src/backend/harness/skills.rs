@@ -309,7 +309,12 @@ fn parse(text: &str) -> Result<Skill, String> {
     Ok(Skill {
         name: field("name"),
         description,
-        is_for_user: field("disable-model-invocation").as_deref() == Some("true"),
+        is_for_user: field("disable-model-invocation").is_some_and(|value| {
+            let value = value.split(" #").next().unwrap_or_default().trim();
+            ["true", "on", "yes"]
+                .iter()
+                .any(|yes| value.eq_ignore_ascii_case(yes))
+        }),
     })
 }
 
@@ -375,11 +380,15 @@ mod tests {
         }
         let windows = parse("\u{feff}---\r\ndescription: d\r\n---\r\n").unwrap();
         assert_eq!(windows.description, "d");
-        assert!(
-            parse("---\ndescription: d\ndisable-model-invocation: true\n---")
-                .unwrap()
-                .is_for_user
-        );
+        for (value, expected) in [
+            ("true", true),
+            ("True # only me", true),
+            ("on", true),
+            ("false # true", false),
+        ] {
+            let text = format!("---\ndescription: d\ndisable-model-invocation: {value}\n---");
+            assert_eq!(parse(&text).unwrap().is_for_user, expected, "{value}");
+        }
         let long = format!("---\ndescription: {}\n---", "é".repeat(5000));
         assert_eq!(parse(&long).unwrap().description.len(), MAX_DESCRIPTION);
         for text in [

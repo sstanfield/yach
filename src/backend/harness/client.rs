@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::Common;
 use super::model::Model;
-use super::model::chat::{self, Delta, Parser, Reply};
+use super::model::chat::{self, Delta, Fault, Parser, Reply};
 use super::model::http::{self, Piece};
 use super::tools::{Cancel, TICK};
 use crate::backend::Way;
@@ -168,7 +168,14 @@ impl Client {
                 return Err(Failure::Cancelled);
             }
             let piece = match answer.next(TICK) {
-                Some(piece) => piece.map_err(|why| Failure::Later(why, None))?,
+                Some(Ok(piece)) => piece,
+                // Why it refuses is known, only its text is not complete.
+                Some(Err(why)) => {
+                    return Err(match &refusal {
+                        Some((status, later, text)) => refused(model, *status, *later, text),
+                        None => Failure::Later(why, None),
+                    });
+                }
                 None if heard.elapsed() >= SILENCE => {
                     let minutes = SILENCE.as_secs() / 60;
                     let why = format!("the model server sent nothing for {minutes} minutes");
@@ -185,26 +192,24 @@ impl Client {
                     text.extend(part.into_iter().take(room));
                 }
                 (Piece::Data(part), None) => {
-                    let deltas = parser.feed(&part).map_err(|why| {
-                        if chat::is_too_long(&why) {
-                            Failure::TooLong(why)
-                        } else {
-                            Failure::Final(why)
-                        }
-                    })?;
+                    let deltas = parser.feed(&part).map_err(failure)?;
                     self.show(deltas);
+                    if parser.is_done() {
+                        return self.complete(parser);
+                    }
                 }
-                (Piece::End, None) => {
-                    let (reply, deltas) =
-                        parser.finish().map_err(|why| Failure::Later(why, None))?;
-                    self.show(deltas);
-                    return Ok(reply);
-                }
+                (Piece::End, None) => return self.complete(parser),
                 (Piece::End, Some((status, later, text))) => {
                     return Err(refused(model, *status, *later, text));
                 }
             }
         }
+    }
+
+    fn complete(&self, parser: Parser) -> Result<Reply, Failure> {
+        let (reply, deltas) = parser.finish().map_err(failure)?;
+        self.show(deltas);
+        Ok(reply)
     }
 
     /// Something in the conversation of a helper.
@@ -256,6 +261,17 @@ impl Client {
     }
 }
 
+/// An answer that began well, and whether another try can help.
+fn failure(fault: Fault) -> Failure {
+    match fault {
+        Fault::Server(why, _) if chat::is_too_long(&why) => Failure::TooLong(why),
+        Fault::Server(why, Some(400..=407 | 409..=428 | 430..=499)) | Fault::Useless(why) => {
+            Failure::Final(why)
+        }
+        Fault::Server(why, _) | Fault::Cut(why) => Failure::Later(why, None),
+    }
+}
+
 /// An error status, and whether another try can help.
 fn refused(model: &Model, status: u16, later: Option<Duration>, body: &[u8]) -> Failure {
     let said = match chat::error_message(body) {
@@ -279,5 +295,31 @@ fn refused(model: &Model, status: u16, later: Option<Duration>, body: &[u8]) -> 
             model.name
         )),
         _ => Failure::Final(format!("{server} refuses the request: {said}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What to do about it: make room, try again, or stop.
+    #[test]
+    fn what_can_help() {
+        let server = |why: &str, status| failure(Fault::Server(why.into(), status));
+        assert!(matches!(
+            server("maximum context length is 8", Some(400)),
+            Failure::TooLong(_)
+        ));
+        for status in [None, Some(503), Some(429), Some(408)] {
+            assert!(matches!(server("busy", status), Failure::Later(..)));
+        }
+        assert!(matches!(server("bad", Some(400)), Failure::Final(_)));
+        // This is about the answer, not about what we have sent.
+        let ours = Fault::Useless("the answer of the server is too long".into());
+        assert!(matches!(failure(ours), Failure::Final(_)));
+        assert!(matches!(
+            failure(Fault::Cut("x".into())),
+            Failure::Later(..)
+        ));
     }
 }

@@ -95,6 +95,37 @@ pub fn object(map: &[(Key, Node)]) -> Map<String, Value> {
         .collect()
 }
 
+/// YAML has more forms than JSON: `.95`, `1.`, `+1`, `0x1f` and `0o17`. Not `007`, which was
+/// something else in older versions.
+fn number(text: &str) -> Option<Number> {
+    if let Ok(number) = serde_json::from_str(text) {
+        return Some(number);
+    }
+    for (start, radix) in [("0x", 16), ("0o", 8)] {
+        let digits = text.strip_prefix(start);
+        let digits = digits.filter(|digits| !digits.starts_with('+'));
+        if let Some(digits) = digits {
+            return u64::from_str_radix(digits, radix).ok().map(Number::from);
+        }
+    }
+    let plain = text.strip_prefix('+').unwrap_or(text);
+    if plain != text && !plain.starts_with(['+', '-']) {
+        return number(plain);
+    }
+    let digits = plain.strip_prefix('-').unwrap_or(plain);
+    let whole = digits.split('.').next().unwrap_or_default();
+    let is_one = digits.contains('.') && digits.contains(|c: char| c.is_ascii_digit());
+    let is_old = whole.len() > 1 && whole.starts_with('0');
+    let is_plain = digits
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b".eE+-".contains(&b));
+    let value = plain
+        .parse()
+        .ok()
+        .filter(|_| is_one && is_plain && !is_old)?;
+    Number::from_f64(value)
+}
+
 type Result<T> = std::result::Result<T, ConfigError>;
 
 /// Read a file. An empty one is `Null`.
@@ -468,9 +499,9 @@ impl<'a> Parser<'a> {
             "null" | "Null" | "NULL" | "~" => Kind::Null,
             "true" | "True" | "TRUE" => Kind::Bool(true),
             "false" | "False" | "FALSE" => Kind::Bool(false),
-            text => match serde_json::from_str(text) {
-                Ok(number) => Kind::Number(number, text.into()),
-                Err(_) => Kind::Text(text.into()),
+            text => match number(text) {
+                Some(number) => Kind::Number(number, text.into()),
+                None => Kind::Text(text.into()),
             },
         })
     }
@@ -582,7 +613,12 @@ mod tests {
             ),
             (
                 "a: -1\nb: 1.5e3\nc: 007\nd: 1.2.3\ne: 0x1",
-                json!({"a": -1, "b": 1.5e3, "c": "007", "d": "1.2.3", "e": "0x1"}),
+                json!({"a": -1, "b": 1.5e3, "c": "007", "d": "1.2.3", "e": 1}),
+            ),
+            (
+                "a: .95\nb: +1\nc: 1.\nd: 0o17\ne: -.5\nf: .\ng: +-1\nh: 0xg\ni: .inf",
+                json!({"a": 0.95, "b": 1, "c": 1.0, "d": 15, "e": -0.5,
+                    "f": ".", "g": "+-1", "h": "0xg", "i": ".inf"}),
             ),
             (
                 "u: http://h:1/v1\nm: q:low\nt: ~/x",

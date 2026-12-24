@@ -110,10 +110,10 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
         let helps = helpers.any(|one| config.server_of(&one.model) == Some(name));
         let key = match &model.key_env {
             // Only the one that is used has to be there.
-            Some(variable) => match std::env::var(variable) {
-                Ok(key) => Some(key.trim().to_string()),
-                Err(_) if !is_used && !helps => continue,
-                Err(_) => {
+            Some(variable) => match std::env::var(variable).unwrap_or_default().trim() {
+                key if !key.is_empty() => Some(key.to_string()),
+                _ if !is_used && !helps => continue,
+                _ => {
                     return Err(format!(
                         "the model {name:?} needs a key, but the environment variable \
                          {variable} is not set"

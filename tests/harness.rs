@@ -3993,6 +3993,9 @@ fn a_new_session_in_a_terminal() {
     t.wait_for("idle");
     t.prompt("/mode auto");
     t.wait_for("auto");
+    // In there it would have another process id.
+    t.prompt("/sandbox off");
+    t.wait_for("sandbox off");
     t.prompt("go");
     t.wait_for("end");
     t.wait_for("idle");
@@ -4005,4 +4008,76 @@ fn a_new_session_in_a_terminal() {
         std::thread::sleep(Duration::from_millis(20));
     }
     t.wait_for("idle");
+}
+
+/// A server that says this to every request. How many there were.
+fn says(answer: &'static str, stays: bool) -> (String, std::sync::Arc<AtomicUsize>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&count);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            // The end of the question is the end of its JSON.
+            let mut asked = Vec::new();
+            while !asked.ends_with(b"}")
+                && !(asked.starts_with(b"GET") && asked.ends_with(b"\r\n\r\n"))
+            {
+                let mut part = [0; 4096];
+                let read = stream.read(&mut part).unwrap();
+                if read == 0 {
+                    break;
+                }
+                asked.extend(&part[..read]);
+            }
+            if asked.starts_with(b"GET") || asked.is_empty() {
+                continue;
+            }
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.write_all(answer.as_bytes());
+            if stays {
+                let _ = stream.read(&mut [0]);
+            }
+        }
+    });
+    (url, count)
+}
+
+/// The end of the answer is what the server says, and a refusal is one without all its text.
+#[test]
+fn answers_with_a_wrong_end() {
+    let project = Project::new();
+    let settings = |url: &str| {
+        let mut settings = steps(vec![]).settings();
+        settings.models = vec![Model::new("m", url, "model-id", None).unwrap()];
+        settings
+    };
+    let (url, _) = says(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+         data: {\"choices\": [{\"delta\": {\"content\": \"hello\"}}]}\n\ndata: [DONE]\n\n",
+        true,
+    );
+    let mut agent = project.agent(settings(&url));
+    let start = Instant::now();
+    let (events, reason) = work(&mut agent, "yes");
+    assert_eq!(reason, StopReason::Done);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Text { text, .. } if text == "hello"))
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+
+    let (url, count) = says(
+        "HTTP/1.1 401 No\r\nContent-Length: 999\r\n\r\n{\"error\"",
+        false,
+    );
+    let mut agent = project.agent(settings(&url));
+    let (_, reason) = work(&mut agent, "yes");
+    let is_it =
+        matches!(&reason, StopReason::Error(why) if why.contains("does not accept the key"));
+    assert!(is_it, "{reason:?}");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
 }
