@@ -229,6 +229,7 @@ pub trait Tool: Send + Sync {
 }
 
 /// The tools of a session, always in this order: the server keeps the start of a request.
+#[derive(Clone)]
 pub struct Tools {
     all: Vec<Arc<dyn Tool>>,
     /// Without it the model can only do what the other tools allow, and yach checks the

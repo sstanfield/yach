@@ -22,6 +22,9 @@ const PROJECT_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 /// The most of one of them.
 const MAX_FILE: u64 = 64 * 1024;
 
+/// The result of a call for a conversation on the side, until it has one.
+const RUNNING: &str = "[yach: this has not ended yet.]";
+
 /// The result of a call that has none, because yach was stopped.
 pub const LOST: &str = "yach was stopped before this ended. Nobody knows whether it ran, or how \
                         much of it: look before you do it again.";
@@ -357,6 +360,19 @@ impl Context {
             prompts: Vec::new(),
             ..*self
         }
+    }
+
+    /// For a conversation on the side: the same start, so the server knows it already.
+    pub fn fork(&self) -> Self {
+        let mut all = Self {
+            ids: self.ids.clone(),
+            prompts: self.prompts.clone(),
+            ..self.copy()
+        };
+        for id in &self.open {
+            all.result(id, RUNNING);
+        }
+        all
     }
 
     /// What the user has asked and the last messages do not have, word for word. The last

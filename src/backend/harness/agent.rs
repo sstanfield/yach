@@ -23,7 +23,7 @@ use crate::model::{AgentEvent, Role, Tokens, ToolContent, ToolId, ToolPatch, Too
 const INSTRUCTIONS: &str = include_str!("agent.md");
 
 /// It can only look: nobody sees each of its steps.
-const TOOLS: [&str; 3] = ["read", "grep", "find"];
+pub const TOOLS: [&str; 3] = ["read", "grep", "find"];
 
 const MAX_STEPS: usize = 40;
 

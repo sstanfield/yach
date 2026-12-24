@@ -19,6 +19,8 @@ pub enum Own {
     Option(&'static str, Option<String>),
     /// Choose from all options of the agent.
     Options,
+    /// Ask something beside the work, or only open the place for it.
+    Btw(String),
     /// Choose an agent to watch.
     Agents,
     /// Choose a field of the status line.
@@ -53,6 +55,10 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("/options", "change any setting the agent has"),
     (
+        "/btw [QUESTION]",
+        "ask something on the side while the agent works; Esc closes it",
+    ),
+    (
         "/agents",
         "watch one of the agents, or go back to the main one",
     ),
@@ -80,7 +86,10 @@ const KEYS: &[(&str, &str)] = &[
         "with nothing typed: stop the agent and send what waits",
     ),
     ("Esc, Esc", "stop the agent"),
-    ("Esc", "when you watch another agent: back to the main one"),
+    (
+        "Esc",
+        "back to the main agent; closes a question on the side",
+    ),
     (
         "Ctrl-C",
         "stop the agent, clear the prompt, or quit when pressed twice",
@@ -105,6 +114,12 @@ const KEYS: &[(&str, &str)] = &[
 /// front, for a command of the agent with the same name. The error is for the user.
 pub fn parse(prompt: &str) -> Option<Result<Own, String>> {
     let line = prompt.strip_prefix('/')?.trim_end();
+    // The only one with more than a line: it is a prompt.
+    if let Some(text) = line.strip_prefix("btw")
+        && (text.is_empty() || text.starts_with(char::is_whitespace))
+    {
+        return Some(Ok(Own::Btw(text.trim().into())));
+    }
     if line.contains('\n') {
         return None;
     }
@@ -193,6 +208,10 @@ mod tests {
         assert_eq!(parse("/mode smart approve"), Some(Ok(mode)));
         let save = Own::Save(Some("a b.md".into()));
         assert_eq!(parse("/save a b.md"), Some(Ok(save)));
+        let btw = |text: &str| Some(Ok(Own::Btw(text.into())));
+        assert_eq!(parse("/btw a\nb "), btw("a\nb"));
+        assert_eq!((parse("/btw"), parse("/btw\na")), (btw(""), btw("a")));
+        assert_eq!(parse("/btwice"), None);
         let find = Own::Find("a  b".into());
         assert_eq!(parse("/find  a  b "), Some(Ok(find)));
         for wrong in [

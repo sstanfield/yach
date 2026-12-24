@@ -25,13 +25,23 @@ pub struct PermissionId(pub u64);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Leads to `SessionStarted` or `Failed`.
-    NewSession { cwd: PathBuf },
+    NewSession {
+        cwd: PathBuf,
+    },
     /// As `NewSession`. The history comes first, as the usual events.
-    LoadSession { id: SessionId, cwd: PathBuf },
+    LoadSession {
+        id: SessionId,
+        cwd: PathBuf,
+    },
     /// Leads to `Sessions` or `Failed`.
-    ListSessions { cwd: Option<PathBuf> },
+    ListSessions {
+        cwd: Option<PathBuf>,
+    },
     /// Leads to one `Turn` with `Idle`, whatever happens.
-    Prompt { session: SessionId, text: String },
+    Prompt {
+        session: SessionId,
+        text: String,
+    },
     /// Give the agent another prompt while it works, to take it in at its next step.
     /// Leads to `Steered`, or to the end of the turn if the agent did not get to it.
     Steer {
@@ -39,8 +49,20 @@ pub enum Command {
         id: SteerId,
         text: String,
     },
+    /// Open a conversation beside this one, which knows what was said so far and changes
+    /// nothing. From then on it is a session with this id, for `Prompt`, `Steer` and
+    /// `Cancel`, and lasts until `CloseSide`.
+    OpenSide {
+        session: SessionId,
+        side: SessionId,
+    },
+    CloseSide {
+        side: SessionId,
+    },
     /// Stop the turn. Open permission requests are cancelled.
-    Cancel { session: SessionId },
+    Cancel {
+        session: SessionId,
+    },
     AnswerPermission {
         request: PermissionId,
         answer: PermissionAnswer,
@@ -193,6 +215,8 @@ pub struct Features {
     pub list_sessions: bool,
     /// It takes `Steer`.
     pub steer: bool,
+    /// It takes `OpenSide`.
+    pub side: bool,
 }
 
 /// What an agent does with a prompt that came while it works.

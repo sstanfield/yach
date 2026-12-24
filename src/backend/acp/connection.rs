@@ -207,6 +207,9 @@ impl Connection {
                     output.lines.push(self.steer(session, id, &text));
                 }
             }
+            Command::OpenSide { .. } | Command::CloseSide { .. } => {
+                return Err(BackendError::Unsupported);
+            }
             Command::Cancel { session } => {
                 // It may have ended just now, that is no error.
                 if let Some(state) = self.sessions.get_mut(&session)

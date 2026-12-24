@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::agent::{Helpers, is_apart};
+use super::agent::{Helpers, TOOLS, is_apart};
 use super::client::{Client, Failure};
 use super::compact::{self, Reason};
 use super::context::{self, Context, LOST};
@@ -28,7 +28,7 @@ use super::tools::{
     self, Cancel, Intent, Job, Known, Output, Place, TICK, ToolError, Tools, agent, ask, plan,
     shell,
 };
-use super::{Answered, Common, Open, Prompt, Session};
+use super::{Answered, Basis, Common, Open, Prompt, Session};
 use crate::model::{
     AgentEvent, Fate, PermissionAnswer, PermissionAsk, PlanEntry, Role, SessionId, SteerId,
     StopReason, Tokens, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState, Usage,
@@ -71,6 +71,17 @@ const QUESTION: &str = "[yach: the user is away and does not answer. If the work
 
 const SHELL_AGAIN: &str = "[yach: the tool shell is there again.]";
 
+/// The first words of a conversation on the side. The question follows.
+pub const ASIDE: &str = "[yach: this is a side conversation now. The one before it goes on \
+                         without you: another one does what was asked there, so do not go on with \
+                         it. The user has a question by the way. Answer only that, and briefly. \
+                         From here on you can only look: read, grep and find work, no other tool \
+                         does.]";
+const ONLY_LOOKS: &str = "Not run: in this side conversation only read, grep and find work, and \
+                          only where no question is needed. Answer with what you know, and say what \
+                          is missing.";
+const NOT_ASIDE: &str = "Not here: this command is for the main conversation.";
+
 const JOBS_GONE: &str = "[yach: the program was started again. All jobs in the background have \
                          ended with it.]";
 
@@ -99,6 +110,8 @@ pub struct Turns {
     pub starting: Vec<(mcp::Entry, Receiver<Listed>)>,
     /// Those that are there, and what to say about them.
     pub servers: Vec<String>,
+    /// A conversation on the side: it only looks, asks nothing, and is not kept.
+    pub is_side: bool,
     /// Entries that wait until they can follow a prompt or the results of all calls.
     pub pending: Vec<Entry>,
 }
@@ -141,6 +154,20 @@ impl Turns {
         self.context.add(entry, keep_thoughts);
         if let Err(why) = self.journal.add(entry) {
             self.send(AgentEvent::Warning(why));
+        }
+    }
+
+    /// What a conversation on the side starts with.
+    pub fn publish(&self) {
+        if !self.is_side {
+            let basis = Basis {
+                context: self.context.fork(),
+                place: self.place.apart(),
+                rules: self.rules.clone(),
+                tools: self.tools.clone(),
+                has_worked: self.client.has_worked,
+            };
+            self.session.lock().basis = Some(Arc::new(basis));
         }
     }
 
@@ -365,6 +392,7 @@ impl Turns {
             }
             let reason = if let Some(command) = command {
                 let (said, reason) = match command {
+                    _ if self.is_side => (NOT_ASIDE.into(), StopReason::Done),
                     Own::Project(rest) => (self.project(rest), StopReason::Done),
                     Own::Mcp => (self.about_servers(), StopReason::Done),
                     Own::Shell(what) => (self.shell(what), StopReason::Done),
@@ -394,6 +422,7 @@ impl Turns {
                     self.take_steers();
                 }
             };
+            self.publish();
             if reason != StopReason::Cancelled {
                 // Nothing goes on by itself: they are the next prompt.
                 for (id, _) in self.session.take_steers() {
@@ -718,6 +747,7 @@ impl Turns {
                 Err(why) => return why.into(),
             };
             let model = &model;
+            self.publish();
             let reply = match self.next_answer(model, cancel, tokens) {
                 Ok(reply) => reply,
                 Err(why) => return why.into(),
@@ -921,7 +951,14 @@ impl Turns {
             let known = if reply.is_cut() {
                 Err(ToolError(CUT_CALL.into()))
             } else {
-                self.tools.known(name, arguments)
+                let known = self.tools.known(name, arguments);
+                known.and_then(|known| match known.0.spec().name.as_str() {
+                    // It has all of them only to have the same start as the main one.
+                    name if self.is_side && !TOOLS.contains(&name) => {
+                        Err(ToolError(ONLY_LOOKS.into()))
+                    }
+                    _ => Ok(known),
+                })
             };
             let tool = self.tool_id();
             // All of them are shown before the first one runs.
@@ -936,6 +973,7 @@ impl Turns {
         }
         let list = calls.iter().map(|(call, ..)| call.clone()).collect();
         self.record(&entry(reply, list, model), model.thoughts);
+        self.publish();
         // Helpers work while the other calls run.
         let mut waiting = Vec::new();
         let mut others = Vec::new();
@@ -1069,6 +1107,7 @@ impl Turns {
         match self.rules.decide(self.session.settings().mode, &intent) {
             Decision::Run => self.tool_event(id, details),
             Decision::Refuse(why) => return Err(ToolError(why.into())),
+            Decision::Ask if self.is_side => return Err(ToolError(ONLY_LOOKS.into())),
             Decision::Ask => {
                 if self.session.is_nobody_there() {
                     let text = "Not allowed: this needs a yes, and the user is away. Go on \

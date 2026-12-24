@@ -468,13 +468,34 @@ the transcript, choosing `main` goes back.
 - In the model it is another `State`, fed by the event `Helper`, so the same code draws it. It is
   not saved: after a session is loaded only the answers are there. The newest 50 are kept.
 
+### A question on the side
+
+`/btw question` asks something while the agent works, or when it is idle, without a trace in the
+main conversation. It takes the place of the transcript with the same three marks as above: the bar
+says `BTW`, the line above the prompt "what you type stays here", and the status line `viewing a
+side question`.
+
+- **It knows what was said** up to the last step of the main one, and can look at files. It changes
+  nothing and asks for nothing. The main one does not see any of it.
+- What is typed goes there, so more questions need no command. They wait or are read at the next
+  step as in the main one. `/copy` and `/find` are about it too; `/save` never is.
+- **Esc closes it for good**, also while it answers, and so do a click on the bar, another session,
+  a restart, and choosing something in the list of agents. There is only one, and it is there as
+  long as it is on the screen, so none can be forgotten while it costs something.
+- Ctrl-C stops its answer, then clears the prompt, then closes it. It never stops the main agent
+  from here. A permission request of the main one has its usual place, and there Esc and Ctrl-C are
+  about that.
+- For the backend it is another session, which `OpenSide` starts and `CloseSide` ends. The interface
+  chooses the id. An agent without the feature `side` refuses the command and yach says so. ACP has
+  nothing for it.
+
 ### Keys
 
 | Key | Action |
 |---|---|
 | Enter | Send. While the agent works it gets the prompt for its next step, see section 5. |
 | Enter, Enter | Nothing typed, and prompts wait: stop the agent and send them now |
-| Esc | When watching another agent or a task: back to the main one |
+| Esc | When watching another agent or a task: back to the main one. In a side question: close it. |
 | Esc, Esc | Stop the agent, as Ctrl-C does. With the keys of vi only in normal mode. |
 | Up, Down | Old prompts. One that yach still holds is taken out of the queue while it is in the editor. It goes back if the user moves on without a change. |
 | Ctrl-J, Alt+Enter, Shift+Enter | New line. Ctrl-J works in every terminal. |
@@ -517,6 +538,7 @@ with `i` or `n`, for insert and normal mode.
 | `/effort [name]` | Change how much the model thinks, if the agent has an option of ACP's category `thought_level` |
 | `/thinking [on\|off]` | Show thoughts or hide them; without a word the other way round |
 | `/options` | Change any setting the agent has |
+| `/btw [question]` | Ask something on the side, see below. Without a question it opens the place for one. It may have several lines. |
 | `/agents` | Lists the agents of this session, to watch one |
 | `/status` | The status line as a list with whole values. Choosing one does what a click does. |
 | `/copy [code]` | Copy the last answer, or the last code block |
@@ -594,7 +616,7 @@ the state directory and its path is printed. Nothing is printed if nothing was s
 |---|---|---|
 | state | `starting`, `no session`, `idle`, `working`, `needs approval`, `cancelling` or `disconnected`, with time spent | |
 | agents | 1 if the main turn is running, plus the agents that work for it | lists all of this session, to watch one |
-| viewing | a subagent or a task, when the screen shows one and not the session | |
+| viewing | a subagent, a task or a side question, when the screen shows one and not the session | |
 | tasks | tool calls that are in progress or wait for their turn | lists them, to watch one |
 | queued | prompts that the agent has not read | |
 | plan | finished/total steps, when the agent sends a plan | goes to it |

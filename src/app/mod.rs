@@ -438,6 +438,10 @@ impl App {
                     self.ui.stop_picking();
                 }
             }
+            // The transcript that has it is not on the screen.
+            AgentEvent::Warning(text) if self.state.side.is_some() => {
+                self.ui.say(SafeText::one_line(text).as_str(), now);
+            }
             AgentEvent::Sessions(sessions) if self.waits_for_sessions() => {
                 self.show_sessions(sessions.clone());
             }
@@ -487,6 +491,17 @@ impl App {
             Action::Picked(index) => self.picked(index, now)?,
             Action::Agents => self.show_agents(now),
             Action::Tasks => self.show_tasks(now),
+            Action::CloseSide => self.close_side(),
+            Action::CancelSide => {
+                let side = self.state.side.as_mut();
+                if let Some(command) = side.and_then(|side| side.cancel(now)) {
+                    self.submit(command, now);
+                }
+                // As for the main one: what waited goes back into the editor.
+                let side = self.state.side.as_mut();
+                let texts = side.map(|side| side.give_back()).unwrap_or_default();
+                self.type_in = (!texts.is_empty()).then(|| texts.join("\n"));
+            }
             Action::Choose(category) => self.option(category, None, now),
             Action::Restart => self.restart(now),
             Action::Copy(text) => self.copy(text, now)?,
@@ -515,7 +530,42 @@ impl App {
         }
     }
 
+    /// Ask something on the side, while the agent goes on. More of it needs no command.
+    fn btw(&mut self, text: String, now: Instant) {
+        if self.state.side.is_none() {
+            if !self.state.features.side {
+                self.ui
+                    .say("this agent takes no questions on the side", now);
+                return;
+            }
+            let Some(command) = self.state.open_side() else {
+                self.ui.say("there is no session yet", now);
+                return;
+            };
+            if !self.submit(command, now) {
+                self.state.close_side();
+                self.type_in = Some(format!("/btw {text}"));
+                return;
+            }
+        }
+        if !text.is_empty() {
+            self.prompt(text, now);
+        }
+    }
+
+    fn close_side(&mut self) {
+        if let Some(command) = self.state.close_side() {
+            // An agent that is gone has forgotten it too.
+            let _ = self.agents.submit(command);
+        }
+    }
+
     fn prompt(&mut self, text: String, now: Instant) {
+        if let Some(side) = &mut self.state.side {
+            side.queue.push_back(text.into());
+            self.send_next(now);
+            return;
+        }
         // It goes to the main agent, so that is what the user sees then.
         self.ui.show_main(&self.state);
         self.state.queue.push_back(text.into());
@@ -555,6 +605,7 @@ impl App {
                 });
                 self.show("Settings", items.collect(), 0, List::Options(options));
             }
+            Own::Btw(text) => self.btw(text, now),
             Own::Agents => self.show_agents(now),
             Own::Status => {
                 let fields = Ui::fields(&self.state);
@@ -571,9 +622,9 @@ impl App {
             }
             Own::Copy { code } => {
                 let text = if code {
-                    export::last_code(&self.state)
+                    export::last_code(self.state.addressed())
                 } else {
-                    export::last_answer(&self.state)
+                    export::last_answer(self.state.addressed())
                 };
                 match text {
                     Some(text) => self.copy(text, now)?,
@@ -605,6 +656,7 @@ impl App {
             self.restart(now);
             self.state.want(open);
         } else {
+            self.close_side();
             self.state.want(open);
             self.send_next(now);
         }
@@ -723,7 +775,8 @@ impl App {
             let time = start.map(|t| end.unwrap_or(now).saturating_duration_since(t));
             time.map_or(String::new(), |t| format!(" {}", duration(t, false)))
         };
-        let detail = |detail: String, view: Option<usize>| match watching == view {
+        let is_aside = self.state.side.is_some();
+        let detail = |detail: String, view: Option<usize>| match watching == view && !is_aside {
             true => format!("you are here, {detail}"),
             false => detail,
         };
@@ -820,6 +873,7 @@ impl App {
             }
             Some(List::Views(views)) => {
                 if let Some(view) = views.into_iter().nth(index) {
+                    self.close_side();
                     let is_there = view.is_none_or(|block| self.state.watch(block));
                     self.ui.watch(&self.state, view.filter(|_| is_there));
                 }
@@ -892,10 +946,22 @@ impl App {
         while let Some(command) = self.state.next_steer() {
             self.submit(command, now);
         }
+        if let Some(command) = self.state.side.as_mut().and_then(|s| s.next_prompt(now)) {
+            self.submit(command, now);
+        }
+        while let Some(command) = self.state.side.as_mut().and_then(|s| s.next_steer()) {
+            self.submit(command, now);
+        }
     }
 
     /// Whether the agent took it.
     fn submit(&mut self, command: Command, now: Instant) -> bool {
+        let to = match &command {
+            Command::Prompt { session, .. } | Command::Steer { session, .. } => Some(session),
+            _ => None,
+        };
+        let is_aside = to.is_some() && to == self.state.addressed().session.as_ref();
+        let is_aside = is_aside && self.state.side.is_some();
         let prompt = match &command {
             Command::Prompt { text, .. } => Some(text.clone()),
             _ => None,
@@ -911,14 +977,18 @@ impl App {
         let Err(err) = self.agents.submit(command) else {
             return true;
         };
+        let state = match &mut self.state.side {
+            Some(side) if is_aside => side,
+            _ => &mut self.state,
+        };
         if let Some(id) = steer {
             // It waits for the end of the turn.
-            self.state.not_steered(id);
+            state.not_steered(id);
             return false;
         }
         if let Some(text) = prompt {
-            self.state.not_sent(text);
-            self.give_back = true;
+            state.not_sent(text);
+            self.give_back |= !is_aside;
         }
         if opens {
             self.state.not_opened(&err.to_string());

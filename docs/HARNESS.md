@@ -275,6 +275,21 @@ In the order of what they give for the work, by my judgement:
   gone already, on cancel, and with the time of the turn. A helper that fails is a failed call, and
   the turn goes on. At most 16 are in the background.
 
+**Rules for a question on the side** (`/btw`):
+
+- It is a session with a copy of the conversation, taken before each request, when calls start and
+  at the end of a turn. A call that has no result yet says so. The text that the model writes at
+  that moment is missing.
+- **The request starts with the same bytes as that of the main one**, tools included, so a server
+  that keeps what it has read need not read it all again. For that the tools that do not work
+  here are still declared: calls to anything but `read`, `grep` and `find` are refused by yach, and
+  so is what would need a question.
+- It has the model and the effort of the session at that time, and a loop, cancel, tries and making
+  room as every session. It is in no file, and its tokens are not counted for the turn of the main
+  one.
+- It does not wait for a place among the helpers: a user waits for it. With a server that does one
+  thing at a time it is the server that decides who is first.
+
 **Rules for images:**
 
 - Only with `images: true` for the model. Nothing in the API says whether a model can see.
@@ -727,6 +742,7 @@ read" cannot be promised, and nothing needs it. Open:
 | H14 | A session loads after a crash at any byte of its file. | test that cuts the file at every byte |
 | H15 | In `auto` no command waits for the user, and a question about a file only for its time, once until the user is back. | test: everything that asks in `ask`; test without an answer |
 | H16 | yach builds and reaches a hosted server without the feature `tls`. | CI runs the tests of the harness without it too, one of them compares `curl` with a socket; by hand with an `https` address |
+| H17 | A question on the side knows the conversation, starts its request with the same bytes, changes nothing, never asks, and leaves nothing in the main one or in a file. Closing it stops it and only it. | tests: during a command, with calls that are refused, closed while it answers; on the screen |
 
 ## 8. Decisions
 

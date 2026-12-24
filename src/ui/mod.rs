@@ -90,6 +90,10 @@ pub enum Action {
     /// Let the user choose an agent to watch, or a task.
     Agents,
     Tasks,
+    /// End the conversation on the side.
+    CloseSide,
+    /// Stop only its answer.
+    CancelSide,
     /// The terminal has the kitty keyboard protocol.
     UseKitty,
     /// Draw everything again.
@@ -118,6 +122,15 @@ struct Press {
     scroll: isize,
 }
 
+/// What can take the place of the session on the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Watched {
+    /// The tool in this block, or the agent that works in it.
+    Block(usize),
+    /// The conversation on the side, as long as there is one.
+    Side,
+}
+
 /// The mode to walk through the transcript with the keyboard.
 #[derive(Debug)]
 struct Browse {
@@ -134,8 +147,8 @@ pub struct Ui {
     size: (usize, usize),
     /// The transcript on the screen: of the session, or of what the user watches.
     view: Transcript,
-    /// The tool that the user watches, and the view of the session meanwhile.
-    watched: Option<(usize, Transcript)>,
+    /// What the user watches, and the view of the session meanwhile.
+    watched: Option<(Watched, Transcript)>,
     /// Rows above the transcript, for the bar that says what this is.
     top: usize,
     panel: Panel,
@@ -258,6 +271,8 @@ impl Ui {
             self.epoch = state.epoch;
             self.watched = None;
             self.view = self.new_view();
+        } else if state.side.is_some() != self.is_aside() {
+            self.turn_to(state, state.side.as_ref().map(|_| Watched::Side));
         } else if self.watched_state(state).is_none() {
             // Too much else has happened since, so it was dropped.
             self.watch(state, None);
@@ -275,7 +290,11 @@ impl Ui {
 
     /// Show the tool in this block alone, or the session again.
     pub fn watch(&mut self, state: &State, block: Option<usize>) {
-        if self.watching() == block {
+        self.turn_to(state, block.map(Watched::Block));
+    }
+
+    fn turn_to(&mut self, state: &State, what: Option<Watched>) {
+        if self.watched.as_ref().map(|(what, _)| *what) == what {
             return;
         }
         if let Some((_, main)) = self.watched.take() {
@@ -283,9 +302,10 @@ impl Ui {
             self.browse = None;
             self.press = None;
         }
-        if let Some(block) = block {
+        if let Some(what) = what {
             let mut view = self.new_view();
-            if let Some([one]) = state.apart(block).map(|apart| &apart.blocks[..])
+            if let Watched::Block(block) = what
+                && let Some([one]) = state.apart(block).map(|apart| &apart.blocks[..])
                 && matches!(one.kind, Kind::Tool(_))
             {
                 // Its output is all there is to see.
@@ -293,13 +313,21 @@ impl Ui {
                 view.show_end();
             }
             let main = std::mem::replace(&mut self.view, view);
-            self.watched = Some((block, main));
+            self.watched = Some((what, main));
         }
     }
 
     /// The block of what the user watches.
     pub fn watching(&self) -> Option<usize> {
-        self.watched.as_ref().map(|(block, _)| *block)
+        match self.watched {
+            Some((Watched::Block(block), _)) => Some(block),
+            _ => None,
+        }
+    }
+
+    /// The screen shows the conversation on the side, and what the user types goes there.
+    fn is_aside(&self) -> bool {
+        matches!(self.watched, Some((Watched::Side, _)))
     }
 
     fn seen_of<'a>(&self, state: &'a State, block: usize) -> &'a State {
@@ -307,8 +335,9 @@ impl Ui {
     }
 
     fn watched_state<'a>(&self, state: &'a State) -> Option<&'a State> {
-        match self.watching() {
-            Some(block) => state.apart(block),
+        match self.watched {
+            Some((Watched::Block(block), _)) => state.apart(block),
+            Some((Watched::Side, _)) => state.side.as_deref(),
             None => Some(state),
         }
     }
@@ -319,6 +348,9 @@ impl Ui {
     }
 
     fn watched_kind(&self, state: &State) -> Option<&'static str> {
+        if self.is_aside() {
+            return Some("side question");
+        }
         match &state.blocks.get(self.watching()?)?.kind {
             Kind::Tool(tool) if tool.kind == Some(ToolKind::Agent) => Some("subagent"),
             _ => Some("task"),
@@ -333,9 +365,31 @@ impl Ui {
 
     /// Says that this is not the session, but something that works for it.
     fn bar(&self, state: &State, now: Instant) -> Option<String> {
-        let block = state.blocks.get(self.watching()?)?;
-        let Kind::Tool(tool) = &block.kind else {
-            return None;
+        let since = |start: Instant, end: Instant| {
+            let time = end.saturating_duration_since(start);
+            format!(" {}", numbers::duration(time, false))
+        };
+        let (title, does, back) = if self.is_aside() {
+            let turn = state.side.as_ref().and_then(|side| side.turn.as_ref());
+            let does = turn.map(|turn| format!("works{}", since(turn.started, now)));
+            let title = "main goes on and does not see this";
+            (title, does.unwrap_or_default(), ["close", "close this"])
+        } else {
+            let block = state.blocks.get(self.watching()?)?;
+            let Kind::Tool(tool) = &block.kind else {
+                return None;
+            };
+            let does = match tool.state {
+                ToolState::Pending => "waits",
+                ToolState::Running => "works",
+                ToolState::Completed => "done",
+                ToolState::Failed => "failed",
+                ToolState::Interrupted => "stopped",
+            };
+            let end = tool.ended.unwrap_or(now);
+            let time = tool.started.map(|start| since(start, end));
+            let does = format!("{does}{}", time.unwrap_or_default());
+            (tool.title.as_str(), does, ["main", "back to main"])
         };
         let width = self.size.0;
         let style = Style {
@@ -343,28 +397,20 @@ impl Ui {
             reverse: true,
             ..Style::color(Color::Cyan)
         };
-        let what = self.watched_kind(state)?.to_uppercase();
-        let state = match tool.state {
-            ToolState::Pending => "waits",
-            ToolState::Running => "works",
-            ToolState::Completed => "done",
-            ToolState::Failed => "failed",
-            ToolState::Interrupted => "stopped",
+        let what = match self.is_aside() {
+            true => "BTW".into(),
+            false => self.watched_kind(state)?.to_uppercase(),
         };
-        let end = tool.ended.unwrap_or(now);
-        let time = tool
-            .started
-            .map(|start| end.saturating_duration_since(start));
-        let time = time.map(|time| format!(" {}", numbers::duration(time, false)));
+        let [short, long] = back;
         let back = match width {
-            ..NARROW => "  Esc: main".to_string(),
-            _ => format!("  {state}{}  Esc: back to main ", time.unwrap_or_default()),
+            ..NARROW => format!("  Esc: {short}"),
+            _ => format!("  {does}  Esc: {long} "),
         };
         let count = |text: &str| text::clusters(text).map(|c| c.width).sum::<usize>();
         // The way back has to be there, the title may be cut off.
         let mut left = Line::new(width.saturating_sub(count(&back)), self.look);
         left.text(&format!(" {what}  "), style);
-        left.text(sanitize::SafeText::one_line(&tool.title).as_str(), style);
+        left.text(sanitize::SafeText::one_line(title).as_str(), style);
         let rest = left.free();
         left.fill(rest, style);
         let mut right = Line::new(count(&back).min(width), self.look);
@@ -398,7 +444,9 @@ impl Ui {
             Field::Directory => return Some(Action::Copy(state.cwd.display().to_string())),
             Field::Plan => {
                 let is_plan = |block: &Block| matches!(block.kind, Kind::Plan(_));
-                if let Some(block) = state.blocks.iter().rposition(is_plan) {
+                let block = state.blocks.iter().rposition(is_plan);
+                // That would close the conversation on the side.
+                if let Some(block) = block.filter(|_| !self.is_aside()) {
                     self.watch(state, None);
                     self.view.reveal(state, block);
                 }
@@ -433,7 +481,8 @@ impl Ui {
             // A little later, so that it is over then.
             (*since + MESSAGE_TIME + Duration::from_millis(1)).saturating_duration_since(now)
         });
-        let clock = state.turn.is_some().then_some(Duration::from_secs(1));
+        let works = state.turn.is_some() || state.addressed().turn.is_some();
+        let clock = works.then_some(Duration::from_secs(1));
         let scroll = self.press.as_ref().filter(|press| press.scroll != 0);
         let scroll = scroll.map(|_| DRAG_SCROLL);
         [message, clock, scroll].into_iter().flatten().min()
@@ -533,10 +582,11 @@ impl Ui {
             let line = self.look.symbol("─", "-");
             if self.watched.is_some() && drawing.is_some() {
                 let style = Style::color(Color::Cyan);
-                rule.text(
-                    &format!("{} what you type goes to main ", line.repeat(2)),
-                    style,
-                );
+                let goes = match self.is_aside() && self.answered(state).is_none() {
+                    true => "what you type stays here",
+                    false => "what you type goes to main",
+                };
+                rule.text(&format!("{} {goes} ", line.repeat(2)), style);
                 rule.text(&line.repeat(width), style);
             } else {
                 rule.text(&line.repeat(width), Style::DIM);
@@ -606,7 +656,8 @@ impl Ui {
     /// What the editor answers, and the prompts that the agent has not taken in, as far as
     /// there is room.
     fn waiting(&self, state: &State, width: usize) -> Vec<String> {
-        let count = state.queue.len();
+        let to = state.addressed();
+        let count = to.queue.len();
         let room = self.view_rows.saturating_sub(MIN_TRANSCRIPT);
         let question = self.answered(state).filter(|_| room > 0);
         let question = question.map(|text| {
@@ -631,7 +682,7 @@ impl Ui {
         let mark = self.look.symbol("❯", ">");
         let one = |queued: &crate::model::state::Queued| {
             let what = match queued.offer {
-                Offer::Kept(_) if state.turn.is_none() => "read with the next prompt",
+                Offer::Kept(_) if to.turn.is_none() => "read with the next prompt",
                 Offer::Made(_) | Offer::Kept(_) => "for the next step",
                 Offer::None | Offer::Refused => "queued",
             };
@@ -640,7 +691,7 @@ impl Ui {
                 sanitize::SafeText::one_line(&queued.text)
             ))
         };
-        let mut rows: Vec<String> = state.queue.iter().take(shown).map(one).collect();
+        let mut rows: Vec<String> = to.queue.iter().take(shown).map(one).collect();
         if shown < room {
             rows.push(row(&format!("  and {} more", count - shown)));
         }
@@ -787,7 +838,7 @@ impl Ui {
                     && self.picker.is_none()
                     && !editor.needs_escape() =>
             {
-                self.watch(state, None);
+                return Ok(self.go_back(state));
             }
             // The one for a list closes it, the one for vi is for the editor.
             (KeyCode::Esc, None)
@@ -807,6 +858,7 @@ impl Ui {
             (KeyCode::Char('d'), CTRL) if editor.is_empty() => return Ok(Some(Action::Quit)),
             // Without marks for a paste, keys that come right after are one.
             (KeyCode::Char('\n'), None) if more && !self.marks_paste => editor.paste("\n")?,
+            (KeyCode::Char('\n'), None) if editor.text().trim().is_empty() && self.is_aside() => {}
             (KeyCode::Char('\n'), None) if editor.text().trim().is_empty() => {
                 if state.activity() == Activity::Disconnected {
                     return Ok(Some(Action::Restart));
@@ -840,7 +892,8 @@ impl Ui {
                     (KeyCode::Char('j' | 'k'), None) => to.len() != from.len() + 1,
                     _ => false,
                 };
-                if is_history && from != to {
+                // What waits for the session is not for here.
+                if is_history && from != to && !self.is_aside() {
                     return Ok(Some(Action::Recalled { from, to }));
                 }
             }
@@ -856,6 +909,18 @@ impl Ui {
         editor: &EditorBox<'_>,
         now: Instant,
     ) -> Option<Action> {
+        if self.is_aside() && self.asked(state).is_none() {
+            // Never the agent, which is not on the screen.
+            return if state.addressed().activity() == Activity::Working {
+                Some(Action::CancelSide)
+            } else if self.browse.take().is_some() || self.picker.take().is_some() {
+                None
+            } else if editor.is_empty() {
+                Some(Action::CloseSide)
+            } else {
+                Some(Action::ClearPrompt)
+            };
+        }
         if matches!(
             state.activity(),
             Activity::Working | Activity::NeedsApproval
@@ -870,6 +935,15 @@ impl Ui {
         }
         let again = self.again(twice, Twice::Quit, "press Ctrl-C again to quit", now);
         again.then_some(Action::Quit)
+    }
+
+    /// From what the user watches to the session.
+    fn go_back(&mut self, state: &State) -> Option<Action> {
+        if self.is_aside() {
+            return Some(Action::CloseSide);
+        }
+        self.watch(state, None);
+        None
     }
 
     /// Whether this was the last key too, a moment ago. If not, tell the user.
@@ -1108,8 +1182,7 @@ impl Ui {
                     return Ok(None);
                 }
                 if y < self.top {
-                    self.watch(state, None);
-                    return Ok(None);
+                    return Ok(self.go_back(state));
                 }
                 if y >= self.top + self.view_rows {
                     return Ok(None);

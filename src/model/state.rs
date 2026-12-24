@@ -1,7 +1,7 @@
 //! The state of a session: what happened so far, and what the agent does now.
 //! Time comes from the caller.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -272,6 +272,10 @@ pub struct State {
     /// What can be watched apart from the rest, by the block of its tool: the conversation
     /// of a helper, or only the tool.
     apart: BTreeMap<usize, Self>,
+    /// A conversation beside this one. It is on the screen as long as it is there.
+    pub side: Option<Box<Self>>,
+    /// Those that were closed. They can still have something to say.
+    left: HashSet<SessionId>,
     /// The plan of this turn.
     plan: Option<usize>,
     /// The end of the last turn, and the usage before that turn.
@@ -305,6 +309,8 @@ impl State {
             lines: 0,
             tools: HashMap::new(),
             apart: BTreeMap::new(),
+            side: None,
+            left: HashSet::new(),
             plan: None,
             ended: None,
             next_steer: 0,
@@ -342,6 +348,32 @@ impl State {
                 }
                 _ => None,
             })
+    }
+
+    /// Where a prompt goes: the conversation on the side, if there is one.
+    pub fn addressed(&self) -> &Self {
+        self.side.as_deref().unwrap_or(self)
+    }
+
+    /// Open a conversation on the side. `None` without a session.
+    pub fn open_side(&mut self) -> Option<Command> {
+        let session = self.session.clone()?;
+        // One after another, so their number is new.
+        let id = SessionId(format!("{}/side-{}", session.0, self.left.len() + 1));
+        let mut side = Self::new(self.cwd.clone());
+        side.phase = Phase::Ready;
+        side.features = self.features;
+        side.wanted = None;
+        side.session = Some(id.clone());
+        self.side = Some(Box::new(side));
+        Some(Command::OpenSide { session, side: id })
+    }
+
+    /// Forget it, with what waits for it.
+    pub fn close_side(&mut self) -> Option<Command> {
+        let side = self.side.take()?.session?;
+        self.left.insert(side.clone());
+        Some(Command::CloseSide { side })
     }
 
     /// Agents that work for this one now, and their blocks.
@@ -496,6 +528,7 @@ impl State {
         self.forget_offers();
         self.asks.clear();
         self.opening = None;
+        self.close_side();
         self.phase = Phase::Starting;
         self.wanted = Some(Open::Resume);
     }
@@ -710,6 +743,15 @@ impl State {
             return;
         }
         if let Some(id) = event.session() {
+            if let Some(side) = &mut self.side
+                && side.session.as_ref() == Some(id)
+            {
+                side.record(event, now);
+                return;
+            }
+            if self.left.contains(id) {
+                return;
+            }
             let is_ours = self.session.as_ref() == Some(id);
             if let Some(opening) = &mut self.opening
                 && (opening.id.as_ref() == Some(id) || (opening.id.is_none() && !is_ours))
@@ -817,6 +859,7 @@ impl State {
                 }
                 self.asks.clear();
                 self.opening = None;
+                self.close_side();
                 self.forget_offers();
                 self.phase = Phase::Closed(reason);
             }
@@ -1090,6 +1133,7 @@ mod tests {
             load_session: true,
             list_sessions: true,
             steer: true,
+            side: true,
         };
         state.apply(AgentEvent::Ready { agent, features }, Instant::now());
         assert!(state.next_session().is_some());
@@ -1706,5 +1750,58 @@ mod tests {
         assert!(state.apart(first).is_some() && state.apart(first + 1).is_none());
         // What is left of it is its answer.
         assert!(state.watch(first + 1));
+    }
+
+    /// Each conversation gets what belongs to it, also when one was just closed.
+    #[test]
+    fn a_side_conversation() {
+        let mut state = State::new("/".into());
+        assert_eq!(state.open_side(), None, "no session");
+        let mut state = self::state();
+        let now = Instant::now();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let Some(Command::OpenSide { session, side }) = state.open_side() else {
+                panic!("it has a session");
+            };
+            assert_eq!(session, sid());
+            let to = state.side.as_mut().unwrap();
+            to.queue.push_back("why".to_string().into());
+            let sent = to.next_prompt(now);
+            assert!(matches!(sent, Some(Command::Prompt { session, .. }) if session == side));
+            let blocks = state.blocks.len();
+            for id in ids.iter().chain([&side]) {
+                let event = AgentEvent::Text {
+                    session: SessionId::clone(id),
+                    role: Role::Agent,
+                    message: None,
+                    text: "so".into(),
+                };
+                state.apply(event, now);
+            }
+            assert_eq!(state.blocks.len(), blocks);
+            assert_eq!(state.addressed().blocks.len(), 2, "only its own answer");
+            let closed = state.close_side();
+            assert_eq!(closed, Some(Command::CloseSide { side: side.clone() }));
+            ids.push(side);
+        }
+        assert_ne!(ids[0], ids[1]);
+        // Not either while another session starts, which has no id yet.
+        state.want(Open::New);
+        assert!(state.next_session().is_some());
+        let session = ids[1].clone();
+        let late = AgentEvent::Text {
+            session,
+            role: Role::Agent,
+            message: None,
+            text: "late".into(),
+        };
+        state.apply(late, now);
+        state.apply(AgentEvent::SessionStarted { session: sid() }, now);
+        assert!(state.blocks.iter().all(|block| block.text() != "late"));
+        // An agent that is gone takes it along.
+        state.open_side();
+        state.apply(AgentEvent::Closed(CloseReason::Stopped), now);
+        assert!(state.side.is_none());
     }
 }

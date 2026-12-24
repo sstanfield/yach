@@ -3005,3 +3005,233 @@ fn helpers_end_with_a_limit() {
     let failed = |event: &AgentEvent| matches!(event, AgentEvent::Tool { patch, .. } if patch.status == Some(ToolStatus::Failed));
     assert_eq!(count(&events, failed), 2);
 }
+
+const ON_THE_SIDE: &str = "yach: this is a side conversation";
+
+/// H17: a question on the side, while a command of the main one runs. It knows what was
+/// said, can look, has more than one turn, and leaves nothing behind.
+#[test]
+fn a_question_on_the_side() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a.txt"), "blue\n").unwrap();
+    fs::write(project.0.join("secret"), "password").unwrap();
+    let (aside, main) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let server = ModelServer::start(move |request| {
+        if request.to_string().contains(ON_THE_SIDE) {
+            return match aside.fetch_add(1, Ordering::SeqCst) {
+                0 => vec![
+                    read("a.txt"),
+                    read("../secret"),
+                    shell("touch ran"),
+                    write("new", "x"),
+                    helper("Look."),
+                ],
+                1 => vec![Say::Text("It is blue.")],
+                2 => vec![Say::Text("Yes.")],
+                _ => vec![Say::Text("So"), Say::Hang],
+            };
+        }
+        match main.fetch_add(1, Ordering::SeqCst) {
+            0 => vec![shell("until [ -e go ]; do sleep 0.05; done; echo went")],
+            _ => vec![Say::Text("end")],
+        }
+    });
+    let mut settings = server.settings();
+    settings.sessions = Some(project.0.join("sessions"));
+    let mut agent = project.agent(settings);
+    set_mode(&mut agent, "auto");
+    let session = agent.session.clone();
+    let side = SessionId("beside".into());
+    let ask = |agent: &mut Agent, text: &str| {
+        agent.backend.submit(Command::Prompt {
+            session: SessionId("beside".into()),
+            text: text.into(),
+        })
+    };
+    let is_running = |event: &AgentEvent| matches!(event, AgentEvent::Tool { patch, .. } if patch.status == Some(ToolStatus::Running));
+    agent.prompt("go").unwrap();
+    agent.wait_for(is_running);
+
+    agent.submit(Command::OpenSide {
+        session,
+        side: side.clone(),
+    });
+    let mut seen = Vec::new();
+    for question in ["What color?", "Really?"] {
+        ask(&mut agent, question).unwrap();
+        seen.extend(agent.turn().0);
+    }
+    // Only its own events, and no question for the user.
+    let beside = |event: &AgentEvent| event.session() == Some(&side);
+    assert!(seen.iter().all(beside), "{seen:?}");
+    assert_eq!(count(&seen, is_question), 0);
+    let shown = format!("{seen:?}");
+    assert!(shown.contains("It is blue.") && shown.contains("Yes."));
+
+    let is_aside = |body: &String| body.contains(ON_THE_SIDE);
+    let (asides, own): (Vec<_>, Vec<_>) = server.bodies().into_iter().partition(is_aside);
+    assert_eq!((asides.len(), own.len()), (3, 1));
+    asides.iter().for_each(|body| check_history(body));
+    // The same start, so the server has read it already.
+    let said = messages(&asides[0]);
+    assert!(said.starts_with(&messages(&own[0])));
+    let tools = |body: &str| serde_json::from_str::<Value>(body).unwrap()["tools"].clone();
+    assert_eq!(tools(&asides[0]), tools(&own[0]));
+    let told = |body: &str| {
+        let results = messages(body).into_iter().filter(|m| m["role"] == "tool");
+        let results = results.map(|m| m["content"].as_str().unwrap().to_string());
+        results.collect::<Vec<_>>()
+    };
+    assert_eq!(told(&asides[0]), ["[yach: this has not ended yet.]"]);
+    let told = told(&asides[1]);
+    assert_eq!(told[1], "1\tblue\n");
+    let refused = |text: &String| text.starts_with("Not run: in this side conversation");
+    assert!(told[2..].iter().all(refused) && told.len() == 6, "{told:?}");
+    assert!(!project.cwd().join("ran").exists() && !project.cwd().join("new").exists());
+    assert!(messages(&asides[2]).starts_with(&messages(&asides[1])));
+
+    // Closing it stops what it does, and only that.
+    ask(&mut agent, "And then?").unwrap();
+    agent.wait_for(|event| matches!(event, AgentEvent::Text { .. }));
+    agent.submit(Command::CloseSide { side: side.clone() });
+    let ended = |agent: &Agent| {
+        let events = agent.wait_for(is_idle);
+        let Some(AgentEvent::Turn { state, .. }) = events.last().cloned() else {
+            unreachable!()
+        };
+        (events, state)
+    };
+    assert_eq!(ended(&agent).1, TurnState::Idle(StopReason::Cancelled));
+    assert_eq!(ask(&mut agent, "late"), Err(BackendError::Closed));
+    fs::write(project.cwd().join("go"), "").unwrap();
+    let (events, state) = ended(&agent);
+    assert_eq!(state, TurnState::Idle(StopReason::Done));
+    assert!(!events.iter().any(beside));
+    let own = server.bodies().pop().unwrap();
+    assert!(own.contains("went") && !own.contains("color") && !own.contains("blue"));
+    let mut files = fs::read_dir(project.0.join("sessions")).unwrap();
+    let file = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+    assert!(!fs::read_to_string(file).unwrap().contains("color"));
+}
+
+fn with_room(project: &Project, server: &ModelServer) -> String {
+    let command = in_shell(project, server);
+    let file = project.0.join("yach/config.json");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(file, text.replace("1000}", "100000}")).unwrap();
+    command
+}
+
+/// M8, H17: `/btw` on the screen, with more questions, a stop and the end. The main one
+/// works all the time.
+#[test]
+fn btw_in_a_terminal() {
+    skip_without_tmux!();
+    let project = Project::new();
+    let server = ModelServer::start(|request| match last(request).1 {
+        text if text.ends_with("one?") => vec![Say::Text("first answer")],
+        text if text.ends_with("two?") => vec![Say::Text("second answer")],
+        text if text.ends_with("go") => vec![Say::Text("I start."), Say::Hang],
+        _ => vec![Say::Text("so"), Say::Hang],
+    });
+    let t = Tmux::new((90, 24), &with_room(&project, &server));
+    t.wait_for("idle");
+    t.prompt("go");
+    t.wait_for("I start.");
+    // This one waits for the main one. Nothing in the other may send or show it.
+    t.prompt("later");
+    t.wait_for("(for the next step) later");
+    t.prompt("/btw one?");
+    let screen = t.wait_for("first answer");
+    let bar = screen.lines().next().unwrap();
+    assert!(bar.starts_with(" BTW  main goes on"), "{screen}");
+    assert!(bar.contains("Esc: close this"), "{screen}");
+    assert!(screen.contains("what you type stays here"), "{screen}");
+    let status = screen.lines().last().unwrap();
+    assert!(status.contains("working") && status.contains("viewing a side question"));
+    assert!(!screen.contains("I start.") && screen.contains("❯ one?"));
+    t.prompt("two?");
+    let screen = t.wait_for("second answer");
+    assert!(screen.contains("first answer"), "{screen}");
+    // Enter with nothing typed does nothing, and Ctrl-C stops only this answer.
+    t.prompt("three?");
+    t.wait_for("  so");
+    t.keys(&["Enter"]);
+    t.keys(&["C-c"]);
+    let screen = t.wait_for("cancelled");
+    assert!(screen.contains("BTW") && screen.lines().last().unwrap().contains("working"));
+    assert!(
+        !screen.contains("press Enter") && !screen.contains("later"),
+        "{screen}"
+    );
+    t.resize((20, 5));
+    t.wait("the bar", |s| {
+        let bar = s.lines().next().unwrap().trim_end();
+        bar.starts_with(" BTW") && bar.ends_with("Esc: close")
+    });
+    t.resize((90, 24));
+    t.wait_for("Esc: close this");
+    // Gone, and the next one knows nothing of it.
+    t.keys(&["Escape"]);
+    let screen = t.wait_for("I start.");
+    assert!(
+        !screen.contains("BTW") && !screen.contains("answer"),
+        "{screen}"
+    );
+    assert!(!screen.contains("again to stop") && screen.contains("working"));
+    t.prompt("/btw");
+    let screen = t.wait_for("viewing a side question");
+    assert!(!screen.contains("answer"), "{screen}");
+    t.prompt("one?");
+    t.wait_for("first answer");
+    let body = server.bodies().pop().unwrap();
+    assert!(!body.contains("two?"));
+    t.keys(&["Escape"]);
+    t.wait_for("I start.");
+    t.keys(&["C-c"]);
+    t.wait_for("idle");
+}
+
+/// S2, H17: a question of the main one comes through, and is not lost in the other.
+#[test]
+fn a_permission_during_btw() {
+    skip_without_tmux!();
+    let project = Project::new();
+    let meeting = Meeting::default();
+    let server = ModelServer::start(move |request| {
+        let is_aside = request.to_string().contains(ON_THE_SIDE);
+        match last(request) {
+            _ if is_aside => {
+                meeting.meet(2);
+                vec![Say::Text("an answer")]
+            }
+            ("tool", _) => vec![Say::Text("end")],
+            _ => {
+                meeting.meet(2);
+                vec![shell("echo from-$((40+2))")]
+            }
+        }
+    });
+    let t = Tmux::new((90, 24), &with_room(&project, &server));
+    t.wait_for("idle");
+    t.prompt("go");
+    t.prompt("/btw one?");
+    let screen = t.wait_for("Allow exactly this command");
+    assert!(
+        screen.contains("BTW") && screen.contains("echo from-"),
+        "{screen}"
+    );
+    std::thread::sleep(Duration::from_millis(800));
+    t.keys(&["1"]);
+    let screen = t.wait("the end of it", |s| {
+        s.contains("idle") && s.contains("an answer")
+    });
+    assert!(screen.contains("viewing a side question"), "{screen}");
+    t.keys(&["Escape"]);
+    let screen = t.wait_for("end");
+    assert!(
+        screen.contains("❯ go") && !screen.contains("one?"),
+        "{screen}"
+    );
+}

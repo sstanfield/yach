@@ -213,6 +213,17 @@ struct State {
     answer: Option<PermissionAnswer>,
     /// A question got no answer in time, and the user has done nothing since.
     is_away: bool,
+    /// As of its last step.
+    basis: Option<Arc<Basis>>,
+}
+
+/// What a session knows and may do at one moment, for a conversation on the side.
+struct Basis {
+    context: Context,
+    place: Place,
+    rules: Rules,
+    tools: Tools,
+    has_worked: bool,
 }
 
 /// A question that waits for its answer.
@@ -393,6 +404,7 @@ impl HarnessBackend {
                     load_session: keeps_sessions,
                     list_sessions: keeps_sessions,
                     steer: true,
+                    side: true,
                 },
             });
             // Until every session has ended and the backend is gone.
@@ -540,6 +552,7 @@ impl HarnessBackend {
                 starting: Vec::new(),
                 servers: Vec::new(),
                 pending: Vec::new(),
+                is_side: false,
                 id: id.clone(),
                 session: Arc::clone(&session),
                 client: client::Client {
@@ -558,6 +571,7 @@ impl HarnessBackend {
             // Meanwhile the user can write. The first request waits for them.
             turns.start_servers(servers);
             warnings.extend(turns.replay(entries, keep_thoughts));
+            turns.publish();
             turns.send(AgentEvent::SessionStarted {
                 session: id.clone(),
             });
@@ -599,6 +613,72 @@ impl HarnessBackend {
             turns.run();
             drop(guard);
         });
+    }
+
+    /// Start a conversation on the side of a session, also while that works.
+    fn open_side(
+        &mut self,
+        main: &SessionId,
+        id: SessionId,
+        events: Sender<AgentEvent>,
+    ) -> Result<(), BackendError> {
+        let main = self.sessions.get(main).ok_or(BackendError::Closed)?;
+        let state = main.lock();
+        let basis = state.basis.clone().ok_or(BackendError::NotReady)?;
+        let session = Arc::new(Session::default());
+        session.lock().chosen = Chosen {
+            // It decides what needs no question, and the rest is refused.
+            mode: Mode::Ask,
+            ..state.chosen.clone()
+        };
+        drop(state);
+        self.sessions.insert(id.clone(), Arc::clone(&session));
+        let (common, alive) = (Arc::clone(&self.common), self.alive.clone());
+        thread::spawn(move || {
+            let guard = Guard {
+                id: id.clone(),
+                session: Arc::clone(&session),
+                events: events.clone(),
+                _alive: alive,
+            };
+            let mut context = basis.context.fork();
+            context.add(&Entry::Note(turn::ASIDE.into()), true);
+            let turns = Turns {
+                journal: Journal::new(None, id.clone(), basis.place.cwd.clone()),
+                place: basis.place.apart(),
+                context,
+                rules: basis.rules.clone(),
+                next_tool: 0,
+                told_to_plan: false,
+                plan: Vec::new(),
+                has_planned: false,
+                until: None,
+                knows_shell: basis.tools.has_shell,
+                tools: basis.tools.clone(),
+                starting: Vec::new(),
+                servers: Vec::new(),
+                pending: Vec::new(),
+                is_side: true,
+                client: client::Client {
+                    id: id.clone(),
+                    common: Arc::clone(&common),
+                    events,
+                    next_message: 0,
+                    has_worked: basis.has_worked,
+                    aside: None,
+                    is_helper: false,
+                    partial: None,
+                },
+                id,
+                session,
+                helpers: agent::Helpers::default(),
+                common,
+            };
+            drop(basis);
+            turns.run();
+            drop(guard);
+        });
+        Ok(())
     }
 
     fn stop(&mut self, grace: Duration) {
@@ -870,6 +950,11 @@ impl Backend for HarnessBackend {
                     id: steer,
                     fate: Fate::Kept,
                 });
+            }
+            Command::OpenSide { session, side } => self.open_side(&session, side, events)?,
+            Command::CloseSide { side } => {
+                let side = self.sessions.remove(&side).ok_or(BackendError::Closed)?;
+                side.close();
             }
             Command::Cancel { session } => {
                 let session = find(&session)?;
