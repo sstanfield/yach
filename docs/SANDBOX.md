@@ -137,7 +137,7 @@ read as well. Not for the skills of a project: with a link it could open anythin
 
 `AGENTS.md` or `CLAUDE.md` of a project is given to the model without a question. If it is
 a link it has to lead to a file in the same repository, or one that `read` may read without a question.
-Else it is not used, and yach says so.
+Else it is not used, and yach says so. The same goes for the file of a skill.
 
 ### Answers for a directory
 
@@ -259,6 +259,12 @@ configuration gets no command without it.
 
 - `/sandbox` shows and changes it, for this session and from the next command on. The status line
   has it too, and a click there does the same.
+- **A `.git` that is a file** leads to a repository somewhere else. That is free only if it is a
+  worktree or a submodule that says itself that it belongs to this directory. For another one, such
+  as after `git init --separate-git-dir`, or where `.git` is a link, put the real directory in
+  `write`. Then commands can change its `hooks` and `config` too.
+- On macOS a command cannot open the terminals that are there when it starts: it could draw over a
+  question of yach, or read what you type.
 - `sandbox: on`, `offline`, `off` or the name of your own in the configuration is what a session
   starts with.
 - On Linux it needs the package `bubblewrap`. Ubuntu since 24.04 may also forbid what it does, see
@@ -354,6 +360,8 @@ For one without the network as well, add another name with `--unshare-net` befor
 (allow default)
 (deny file-write*)
 (allow file-write* (subpath "/dev") (subpath (param "TMP")))
+; Not the terminals of others. Programs cannot make their own with this either.
+(deny file-read-data file-write* (regex #"^/dev/ttys[0-9]+$"))
 ; A rule for each PROJECT1, PROJECT2 and so on that there is. The last rule that fits counts.
 (define (each name rule)
   (let next ((n 1))

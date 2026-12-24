@@ -192,10 +192,10 @@ mod tests {
                 .plan(&args, &p.place)
                 .map(|intent| intent.need)
         };
-        assert!(matches!(
-            need(".AGENTS/yach.yaml"),
-            Ok(Need::WriteOutside(_))
-        ));
+        for same in [".AGENTS", ".agent\u{17f}", ".age\u{200d}nts"] {
+            let need = need(&format!("{same}/yach.yaml"));
+            assert!(matches!(need, Ok(Need::WriteOutside(_))), "{same}");
+        }
         assert_eq!(need("real/new").unwrap(), Need::Write);
         symlink("real", cwd.join(".agents")).unwrap();
         for path in [".agents/new", ".agents/a/b", "real/new"] {
@@ -209,10 +209,13 @@ mod tests {
         symlink("../../one", cwd.join(".agents/skills/one")).unwrap();
         // It would be about everything.
         symlink("..", cwd.join(".agents/all")).unwrap();
+        // There is nothing yet.
+        symlink("../gen/later", cwd.join(".agents/later")).unwrap();
         for path in [
             ".agents/yach.yaml",
             "real/yach.yaml",
             "one/SKILL.md",
+            "gen/later/x",
             ".agents/all/x",
         ] {
             assert!(
@@ -265,6 +268,12 @@ mod tests {
             let ToolError(error) = run("write", args, &place).unwrap_err();
             assert!(error.contains("Line 1 of a is too long"), "{error}");
         }
+        // Each byte becomes three, and the middle is cut out.
+        fs::write(&file, b"\xe9\n".repeat(3500)).unwrap();
+        let mut place = p.place.apart();
+        place.room = 8000;
+        run("read", json!({"path": "a"}), &place).unwrap();
+        assert!(run("write", json!({"path": "a", "content": "x"}), &place).is_err());
         // The advice for others cannot be to read them.
         fs::write(p.place.cwd.join("b"), b"\0\x01").unwrap();
         assert!(write(&p, "b", "x").contains("Use a command"));

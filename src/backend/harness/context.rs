@@ -97,12 +97,17 @@ impl Room {
         usize::try_from(self.window / 4).map_or(usize::MAX, |t| t.saturating_mul(PER_TOKEN))
     }
 
-    /// The same when other results of the same answer have used so much. All of them have to fit,
-    /// or they would go before the model has read them. Each one has some, to say what is missing.
-    pub fn next_result(self, used: usize) -> usize {
+    /// The same when others of the same answer have used so much, `None` if there is hardly any
+    /// left. All of them have to fit, or they would go before the model has read them.
+    pub fn next_result(self, used: usize) -> Option<usize> {
         let all = self.result().saturating_mul(2);
-        all.saturating_sub(used)
-            .clamp(self.result() / 16, self.result())
+        let left = all.saturating_sub(used);
+        (left >= self.least()).then(|| left.min(self.result()))
+    }
+
+    /// What helps nobody, if it is less.
+    pub fn least(self) -> usize {
+        self.result() / 16
     }
 }
 
@@ -313,10 +318,11 @@ impl Context {
         self.messages.len() - self.last_answer()
     }
 
-    /// How many messages stay when room is made, and whether anything goes then.
-    pub fn keep(&self, room: Room) -> Option<usize> {
+    /// How many messages stay when room is made, and whether anything goes then. If it is known how
+    /// much fits, results that the model has not read stay too.
+    pub fn keep(&self, room: Room, keeps_unread: bool) -> Option<usize> {
         let mut start = self.tail(room.keep());
-        if let Some(answer) = self.unread().filter(|answer| *answer < start)
+        if let Some(answer) = self.unread().filter(|answer| keeps_unread && *answer < start)
             // With room for a summary.
             && self.without(answer) + room.window / 16 <= room.most()
         {
@@ -578,7 +584,7 @@ impl Context {
 
 /// What an image counts, in bytes. Servers make 1,000 to 2,000 tokens of a large one, and it
 /// has nothing to do with its size.
-const IMAGE: usize = 1600 * PER_TOKEN;
+pub const IMAGE: usize = 1600 * PER_TOKEN;
 
 const UNSEEN: &str = "[yach: the server of the model did not take this image. Go on without it.]";
 const OLD_IMAGE: &str = "[yach: the image was left out to make room. Read it again if you need \
@@ -690,7 +696,7 @@ pub fn instructions(place: &Place, user: &User, day: &str) -> (String, Vec<Strin
         out.push_str(&texts);
         warnings.extend(more);
     }
-    let (list, more) = skills::list(&user.skills);
+    let (list, more) = skills::list(&user.skills, &|_| None);
     out.push_str(&list);
     warnings.extend(more);
     (out, warnings)
@@ -713,7 +719,7 @@ pub fn of_project(project: &Path, place: &Place) -> (String, Vec<String>) {
         out.extend(of_file(&path, project, place, &mut warnings));
     }
     let skills: Vec<_> = dirs.iter().map(|dir| dir.join(skills::DIR)).collect();
-    let (list, more) = skills::list(&skills);
+    let (list, more) = skills::list(&skills, &|file| skill_leads_out(file, project, place));
     out.push_str(&list);
     warnings.extend(more);
     (out, warnings)
@@ -786,6 +792,13 @@ pub fn leads_out(path: &Path, project: &Path, place: &Place) -> Option<PathBuf> 
         files::why_not_read("", &real, place).is_none()
     };
     (!is_free).then_some(real)
+}
+
+/// The same for a skill, as a reason.
+pub fn skill_leads_out(file: &Path, project: &Path, place: &Place) -> Option<String> {
+    let real = leads_out(file, project, place)?;
+    let real = real.display();
+    Some(format!("it is a link to {real}, which is not free to read"))
 }
 
 /// Where the skills of a project are.
@@ -1035,6 +1048,14 @@ mod tests {
             assert!(!text.contains("a secret"), "{to}: {text}");
             assert!(warnings[0].contains("is a link to"), "{warnings:?}");
         }
+        fs::remove_file(&file).unwrap();
+        let skill = p.place.cwd.join(skills::DIR).join("x");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(p.base.join("skill"), "---\ndescription: a secret\n---\n").unwrap();
+        std::os::unix::fs::symlink(p.base.join("skill"), skill.join("SKILL.md")).unwrap();
+        let (text, warnings) = told(&p.place, &[]);
+        assert!(!text.contains("a secret"), "{text}");
+        assert!(warnings[0].contains("is a link to"), "{warnings:?}");
         link(Path::new("../private"));
         p.place.readable = vec![p.base.clone()];
         let (text, warnings) = told(&p.place, &[]);
@@ -1088,7 +1109,7 @@ mod tests {
                 if matches!(new[0], Entry::Answer { .. }) {
                     new.extend(ids.into_iter().map(long));
                 }
-                if let (Some(keep), 0) = (context.keep(room), random(5)) {
+                if let (Some(keep), 0) = (context.keep(room, random(2) == 0), random(5)) {
                     // A result without its call would be lost.
                     let first = context.messages.get(context.messages.len() - keep);
                     assert!(first.is_none_or(|m| m["role"] != "tool"));

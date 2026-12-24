@@ -326,7 +326,7 @@ mcpServers:
 |---|---|---|
 | `command` | The program, a single word | It has to be there |
 | `args` | A list of its arguments | None |
-| `env` | More environment variables | It has yours, without the keys of models |
+| `env` | More environment variables. Those of a server that a project brings are set only inside of the sandbox, and can be seen with `ps`. | It has yours, without the keys of models |
 | `tools` | A list of its tools to use. Each one is in every request, so with many it is good to choose. | All |
 | `allow` | A list of its tools that need no question, in every mode | All ask, as `shell` does |
 | `sandbox` | `false`: it runs outside of the sandbox | `true` |

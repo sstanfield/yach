@@ -178,7 +178,7 @@ pub fn options(intent: &Intent) -> Vec<PermissionOption> {
         ),
     };
     let always = PermissionKind::AllowAlways;
-    let until = |text: &str| format!("{text} until yach ends");
+    let until = |text: &str| format!("{text} in this session");
     let mut options = vec![(ONCE, "Allow once".to_string(), PermissionKind::AllowOnce)];
     match (&intent.need, dir) {
         (Need::ReadOutside(_), Some(dir)) => {

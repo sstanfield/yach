@@ -4131,9 +4131,10 @@ fn results_of_one_answer_fit() {
     for body in bodies.iter().rev().take(1) {
         let all = results(body);
         assert_eq!(all.len(), 4);
-        for text in &all[1..] {
+        for text in &all[1..3] {
             assert!(text.contains("let value") && text.contains("Go on with offset="));
         }
+        assert!(all[3].contains("Call it again"), "{}", all[3]);
     }
     let helped = bodies.iter().rfind(|body| is_helper(body)).unwrap();
     let all = results(helped);
@@ -4192,4 +4193,144 @@ fn a_new_session_while_another_one_loads() {
     t.prompt("/new");
     t.wait_for("cannot load the session");
     t.wait_for("idle");
+}
+
+/// A model that asks for all of these files until it sees results. How often it did, and how
+/// often room was made.
+fn reads_until_seen(project: &Project, names: Vec<String>, limit: usize) -> (usize, usize) {
+    let rounds = std::sync::Arc::new(AtomicUsize::new(0));
+    let asked = std::sync::Arc::clone(&rounds);
+    let server = ModelServer::start(move |request| {
+        let bytes = request["messages"].to_string().len() + request["tools"].to_string().len();
+        let all = messages(&request.to_string());
+        let mut say = if bytes / 3 > limit {
+            return vec![Say::Status(400, "Prompt is too long: 9 tokens > 8")];
+        } else if is_for_summary(request) {
+            vec![Say::Text("SUMMARY")]
+        } else if all.iter().any(|m| m["role"] == "tool") {
+            vec![Say::Text("I see them")]
+        } else if asked.fetch_add(1, Ordering::SeqCst) >= 5 {
+            vec![Say::Text("never")]
+        } else {
+            names.iter().map(|name| read(name)).collect()
+        };
+        say.push(Say::Count(bytes / 3));
+        say
+    });
+    let mut settings = server.settings();
+    settings.models[0].context = Some(limit as u64);
+    let mut agent = project.agent(settings);
+    set_mode(&mut agent, "auto");
+    let (_, reason) = work(&mut agent, "yes");
+    assert_eq!(reason, StopReason::Done);
+    let bodies = server.bodies();
+    let summaries = bodies.iter().map(|b| serde_json::from_str(b).unwrap());
+    let summaries = summaries.filter(is_for_summary).count();
+    (rounds.load(Ordering::SeqCst), summaries)
+}
+
+/// All results of an answer fit, however many there are.
+#[test]
+fn many_calls_in_one_answer() {
+    let project = Project::new();
+    let line = "    let value = \"text\";\tcall(x);\n";
+    let sub = project.cwd().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let name = |n: usize| format!("f{n}");
+    for n in 0..32 {
+        fs::write(project.cwd().join(name(n)), line.repeat(700)).unwrap();
+        fs::write(sub.join(name(n)), line.repeat(700)).unwrap();
+    }
+    let names = (0..32).map(name).collect();
+    assert_eq!(reads_until_seen(&project, names, 32_000), (1, 0));
+    // Instructions that come with the files count too.
+    fs::write(sub.join("AGENTS.md"), "Be kind. ".repeat(4500)).unwrap();
+    let names = (0..6).map(|n| format!("sub/{}", name(n))).collect();
+    assert_eq!(reads_until_seen(&project, names, 32_000), (1, 0));
+}
+
+/// Nobody has said how much fits: after a refusal it is known.
+#[test]
+fn a_window_that_nobody_knows() {
+    let project = Project::new();
+    let line = "    let value = \"text\";\tcall(x);\n";
+    for name in ["old", "a", "b"] {
+        fs::write(project.cwd().join(name), line.repeat(1400)).unwrap();
+    }
+    let server = ModelServer::start(move |request| {
+        let bytes = request["messages"].to_string().len() + request["tools"].to_string().len();
+        if bytes / 3 > 32_000 {
+            return vec![Say::Status(400, "Prompt is too long: 9 tokens > 8")];
+        }
+        let results: Vec<_> = messages(&request.to_string())
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].to_string())
+            .collect();
+        let has_all = results.iter().filter(|r| r.contains("let value")).count() >= 2;
+        let mut say = if is_for_summary(request) {
+            vec![Say::Text("SUMMARY")]
+        } else if has_all {
+            vec![Say::Text("I see both")]
+        } else if results.is_empty() && !request.to_string().contains("SUMMARY") {
+            vec![read("old")]
+        } else {
+            vec![read("a"), read("b")]
+        };
+        say.push(Say::Count(bytes / 3));
+        say
+    });
+    let mut agent = project.agent(server.settings());
+    set_mode(&mut agent, "auto");
+    let (events, reason) = work(&mut agent, "yes");
+    assert_eq!(reason, StopReason::Done);
+    let is_it =
+        |e: &AgentEvent| matches!(e, AgentEvent::Text { text, .. } if text.contains("I see both"));
+    assert!(events.iter().any(is_it));
+    let refused = |body: &&String| body.len() / 3 > 34_000;
+    let sizes: Vec<_> = server.bodies().iter().map(|b| b.len() / 3).collect();
+    // Nobody knows by how much it was too long, so it may take a second one.
+    let count = server.bodies().iter().filter(refused).count();
+    assert!(count <= 2, "{sizes:?}");
+}
+
+/// The model is not told to skip what it could read.
+#[test]
+fn a_line_without_room() {
+    let project = Project::new();
+    let line = "    let value = \"text\";\tcall(x);\n";
+    for name in ["a", "b"] {
+        fs::write(project.cwd().join(name), line.repeat(1250)).unwrap();
+    }
+    let long = format!("{}IMPORTANT\nend\n", "word ".repeat(3000));
+    fs::write(project.cwd().join("c"), long).unwrap();
+    let server = steps(vec![
+        vec![read("b"), read("a"), read("c")],
+        vec![shell("true"), read("a"), read("c")],
+        vec![read("c")],
+    ]);
+    let mut settings = server.settings();
+    settings.models[0].context = Some(50_000);
+    work(&mut project.agent(settings), "yes");
+    let all = results(&server);
+    let together = &all[2];
+    let is_told =
+        together.contains("again in an answer of its own") || together.contains("Not run");
+    assert!(is_told, "{together}");
+    assert!(all.last().unwrap().contains("IMPORTANT"));
+}
+
+/// The end of the connection is the end of the answer, also inside of a line.
+#[test]
+fn half_a_line_is_asked_again() {
+    let (url, count) = says(
+        "HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+         data: {\"choices\": [{\"delta\": {\"content\": \"a\"}}]}\n\ndata: {\"choi",
+        false,
+    );
+    let project = Project::new();
+    let mut settings = steps(vec![]).settings();
+    settings.models = vec![Model::new("m", &url, "model-id", None).unwrap()];
+    work(&mut project.agent(settings), "yes");
+    assert!(count.load(Ordering::SeqCst) > 1);
 }

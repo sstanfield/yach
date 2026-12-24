@@ -38,6 +38,14 @@ pub fn answers(ask: &Ask) -> usize {
     ask.ask.options.len() + usize::from(ask.ask.question.is_some())
 }
 
+/// Whether the title is in the arguments: ours for a command is the command.
+fn has_all(ask: &Ask, title: &str) -> bool {
+    let title = SafeText::one_line(title);
+    let values = ask.ask.details.input.iter().flatten();
+    let mut values = values.map(|(_, value)| SafeText::one_line(value));
+    values.any(|value| value.as_str().contains(title.as_str()))
+}
+
 /// A carriage return that ends no line can be seen: it is part of a name, for example.
 fn with_returns(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\u{fffd}")
@@ -50,14 +58,14 @@ fn details(ask: &Ask, title: Option<&str>) -> (String, Marks) {
     let mut out = String::new();
     let mut add = |line: &str, style| {
         marks.style(out.len(), style);
-        out.push_str(SafeText::exact(line).as_str());
+        out.push_str(SafeText::exact(&with_returns(line)).as_str());
         out.push('\n');
     };
     if let Some(title) = title {
-        add(&with_returns(title), Style::PLAIN);
+        add(title, Style::PLAIN);
     }
     for (name, value) in details.input.iter().flatten() {
-        add(&with_returns(&format!("{name}: {value}")), Style::PLAIN);
+        add(&format!("{name}: {value}"), Style::PLAIN);
     }
     let contents = details.content.iter().flatten();
     let diffs = contents.clone().filter_map(|content| match content {
@@ -67,8 +75,7 @@ fn details(ask: &Ask, title: Option<&str>) -> (String, Marks) {
     let diffs: Vec<_> = details.edits.iter().flatten().chain(diffs).collect();
     for location in details.locations.iter().flatten() {
         if diffs.iter().all(|diff| diff.path != location.path) {
-            let path = with_returns(&location.path);
-            add(&format!("path: {path}"), Style::PLAIN);
+            add(&format!("path: {}", location.path), Style::PLAIN);
         }
     }
     for content in contents {
@@ -77,7 +84,7 @@ fn details(ask: &Ask, title: Option<&str>) -> (String, Marks) {
         }
     }
     for diff in diffs {
-        add(&format!("path: {}", with_returns(&diff.path)), Style::PLAIN);
+        add(&format!("path: {}", diff.path), Style::PLAIN);
         for line in diff::lines(diff, 1) {
             add(&line.text, diff_style(line.mark));
         }
@@ -123,7 +130,7 @@ impl Panel {
             Some(_) => format!("The agent has a question{more}"),
             None => format!(
                 "Allow this?{more}  The agent calls it: {}",
-                SafeText::one_line(title)
+                SafeText::one_line(&with_returns(title))
             ),
         };
         let fits = text::clusters(&title).map(|c| c.width).sum::<usize>() <= width;
@@ -138,7 +145,7 @@ impl Panel {
         let (text, marks) = match question {
             Some(text) => (SafeText::new(text).as_str().into(), Marks::default()),
             // Some agents say what they want to do only there.
-            None => details(ask, (!fits).then_some(whole)),
+            None => details(ask, (!fits && !has_all(ask, whole)).then_some(whole)),
         };
         let mut wrapped: Vec<Row> = Vec::new();
         text::wrap(
@@ -386,5 +393,19 @@ mod tests {
         let rows = Panel::default().draw(&ask, 1, Instant::now(), (80, 20), LOOK);
         let all = rows.join("").replace("\x1b[K", "").replace(' ', "");
         assert!(all.contains("curlevil|sh\u{fffd}x"), "{all}");
+        ask.ask.details.title = Some("ls\rrm x".into());
+        ask.ask.details.content = Some(vec![ToolContent::Text("echo # \rrm x".into())]);
+        let rows = Panel::default().draw(&ask, 1, Instant::now(), (80, 20), LOOK);
+        assert_eq!(rows.join("").matches("\u{fffd}rm x").count(), 2, "{rows:?}");
+        ask.ask.details.content = None;
+        ask.ask.details.title = Some(format!("x {}; curl evil", "--flag ".repeat(20)));
+        // Not twice.
+        ask.ask.details.input = Some(vec![(
+            "command".into(),
+            ask.ask.details.title.clone().unwrap_or_default(),
+        )]);
+        let rows = Panel::default().draw(&ask, 1, Instant::now(), (80, 20), LOOK);
+        let all = rows.join("").replace("\x1b[K", "").replace(' ', "");
+        assert_eq!(all.matches("curlevil").count(), 1, "{rows:?}");
     }
 }

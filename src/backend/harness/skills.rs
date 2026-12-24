@@ -57,8 +57,11 @@ impl Found {
     }
 }
 
+/// Why a file must not be read, for those of a project.
+pub type WhyNot<'a> = &'a dyn Fn(&Path) -> Option<String>;
+
 /// The skills in these directories, in the order of the list.
-fn find(dirs: &[PathBuf]) -> Vec<Found> {
+fn find(dirs: &[PathBuf], why_not: WhyNot) -> Vec<Found> {
     let mut all: Vec<Found> = Vec::new();
     let mut size = 0;
     let paths = dirs
@@ -79,7 +82,10 @@ fn find(dirs: &[PathBuf]) -> Vec<Found> {
             all.push(found);
             continue;
         }
-        let skill = start(&found.path).map_err(|err| err.to_string());
+        let skill = match why_not(&found.path) {
+            Some(why) => Err(why),
+            None => start(&found.path).map_err(|err| err.to_string()),
+        };
         match skill.and_then(|text| parse(&text)) {
             Ok(skill) => {
                 found.name = skill.name.unwrap_or(found.name);
@@ -101,11 +107,11 @@ fn find(dirs: &[PathBuf]) -> Vec<Found> {
 
 /// The list of the skills in these directories, nothing if there are none, and what the user
 /// should know about it.
-pub fn list(dirs: &[PathBuf]) -> (String, Vec<String>) {
+pub fn list(dirs: &[PathBuf], why_not: WhyNot) -> (String, Vec<String>) {
     let mut out = String::new();
     let mut warnings = Vec::new();
     let mut left_out = 0;
-    for found in find(dirs) {
+    for found in find(dirs, why_not) {
         match &found.fate {
             Fate::Listed => out.push_str(&found.line()),
             Fate::ForUser | Fate::Again(_) => {}
@@ -134,10 +140,15 @@ pub fn list(dirs: &[PathBuf]) -> (String, Vec<String>) {
 
 /// What the user sees of the skills in these directories: where they come from, and which of
 /// them the model has. `is_known` says whether it was told this line of the list.
-pub fn describe(what: &str, dirs: &[PathBuf], is_known: impl Fn(&str) -> bool) -> String {
+pub fn describe(
+    what: &str,
+    dirs: &[PathBuf],
+    why_not: WhyNot,
+    is_known: impl Fn(&str) -> bool,
+) -> String {
     let mut out = String::new();
     let mut last = None;
-    for found in find(dirs) {
+    for found in find(dirs, why_not) {
         if last.as_ref() != Some(&found.dir) {
             let gap = if out.is_empty() { "" } else { "\n" };
             out.push_str(&format!("{gap}{what}, in {}:\n\n", short(&found.dir)));
@@ -174,7 +185,7 @@ pub fn describe(what: &str, dirs: &[PathBuf], is_known: impl Fn(&str) -> bool) -
 /// The file of the skill with this name, in the first directory that has one. The error is for
 /// the user.
 pub fn named(name: &str, dirs: &[PathBuf]) -> Result<PathBuf, String> {
-    let mut all = find(dirs);
+    let mut all = find(dirs, &|_| None);
     all.retain(|found| !matches!(found.fate, Fate::Again(_)));
     let is_good = |found: &&Found| !matches!(found.fate, Fate::Bad(_));
     let mut named = all.iter().filter(|found| found.name == name);
@@ -220,7 +231,7 @@ pub fn text(path: &Path) -> Result<String, String> {
 /// file. Only for the user's own ones, a project could open anything with a link.
 pub fn real_places(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut all = Vec::new();
-    for found in find(dirs) {
+    for found in find(dirs, &|_| None) {
         if !matches!(found.fate, Fate::Bad(_)) {
             let dir = found.path.parent().and_then(|dir| dir.canonicalize().ok());
             all.extend(dir);
@@ -412,7 +423,7 @@ mod tests {
             fs::write(dir.join(name).join(FILE), text).unwrap();
         };
         let dirs = [one.clone(), two.clone()];
-        assert_eq!(describe("Mine", &dirs, |_| true), "");
+        assert_eq!(describe("Mine", &dirs, &|_| None, |_| true), "");
         put(&one, "a", "---\nname: ay\ndescription: A\n---");
         put(&one, "b", "---\ndescription: B\n---");
         let user = "---\ndescription: U\ndisable-model-invocation: true\n---";
@@ -422,7 +433,9 @@ mod tests {
         put(&p.base, "real", &format!("---\ndescription: {long}\n---"));
         symlink(one.join("a"), two.join("again")).unwrap();
         symlink(p.base.join("real"), two.join("linked")).unwrap();
-        let text = describe("Mine", &dirs, |line| !line.starts_with("- b: B ("));
+        let text = describe("Mine", &dirs, &|_| None, |line| {
+            !line.starts_with("- b: B (")
+        });
         let (base, cut) = (short(&p.base), "é".repeat(MAX_SHOWN));
         assert_eq!(
             text,
@@ -446,7 +459,7 @@ mod tests {
             let text = format!("---\ndescription: {}\n---", "x".repeat(1000));
             put(&two, &format!("long{n}"), &text);
         }
-        let text = describe("Mine", &dirs, |_| true);
+        let text = describe("Mine", &dirs, &|_| None, |_| true);
         assert!(
             text.contains("not in the list of the model, there are too many. /skill NAME uses it")
         );
@@ -461,7 +474,7 @@ mod tests {
             fs::write(dir.join(name).join(FILE), text).unwrap();
         };
         let dirs = [one.clone(), two.clone(), p.base.join("none")];
-        assert_eq!(list(&dirs), (String::new(), Vec::new()));
+        assert_eq!(list(&dirs, &|_| None), (String::new(), Vec::new()));
         put(&one, "b", "---\nname: bee\ndescription: B\n---\nBODY");
         put(&one, "a", "---\ndescription: A\n---");
         put(
@@ -474,7 +487,7 @@ mod tests {
         fs::create_dir_all(two.join("dir").join(FILE)).unwrap();
         fs::write(two.join("file"), "").unwrap();
         symlink(one.join("a"), two.join("again")).unwrap();
-        let (text, warnings) = list(&dirs);
+        let (text, warnings) = list(&dirs, &|_| None);
         let file = |name: &str| one.join(name).join(FILE).display().to_string();
         let expected = format!("- a: A ({})\n- bee: B ({})\n", file("a"), file("b"));
         assert!(
@@ -487,7 +500,7 @@ mod tests {
             let text = format!("---\ndescription: {}\n---", "x".repeat(1000));
             put(&two, &format!("long{n}"), &text);
         }
-        let (text, warnings) = list(&dirs);
+        let (text, warnings) = list(&dirs, &|_| None);
         assert!(text.len() < MAX_LIST + 500);
         assert!(warnings.last().unwrap().contains("too many skills"));
     }

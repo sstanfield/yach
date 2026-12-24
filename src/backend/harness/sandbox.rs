@@ -286,18 +286,18 @@ fn with_target(path: PathBuf) -> Vec<PathBuf> {
 }
 
 /// Where git keeps the repository of a directory. That is outside of it in a directory
-/// below the root, and in a worktree.
+/// below the root, in a worktree and in a submodule. A command or an archive can put anything
+/// into `.git`, so what is outside has to say that it belongs to this directory.
 fn git_directories(cwd: &Path) -> Vec<PathBuf> {
-    let Some(git) = cwd
-        .ancestors()
-        .map(|dir| dir.join(".git"))
-        .find(|git| git.exists())
-    else {
+    let Some(root) = cwd.ancestors().find(|dir| dir.join(".git").exists()) else {
         return Vec::new();
     };
-    let Ok(git) = git.canonicalize() else {
+    let (Ok(root), Ok(git)) = (root.canonicalize(), root.join(".git").canonicalize()) else {
         return Vec::new();
     };
+    if !git.starts_with(&root) {
+        return Vec::new();
+    }
     if git.is_dir() {
         return vec![git];
     }
@@ -310,12 +310,30 @@ fn git_directories(cwd: &Path) -> Vec<PathBuf> {
             .ok()
     };
     let dir = git.parent().and_then(|base| path_in(&git, base));
-    // Only what git made: the file comes with the project.
     let Some(dir) = dir.filter(|dir| dir.join("HEAD").is_file()) else {
         return Vec::new();
     };
-    let common = path_in(&dir.join("commondir"), &dir).filter(|dir| dir.join("objects").is_dir());
-    [Some(dir), common].into_iter().flatten().collect()
+    if path_in(&dir.join("gitdir"), &dir).as_ref() == Some(&git) {
+        // A worktree is in `worktrees/NAME` of its repository.
+        let all = dir.parent().filter(|all| all.ends_with("worktrees"));
+        let common = all.and_then(Path::parent).map(Path::to_path_buf);
+        return common.map(|common| vec![dir, common]).unwrap_or_default();
+    }
+    let is_ours = |name: &str| {
+        let text = fs::read_to_string(dir.join(name)).unwrap_or_default();
+        text.lines().any(|line| {
+            let value = line
+                .split_once('=')
+                .filter(|(key, _)| key.trim() == "worktree");
+            let place = value.map(|(_, place)| dir.join(place.trim().trim_matches('"')));
+            place.and_then(|place| place.canonicalize().ok()).as_ref() == Some(&root)
+        })
+    };
+    // git writes that for a submodule.
+    if is_ours("config") || is_ours("config.worktree") {
+        return vec![dir];
+    }
+    Vec::new()
 }
 
 /// `~/` at the start means the home directory, as in a shell.
@@ -422,6 +440,23 @@ mod builtin {
                          (allow process-exec* (literal \"/bin/ps\") (with no-sandbox))\n\
                          (allow file-write* (subpath \"/dev\"))\n";
 
+    /// Not the terminals that are open now: a command could draw over a question there and read
+    /// what the user types. It can still open one of its own.
+    fn no_terminals() -> String {
+        let names = std::fs::read_dir("/dev").into_iter().flatten().flatten();
+        let names = names.filter_map(|entry| entry.file_name().into_string().ok());
+        let is_one = |name: &String| {
+            let number = name.strip_prefix("tty");
+            number.is_some_and(|rest| {
+                rest.starts_with('s') && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+        };
+        let names = names.filter(is_one);
+        names
+            .map(|name| format!("(deny file-read-data file-write* (literal \"/dev/{name}\"))\n"))
+            .collect()
+    }
+
     pub fn probe() -> Result<(), String> {
         let mut command = prefix(&Access::default(), true);
         command.push("/usr/bin/true".into());
@@ -444,6 +479,7 @@ mod builtin {
         if is_offline {
             rules.push_str("(deny network*)\n");
         }
+        rules.push_str(&no_terminals());
         let mut all = vec![PROGRAM.to_string()];
         all.extend(params);
         all.extend(["-p".into(), rules]);
@@ -467,8 +503,10 @@ mod builtin {
     pub fn prefix(access: &Access, is_offline: bool) -> Vec<String> {
         // /tmp stays as it is and cannot be changed: an empty one would lose files after
         // each command without a word.
-        let start = "bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --die-with-parent";
-        let mut all: Vec<String> = start.split(' ').map(str::to_string).collect();
+        let start = "--ro-bind / / --dev /dev --proc /proc --unshare-pid --die-with-parent";
+        // By its path: the environment of a command must not decide which one it is.
+        let mut all = vec![super::installed("bwrap").unwrap_or("bwrap".into())];
+        all.extend(start.split(' ').map(str::to_string));
         let work = access.work.iter().chain(&access.temp);
         let work = work.map(|dir| ("--bind", dir));
         let caches = access.caches.iter().map(|dir| ("--bind-try", dir));
@@ -661,6 +699,13 @@ mod tests {
                 "{command}: {text}"
             );
         }
+        if cfg!(target_os = "macos") {
+            // Those of others, not one of its own.
+            let text = sh(&p.place, "echo a > /dev/ttys0; cat /dev/ttys0");
+            assert_eq!(text.matches("not permitted").count(), 2, "{text}");
+            let text = sh(&p.place, "script -q /dev/null echo own < /dev/null");
+            assert!(text.contains("own"), "{text}");
+        }
         let config = fs::read_to_string(p.place.cwd.join(".git/config")).unwrap();
         assert!(!config.contains("fsmonitor"), "{config}");
         sh(&p.place, "mv .agents x");
@@ -729,6 +774,59 @@ mod tests {
         assert_eq!(work(&p.place), [p.base.join("other")]);
     }
 
+    /// H5: only what git made opens a directory outside, and not what somebody wrote into `.git`.
+    #[test]
+    fn where_git_is() {
+        let p = Project::new();
+        let git = |dir: &Path, args: &str| {
+            let user = ["-c", "user.name=x", "-c", "user.email=x"];
+            let mut git = Command::new("git");
+            git.args(user).args(args.split(' ')).current_dir(dir);
+            let output = git.output().unwrap();
+            assert!(output.status.success(), "{args}: {output:?}");
+        };
+        let main = p.base.join("main");
+        fs::create_dir(&main).unwrap();
+        git(&main, "init -q");
+        git(&main, "commit -q --allow-empty -m x");
+        git(&main, "worktree add -q ../tree");
+        let common = main.join(".git");
+        assert_eq!(git_directories(&p.place.cwd), Vec::<PathBuf>::new());
+        fs::create_dir_all(main.join("a/b")).unwrap();
+        assert_eq!(git_directories(&main.join("a/b")), [common.as_path()]);
+        let tree = p.base.join("tree");
+        let of_tree = [common.join("worktrees/tree"), common.clone()];
+        assert_eq!(git_directories(&tree), of_tree);
+        fs::create_dir(main.join("sub")).unwrap();
+        fs::write(main.join("sub/.git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        let module = common.join("modules/sub");
+        fs::create_dir_all(&module).unwrap();
+        fs::write(module.join("HEAD"), "").unwrap();
+        let config = "[core]\n\tbare = false\n\tworktree = ../../../sub\n";
+        fs::write(module.join("config"), config).unwrap();
+        assert_eq!(git_directories(&main.join("sub")), [module]);
+
+        let cwd = &p.place.cwd;
+        let none: [PathBuf; 0] = [];
+        for theirs in [
+            "../main/.git",
+            "../main/.git/worktrees/tree",
+            "../main/.git/modules/sub",
+        ] {
+            fs::write(cwd.join(".git"), format!("gitdir: {theirs}\n")).unwrap();
+            assert_eq!(git_directories(cwd), none, "{theirs}");
+        }
+        fs::create_dir(cwd.join("f")).unwrap();
+        fs::write(cwd.join("f/HEAD"), "").unwrap();
+        fs::write(cwd.join("f/gitdir"), "../.git").unwrap();
+        fs::write(cwd.join("f/commondir"), "../../main/.git").unwrap();
+        fs::write(cwd.join(".git"), "gitdir: f\n").unwrap();
+        assert_eq!(git_directories(cwd), none);
+        fs::remove_file(cwd.join(".git")).unwrap();
+        std::os::unix::fs::symlink("../main/.git", cwd.join(".git")).unwrap();
+        assert_eq!(git_directories(cwd), none);
+    }
+
     /// A link in place of `.agents` or the hooks neither breaks the sandbox nor opens what it leads to.
     #[test]
     fn links_to_what_is_fixed() {
@@ -755,31 +853,5 @@ mod tests {
         assert_eq!(sh("echo b > f; cat f").trim(), "b");
         assert!(sh("echo a > .git/hooks/pre-commit").contains("exit code"));
         assert!(sh("echo a > githooks/pre-commit").contains("exit code"));
-    }
-
-    #[test]
-    fn where_git_is() {
-        let p = Project::new();
-        let git = |dir: &Path, args: &[&str]| {
-            let mut git = Command::new("git");
-            git.current_dir(dir)
-                .args(["-c", "user.name=x", "-c", "user.email=x"]);
-            let out = git.args(args).output().unwrap();
-            assert!(out.status.success(), "{out:?}");
-        };
-        let root = p.base.join("repo");
-        fs::create_dir_all(root.join("a/b")).unwrap();
-        assert_eq!(git_directories(&p.place.cwd), Vec::<PathBuf>::new());
-        git(&root, &["init", "-q"]);
-        git(&root, &["commit", "-q", "--allow-empty", "-m", "x"]);
-        assert_eq!(git_directories(&root.join("a/b")), [root.join(".git")]);
-        git(&root, &["worktree", "add", "-q", "../tree"]);
-        assert_eq!(
-            git_directories(&p.base.join("tree")),
-            [root.join(".git/worktrees/tree"), root.join(".git")]
-        );
-        // A file that leads somewhere else.
-        fs::write(p.place.cwd.join(".git"), "gitdir: ../repo/a\n").unwrap();
-        assert_eq!(git_directories(&p.place.cwd), Vec::<PathBuf>::new());
     }
 }

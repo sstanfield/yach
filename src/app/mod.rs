@@ -555,7 +555,8 @@ impl App {
                 }
                 // As for the main one: what waited goes back into the editor.
                 let side = self.state.side.as_mut();
-                self.back = side.map(|side| side.give_back()).unwrap_or_default();
+                let texts = side.map(|side| side.give_back());
+                self.back.extend(texts.unwrap_or_default());
             }
             Action::Choose(category) => self.option(category, None, now),
             Action::Restart => self.restart(now),
@@ -984,7 +985,7 @@ impl App {
                 self.ui.say(SafeText::one_line(&text).as_str(), now);
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                let title = format!("{} exists", path.display());
+                let title = exists(&path);
                 let items = vec![item("Keep it", ""), item("Overwrite it", "")];
                 self.show(&title, items, 0, List::Overwrite(path));
             }
@@ -1075,6 +1076,19 @@ fn item(name: &str, detail: &str) -> Item {
     Item {
         name: name.into(),
         detail: detail.into(),
+    }
+}
+
+/// The question before a file is replaced. A link to it could have been made by the agent.
+fn exists(path: &Path) -> String {
+    let real = path.canonicalize().ok();
+    match real.filter(|_| path.is_symlink()) {
+        Some(real) => format!(
+            "{} is a link to {}, which exists",
+            path.display(),
+            real.display()
+        ),
+        None => format!("{} exists", path.display()),
     }
 }
 
@@ -1299,6 +1313,9 @@ mod tests {
         write_private(&file, "one", false).unwrap();
         std::os::unix::fs::symlink(&file, &link).unwrap();
         let err = write_private(&link, "two", false).unwrap_err();
+        let real = file.canonicalize().unwrap();
+        assert!(exists(&link).contains(&format!("a link to {}", real.display())));
+        assert!(!exists(&file).contains("link to"));
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
         write_private(&link, "two", true).unwrap();

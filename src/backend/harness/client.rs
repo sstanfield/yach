@@ -110,7 +110,8 @@ impl Client {
 
     /// Ask until there is an answer. A server that is away or busy gets time.
     pub fn ask(&mut self, model: &Model, body: &[u8], cancel: &Cancel) -> Result<Reply, Failure> {
-        let start = Instant::now();
+        // From the first time that it did not work. An answer can take long.
+        let mut start = None;
         let mut tries = 0;
         loop {
             let (why, wait) = match self.ask_once(model, body, cancel) {
@@ -126,7 +127,9 @@ impl Client {
             // A server may say 0 seconds, again and again.
             let pause = wait.map_or(pause, |wait| wait.max(self.common.pause));
             let pause = pause.min(MAX_PAUSE);
-            if is_hopeless || start.elapsed() + pause > self.common.patience {
+            if is_hopeless
+                || start.get_or_insert_with(Instant::now).elapsed() + pause > self.common.patience
+            {
                 return Err(Failure::Final(why));
             }
             let text = format!("{why}. Trying again in {:.0} s", pause.as_secs_f32().ceil());

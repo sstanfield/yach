@@ -386,8 +386,14 @@ impl Helper {
             context.add(&turn::entry(&reply, list, model), model.thoughts);
             let mut used = 0;
             for (call, known) in calls {
-                self.place.room = room.next_result(used);
+                let most = room.next_result(used);
+                self.place.room = most.unwrap_or(room.least());
+                self.place.is_shared = self.place.room < room.result();
                 self.shown(&call.id, with_status(ToolStatus::Running));
+                let known = match most {
+                    Some(_) => known,
+                    None => Err(ToolError(turn::NO_ROOM.into())),
+                };
                 let (failed, mut text) = match self.look(id, known) {
                     Ok(Output { text, .. }) => (false, text),
                     Err(ToolError(text)) => (true, text),

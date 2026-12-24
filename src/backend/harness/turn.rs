@@ -51,6 +51,10 @@ const SAME_END: usize = 7;
 /// It also ends when so many calls in a row were only a few different ones, each with the
 /// same result: one that goes round in a circle does not look at what it is told.
 const CIRCLE: usize = 30;
+
+/// Larger circles: so many calls, and all of them the same again and again.
+const LONGEST_CIRCLE: usize = 40;
+const ROUNDS: usize = 3;
 const CIRCLE_CALLS: usize = 4;
 
 /// How often in a row the model is told that its answer was cut off.
@@ -109,6 +113,8 @@ pub struct Turns {
     pub told_to_plan: bool,
     /// Files with instructions that the model does not get.
     pub skipped: HashSet<PathBuf>,
+    /// A model, and the size that its server did not take.
+    pub refused: Option<(String, u64)>,
     /// The last one that the model wrote, and whether that was in this turn.
     pub plan: Vec<PlanEntry>,
     pub has_planned: bool,
@@ -527,11 +533,8 @@ impl Turns {
                 .into_iter()
                 .find(|dir| context::skill_dirs(dir).iter().any(|d| path.starts_with(d)))
                 .unwrap_or(&self.place.cwd);
-            if let Some(real) = context::leads_out(&path, project, &self.place) {
-                return Err(format!(
-                    "the skill {name} is a link to {}, which is not free to read",
-                    real.display()
-                ));
+            if let Some(why) = context::skill_leads_out(&path, project, &self.place) {
+                return Err(format!("the skill {name} is not used: {why}"));
             }
         }
         let text = skills::text(&path)?;
@@ -610,8 +613,8 @@ impl Turns {
     }
 
     /// The model works with this file. The directories that it is in can have instructions
-    /// that it does not have yet.
-    fn meet(&mut self, path: &Path, cancel: &Cancel) {
+    /// that it does not have yet. At most so many bytes of each file.
+    fn meet(&mut self, path: &Path, most: usize, cancel: &Cancel) {
         let Some((project, files)) = context::below(path, &self.place) else {
             return;
         };
@@ -639,10 +642,14 @@ impl Turns {
                     self.send(AgentEvent::Warning(text));
                 }
             }
-            let Some(text) = text else {
+            let Some(mut text) = text else {
                 self.skipped.insert(file);
                 continue;
             };
+            if text.len() > most {
+                text.truncate(text.floor_char_boundary(most));
+                text.push_str("\n[The rest does not fit here. Read it in the file.]");
+            }
             let dir = file.parent().unwrap_or(&project).display();
             let note = format!(
                 "[yach: you work with files in {dir}, which has instructions of its own. If \
@@ -779,15 +786,18 @@ impl Turns {
                 .any(|e| matches!(e, Entry::Note(text) if text.contains(line)))
         };
         let is_known = |line: &str| self.context.has(line) || is_waiting(line);
-        let first = context::skill_dirs(&self.place.cwd);
-        let mut all = vec![skills::describe("Of this project", &first, is_known)];
+        let of = |what, dir: &Path| {
+            let why_not = |file: &Path| context::skill_leads_out(file, dir, &self.place);
+            skills::describe(what, &context::skill_dirs(dir), &why_not, is_known)
+        };
+        let mut all = vec![of("Of this project", &self.place.cwd)];
         for dir in &self.place.others {
-            let what = "Of a project that was added";
-            all.push(skills::describe(what, &context::skill_dirs(dir), is_known));
+            all.push(of("Of a project that was added", dir));
         }
         all.push(skills::describe(
             "Yours, for all projects",
             &self.common.user.skills,
+            &|_| None,
             is_known,
         ));
         all.retain(|text| !text.is_empty());
@@ -1098,7 +1108,12 @@ impl Turns {
     /// The one that the user has chosen, and as much as it should think.
     fn model(&self, cancel: &Cancel) -> Result<Model, Failure> {
         let chosen = self.session.settings();
-        let model = self.ready(chosen.model, cancel)?;
+        let mut model = self.ready(chosen.model, cancel)?;
+        let refused = self
+            .refused
+            .as_ref()
+            .filter(|(name, _)| *name == model.name);
+        model.refused = refused.map(|(_, size)| *size);
         Ok(model.with_effort(chosen.effort.as_deref()))
     }
 
@@ -1142,6 +1157,13 @@ impl Turns {
         }
         match self.ask(model, &self.context.request(model), cancel) {
             Err(Failure::TooLong(why)) => {
+                // Its results are as large as what fits from now on.
+                let mut size = self.context.size().min(model.refused.unwrap_or(u64::MAX));
+                if model.context.is_none() {
+                    // Nobody knows by how much it was too long.
+                    size = size / 4 * 3;
+                }
+                self.refused = Some((model.name.clone(), size));
                 // Once: if that does not help nothing will.
                 if !self.compact(model, Reason::Refused, cancel, tokens)? {
                     return Err(Failure::TooLong(why));
@@ -1257,9 +1279,18 @@ impl Turns {
                 }
             }
         }
+        // Helpers have done their work: something of each answer is kept.
+        let for_helpers = (room.least() * waiting.len()).min(room.result());
         for (call, id, known) in others {
             let plan = plan_of(&known);
-            self.place.room = room.next_result(used);
+            let all = used + self.waiting() + for_helpers;
+            let Some(most) = room.next_result(all) else {
+                self.ended(&id, NO_ROOM.into(), true);
+                self.result(call, NO_ROOM.into(), true, last);
+                continue;
+            };
+            self.place.room = most;
+            self.place.is_shared = most < room.result();
             self.place.sees = model.images.then(|| {
                 let waiting = self.pending.iter().map(|entry| match entry {
                     Entry::Image(image) => image.url().len(),
@@ -1289,12 +1320,23 @@ impl Turns {
         }
         for (call, id, answer) in waiting {
             let (failed, mut text) = self.helped(&id, &answer);
-            tools::limit(&mut text, room.next_result(used));
+            let all = used + self.waiting();
+            tools::limit(&mut text, room.next_result(all).unwrap_or(room.least()));
             used += text.len();
             self.result(call, text, failed, last);
         }
         self.tell_news();
         self.flush();
+    }
+
+    /// The bytes that come after the results of an answer.
+    fn waiting(&self) -> usize {
+        let size = |entry: &Entry| match entry {
+            Entry::Note(text) => text.len(),
+            Entry::Image(_) => context::IMAGE,
+            _ => 0,
+        };
+        self.pending.iter().map(size).sum()
     }
 
     /// Keep the result of a call.
@@ -1455,7 +1497,7 @@ impl Turns {
         };
         let output = tool.run(&args, &intent, &job)?;
         if FILES.contains(&tool.spec().name.as_str()) {
-            self.meet(&intent.path, cancel);
+            self.meet(&intent.path, compact::room(model).result() / 2, cancel);
         }
         Ok(output)
     }
@@ -1511,13 +1553,17 @@ fn same(last: &VecDeque<u64>, call: &u64) -> usize {
     last.filter(|other| *other == call).count()
 }
 
+/// For calls that did not run.
+pub const NO_ROOM: &str = "Not run: the results before this one take all the room of an answer. Call it again \
+                       after you have read them.";
+
 /// Remember a call with its result. If it was the same too often the model is told.
 pub fn watch(last: &mut VecDeque<u64>, call: &Call, text: &mut String) {
     let mut hasher = DefaultHasher::new();
     (&call.name, &call.arguments, &*text).hash(&mut hasher);
     let hash = hasher.finish();
     last.push_back(hash);
-    if last.len() > CIRCLE {
+    if last.len() > LONGEST_CIRCLE * ROUNDS {
         last.pop_front();
     }
     if same(last, &hash) >= SAME_TOLD {
@@ -1527,9 +1573,22 @@ pub fn watch(last: &mut VecDeque<u64>, call: &Call, text: &mut String) {
 
 /// It does not listen to that.
 pub fn repeats(last: &VecDeque<u64>) -> bool {
-    let different: HashSet<_> = last.iter().collect();
+    let different: HashSet<_> = last.iter().rev().take(CIRCLE).collect();
     let is_circle = last.len() >= CIRCLE && different.len() <= CIRCLE_CALLS;
-    is_circle || last.iter().any(|call| same(last, call) >= SAME_END)
+    let is_round = |length: usize| {
+        let all = (length * ROUNDS).max(CIRCLE);
+        let before = last.iter().rev().skip(length);
+        last.len() >= all
+            && last
+                .iter()
+                .rev()
+                .zip(before)
+                .take(all - length)
+                .all(|(a, b)| a == b)
+    };
+    is_circle
+        || (1..=LONGEST_CIRCLE).any(is_round)
+        || last.iter().any(|call| same(last, call) >= SAME_END)
 }
 
 /// The name and the arguments of a call as they are kept.

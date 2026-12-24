@@ -550,6 +550,7 @@ impl HarnessBackend {
                 jobs: Jobs::default(),
                 sees: None,
                 room: usize::MAX,
+                is_shared: false,
             };
             let (system, more) = context::instructions(&place, &common.user, journal.day());
             warnings.extend(more);
@@ -561,6 +562,7 @@ impl HarnessBackend {
                 next_tool: 0,
                 told_to_plan: false,
                 skipped: HashSet::new(),
+                refused: None,
                 plan: Vec::new(),
                 has_planned: false,
                 until: None,
@@ -678,6 +680,7 @@ impl HarnessBackend {
                 next_tool: 0,
                 told_to_plan: false,
                 skipped: HashSet::new(),
+                refused: None,
                 plan: Vec::new(),
                 has_planned: false,
                 until: None,

@@ -101,6 +101,8 @@ pub struct Place {
     pub sees: Option<usize>,
     /// The most bytes of a result that the context has room for.
     pub room: usize,
+    /// It is less than usual, because of other results of the same answer.
+    pub is_shared: bool,
 }
 
 impl Place {
@@ -123,6 +125,7 @@ impl Place {
             jobs: Jobs::default(),
             sees: None,
             room: self.room,
+            is_shared: false,
         }
     }
 
@@ -408,6 +411,7 @@ pub mod tests {
                     jobs: Jobs::default(),
                     sees: None,
                     room: usize::MAX,
+                    is_shared: false,
                 },
                 base,
             }

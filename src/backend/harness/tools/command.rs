@@ -174,8 +174,15 @@ impl Tool for Command {
         })
     }
 
-    fn run(&self, args: &Value, _: &Intent, job: &Job) -> Result<Output, ToolError> {
-        let args = self.checked(args, job.place)?;
+    fn run(&self, args: &Value, intent: &Intent, job: &Job) -> Result<Output, ToolError> {
+        let checked = self.checked(args, job.place)?;
+        // A link can lead to another place by now.
+        if self.plan(args, job.place)?.exact != intent.exact {
+            return Err(ToolError(
+                "Not run: a path leads to another place than when it was allowed.".into(),
+            ));
+        }
+        let args = checked;
         let state = if self.entry.in_sandbox {
             job.place.sandboxed
         } else {
@@ -326,6 +333,22 @@ mod tests {
         for path in ["../other/x", "link/x", ".env"] {
             assert!(with(&entry, path).contains("Not possible"), "{path}");
         }
+        // The yes was for another place.
+        let args = json!({"path": "here/x"});
+        for name in ["a", "b"] {
+            fs::create_dir(dir.join(name)).unwrap();
+        }
+        symlink("a", dir.join("here")).unwrap();
+        let tool = Command::new(&entry);
+        let intent = tool.plan(&args, &p.place).unwrap();
+        fs::remove_file(dir.join("here")).unwrap();
+        symlink("b", dir.join("here")).unwrap();
+        let job = Job {
+            cancel: &Cancel::default(),
+            place: &p.place,
+            live: &|_| {},
+        };
+        assert!(tool.run(&args, &intent, &job).is_err());
         // What it reads from its input is the same.
         entry.command = vec!["cat".into()];
         assert!(with(&entry, "f").contains(&format!("{}/f", dir.display())));

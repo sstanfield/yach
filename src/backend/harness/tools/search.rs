@@ -365,21 +365,29 @@ fn grep_command(program: &Program, args: &Value, target: &str) -> Vec<String> {
         command.push("-i".into());
     }
     let mut pattern = text_of(args, "pattern").to_string();
-    if !is_literal && *program == Program::Plain {
-        pattern = with_tabs(&pattern);
+    match program {
+        _ if is_literal => {}
+        Program::Rg(..) => {}
+        // They are letters there, and nothing would be found.
+        Program::Git(_) => {
+            pattern = with_escapes(&pattern, &[('<', r"\b(?=\w)"), ('>', r"\b(?<=\w)")]);
+        }
+        Program::Plain => pattern = with_escapes(&pattern, &[('t', "\t")]),
     }
     command.extend(["-e", &pattern, "--", target].map(str::to_string));
     command
 }
 
-/// `\t` as a real tab: it is a letter for `grep`.
-fn with_tabs(pattern: &str) -> String {
+/// A pattern with something else for some of its escapes.
+fn with_escapes(pattern: &str, others: &[(char, &str)]) -> String {
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
         match (c, chars.as_str().chars().next()) {
-            ('\\', Some('t')) => out.push('\t'),
-            ('\\', Some(next)) => out.extend([c, next]),
+            ('\\', Some(next)) => match others.iter().find(|(escape, _)| *escape == next) {
+                Some((_, other)) => out.push_str(other),
+                None => out.extend([c, next]),
+            },
             _ => {
                 out.push(c);
                 continue;
@@ -948,6 +956,7 @@ mod tests {
                 (r"\w+\s+needle", "1\ta needle"),
                 (r"\ttab", "3\t\ttab"),
                 (r"\teedle", "[Nothing found.]"),
+                (r"\<needle\>", "1\ta needle"),
             ] {
                 let args = json!({"pattern": pattern, "glob": "classes"});
                 let text = text_with(&program, "grep", &args, &p.place);

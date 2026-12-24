@@ -412,7 +412,11 @@ fn in_the_sandbox() {
         ],
     ]);
     let started = project.0.join("started");
-    let program = format!("echo \"$2\" >> {}; exec \"$@\"", started.display());
+    // The last word, and what must not reach the sandbox itself.
+    let program = format!(
+        "for word; do :; done; echo \"$word$THEIRS\" >> {}; exec \"$@\"",
+        started.display()
+    );
     let words = ["sh", "-c", &program, "box"].map(|word| Word::One(word.into()));
     let mut settings = server.settings();
     settings.sandbox = Setting::Own("box".into());
@@ -420,6 +424,7 @@ fn in_the_sandbox() {
     let mut theirs = project.entry("new");
     theirs.name = "theirs".into();
     theirs.is_from_project = true;
+    theirs.env.push(("THEIRS".into(), "1".into()));
     settings.servers = vec![project.entry("old"), theirs];
     let mut agent = project.agent(settings);
     set(&mut agent, "mode", "auto");

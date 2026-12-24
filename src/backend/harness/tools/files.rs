@@ -111,6 +111,24 @@ pub fn why_not_read(given: &str, path: &Path, place: &Place) -> Option<String> {
     }
 }
 
+/// Where a link leads to, also if nothing is there yet.
+fn led_to(link: &Path) -> Option<PathBuf> {
+    if let Ok(real) = link.canonicalize() {
+        return Some(real);
+    }
+    let mut real = link.parent()?.canonicalize().ok()?;
+    for part in fs::read_link(link).ok()?.components() {
+        match part {
+            Component::ParentDir => drop(real.pop()),
+            Component::CurDir => {}
+            part => real.push(part),
+        }
+        // A link on the way.
+        real = real.canonicalize().unwrap_or(real);
+    }
+    Some(real)
+}
+
 /// Where links lead to that a project has for agents: `.agents` itself, what is right in it, and
 /// single skills. Without places that the project is in, or nothing would be free.
 pub fn agents_elsewhere(project: &Path) -> Vec<PathBuf> {
@@ -121,7 +139,7 @@ pub fn agents_elsewhere(project: &Path) -> Vec<PathBuf> {
     let links = inside.map(|entry| entry.path()).chain([agents.clone()]);
     links
         .filter(|path| path.is_symlink())
-        .filter_map(|path| path.canonicalize().ok())
+        .filter_map(|path| led_to(&path))
         .filter(|real| !project.starts_with(real))
         .collect()
 }
@@ -131,8 +149,7 @@ pub fn why_not_change(given: &str, path: &Path, place: &Place) -> Option<String>
     let mut rest = place
         .projects()
         .filter_map(|dir| path.strip_prefix(dir).ok());
-    // Some file systems do not care about case.
-    let is_agents = |part: Component| part.as_os_str().eq_ignore_ascii_case(".agents");
+    let is_agents = |part: Component| is_same_name(part, ".agents");
     let is_for_agents = rest.any(|rest| rest.components().any(is_agents))
         || Path::new(given).components().any(is_agents)
         || place
@@ -160,9 +177,23 @@ pub fn why_not_inside(path: &Path, place: &Place) -> Option<String> {
 
 /// git's own files: a hook in them would run at the next commit.
 pub fn is_in_git(path: &Path) -> bool {
-    // Some file systems do not care about case.
-    path.components()
-        .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+    path.components().any(|part| is_same_name(part, ".git"))
+}
+
+/// Whether a file system could take this for the name. Some do not care about case, and have
+/// an `s` more or leave out characters that cannot be seen.
+fn is_same_name(part: Component, name: &str) -> bool {
+    let part = part.as_os_str().to_string_lossy();
+    let is_seen = |c: &char| !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}');
+    let seen = part.chars().filter(is_seen);
+    let seen = seen.map(|c| {
+        if c == '\u{17f}' {
+            's'
+        } else {
+            c.to_ascii_lowercase()
+        }
+    });
+    seen.eq(name.chars())
 }
 
 /// How the user and the model see a path.
@@ -218,8 +249,9 @@ struct Known {
 pub struct Seen(Mutex<HashMap<PathBuf, Known>>);
 
 impl Seen {
-    /// It has read lines, from this one to the one before `next`, or to the end.
-    pub fn read(&self, path: &Path, stamp: Stamp, from: usize, next: Option<usize>) {
+    /// It has read lines, from this one to the one before `next`, or to the end. And whether
+    /// `next` is too long to be read.
+    pub fn read(&self, path: &Path, stamp: Stamp, from: usize, next: Option<usize>, is_long: bool) {
         let mut files = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let before = files.get(path).filter(|known| known.stamp == stamp);
         let was_long = before.is_some_and(|known| known.is_long);
@@ -232,8 +264,8 @@ impl Seen {
             (Some(_), None) => None,
             (Some(before), Some(next)) => Some(next.max(before)),
         };
-        // It ends with the line that it started with.
-        let is_long = next.is_some() && ((next == seen && was_long) || next == Some(from));
+        let is_long =
+            next.is_some() && ((next == seen && was_long) || (next == Some(from) && is_long));
         let known = Known {
             stamp,
             next,

@@ -372,7 +372,11 @@ impl Parser {
         // The last line may have no end, and be the only one with data.
         let last = rest.get(self.start..).unwrap_or_default();
         if self.is_stream || last.starts_with(b"data:") {
-            self.line(last, &mut deltas)?;
+            // Without a line end it may be a half one. With one the server would mean it.
+            self.line(last, &mut deltas).map_err(|fault| match fault {
+                Fault::Useless(_) => Fault::Cut("the server ended its answer in the middle".into()),
+                other => other,
+            })?;
         } else {
             let whole = serde_json::from_slice(&rest).map_err(|_| {
                 Fault::Cut("the server did not send an answer of a chat model".into())

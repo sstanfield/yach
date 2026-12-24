@@ -349,7 +349,8 @@ prompt -> context -> model stream -> text and thought events
   servers refuse a history in which one is missing.
 - A turn stops after 100 steps, except in `auto`, and sooner in a loop. When 4 of the last 10 calls were the
   same with the same result, the model is told. At 7 the turn ends. It also ends when the last 30 calls
-  were only 4 different ones or fewer, each with the same result: a model can go round in a circle.
+  were only 4 different ones or fewer, each with the same result: a model can go round in a circle. The same for up to 40 calls that came three
+  times in the same order.
   Section 4.6 has what happens then.
 - Calls in an answer that was cut off do not run, each gets an error as its result. If such an answer
   is empty the model is told, twice in a row at most. With only text the turn ends.
@@ -439,16 +440,20 @@ command or a path is never repaired.**
   their instructions, that a plan is wanted, and what runs in the background: commands and helpers.
 - After it `write` does not replace a file that the model has not read again.
 - **If the server says that it is too long,** the window is smaller than we were told, or nobody
-  told us. Then the same, once for each request. Every server has other words for this, so yach
+  told us. Then the same, once for each request, and the session remembers the size that was refused:
+  results are smaller from then on. Every server has other words for this, so yach
   looks for words such as "context" and "exceed". Ollama says nothing and cuts the start off: there
   `context` has to be right.
 - **If there is no summary** after 4 tries, the work goes on without one, and the user is told. If
   the server fails or the user stops it, nothing is left out.
 - If the instructions alone fill the window: an error, not one summary after the other.
 - One result is at most a quarter of the window, also below 50 KiB, and all results of one answer
-  together about half of it. `read` says where to go on, so that nothing counts as read that is not.
+  together about half of it, with the `AGENTS.md` of directories and the images that come with them.
+  `read` says where to go on, so that nothing counts as read that is not. A call for which nothing is
+  left does not run, and the model is told to make it again.
 - **Results are read before they go.** Those that no answer has followed stay, also above the limit as
-  long as an answer still fits. What was before them goes first.
+  long as an answer still fits. What was before them goes first. Not after the server has refused them, or with
+  `/compact`.
 - `/compact [what matters most]` makes a summary at any time.
 - **The user sees everything,** also what the model has forgotten, and a line where room was made
   with the summary in it. The session file has all of it too, with `cleared` and `summary` as
@@ -522,7 +527,7 @@ but the network cannot be off then, since the model is reached through it.
 
 Work should go on without the user as far as it can. In every mode:
 
-- A server that is away or busy: try again with growing pauses, for up to an hour. It can say so in
+- A server that is away or busy: try again with growing pauses, for up to an hour after the first failure. It can say so in
   the middle of an answer too, when it is too late for a status. One
   that has never answered gets 3 tries: its address may be wrong.
 - A full context: compact and go on.

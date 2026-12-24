@@ -40,7 +40,12 @@ pub enum Reason<'a> {
 
 pub fn room(model: &Model) -> Room {
     Room {
-        window: model.context.unwrap_or(u64::MAX),
+        window: model
+            .context
+            .into_iter()
+            .chain(model.refused)
+            .min()
+            .unwrap_or(u64::MAX),
     }
 }
 
@@ -59,7 +64,7 @@ impl Turns {
             // It is smaller than we were told.
             room.window = room.window.min(before);
         }
-        let Some(keep) = self.context.keep(room) else {
+        let Some(keep) = self.context.keep(room, reason == Reason::Full) else {
             return Ok(false);
         };
         let clear = self.context.clear_some(room);

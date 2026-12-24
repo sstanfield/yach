@@ -328,17 +328,22 @@ struct Server {
 
 impl Server {
     fn start(entry: &Entry, sandboxed: State, place: &Place) -> Result<Self, Failure> {
-        let command = place
-            .sandbox
-            .command(sandboxed, entry.command.clone(), place);
-        let command = command.map_err(Failure::NotSent)?;
+        let mut command = entry.command.clone();
         let mut env = environment(place, sandboxed);
-        env.extend(
-            entry
+        if entry.is_from_project {
+            // Only inside of the sandbox: with some variables it would not be one.
+            let own = entry
                 .env
                 .iter()
-                .map(|(name, value)| (name.as_str(), Some(value.as_str()))),
-        );
+                .map(|(name, value)| format!("{name}={value}"));
+            let start = std::iter::once("/usr/bin/env".to_string()).chain(own);
+            command.splice(..0, start);
+        } else {
+            let own = entry.env.iter();
+            env.extend(own.map(|(name, value)| (name.as_str(), Some(value.as_str()))));
+        }
+        let command = place.sandbox.command(sandboxed, command, place);
+        let command = command.map_err(Failure::NotSent)?;
         let own = |(name, value): (&str, Option<&str>)| (name.into(), value.map(Into::into));
         let env = env.into_iter().map(own).collect();
         // The thread that asks may be one that only looks for the tools.

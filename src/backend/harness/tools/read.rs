@@ -134,7 +134,9 @@ impl Tool for Read {
             }
             file.rewind().map_err(failed)?;
             let (text, next) = lines(BufReader::new(file), offset, limit, job)?;
-            job.place.seen.read(path, stamp, offset, next);
+            // One that a call of its own shows is not too long.
+            let is_long = next == Some(offset) && !job.place.is_shared;
+            job.place.seen.read(path, stamp, offset, next, is_long);
             text
         } else {
             return Err(ToolError("This is neither a file nor a directory.".into()));
@@ -279,6 +281,13 @@ fn lines(
         // Models cannot count: without these they name wrong lines.
         out.extend_from_slice(label.as_bytes());
         out.extend_from_slice(&line);
+        if !is_whole && job.place.is_shared {
+            note = format!(
+                "[There was no room for the rest of line {number} after the other results. Read it \
+                 again in an answer of its own, with offset={number}.]"
+            );
+            break;
+        }
         if !is_whole {
             note = format!(
                 "[Line {number} is longer than {most} bytes, the rest of it is left out. \
@@ -317,6 +326,10 @@ fn lines(
             text.push('\n');
         }
         text.push_str(&note);
+    }
+    if text.len() > most.saturating_add(note.len() + 1) {
+        // Bytes that are not UTF-8 got longer, and the middle will be cut out.
+        return Ok((text, Some(offset)));
     }
     Ok((text, (!is_all).then_some(number)))
 }

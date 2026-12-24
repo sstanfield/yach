@@ -24,6 +24,8 @@ pub struct Model {
     pub key: Option<String>,
     /// Tokens that fit in the context.
     pub context: Option<u64>,
+    /// A size that its server did not take in this session.
+    pub refused: Option<u64>,
     /// Added to each request, `null` removes a field.
     pub request: Map<String, Value>,
     /// How much it can think: names, and what each adds to a request.
@@ -55,6 +57,7 @@ impl Model {
             id: id.into(),
             key,
             context: None,
+            refused: None,
             request: Map::new(),
             efforts: Vec::new(),
             thoughts: true,
