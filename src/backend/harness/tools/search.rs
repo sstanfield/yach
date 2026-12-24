@@ -22,7 +22,7 @@ use super::shell::{TERM, environment};
 use super::{
     Intent, Job, MAX_BYTES, Need, Output, Place, Spec, TICK, Tool, ToolError, files, text_of,
 };
-use crate::model::{Location, ToolKind};
+use crate::model::ToolKind;
 use crate::process::Process;
 
 /// The most lines that `grep` gives, and names that `find` gives.
@@ -202,10 +202,6 @@ impl Tool for Search {
             input.push((name.to_string(), value));
         }
         Intent {
-            locations: vec![Location {
-                path: shown.clone(),
-                line: None,
-            }],
             input,
             ..Intent::new(
                 title(args, &shown),
@@ -248,9 +244,6 @@ impl Tool for Search {
         // Where it really is.
         for (_, value) in intent.input.iter_mut().filter(|(name, _)| name == "path") {
             *value = path.display().to_string();
-        }
-        for location in &mut intent.locations {
-            location.path.clone_from(&shown);
         }
         Ok(Intent {
             title: title(args, &shown),

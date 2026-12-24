@@ -468,7 +468,11 @@ the log.
 the guide for clients recommends. The name, description and path of each are in the prompt,
 and the model reads the file with `read`. No YAML crate: only `name` and `description` are
 needed, and the guide asks for forgiving parsers anyway. Lines `key: value`, with quotes and
-`>` or `|` blocks. A skill that cannot be read is skipped with a warning.
+`>` or `|` blocks. A skill that cannot be read is skipped with a warning. Directories: those of
+the project from `cwd` up to the root of the repository, `~/.agents/skills` and
+`~/.claude/skills`. One with `disable-model-invocation: true` is not in the list: it is for the
+user to start, which yach cannot do yet. The list has at most 16 KiB. Skills of a project need no
+trust, since they are only text, as `AGENTS.md` is.
 
 **B. Commands.** In the configuration, or `.agents/yach.yaml` of a trusted project:
 
@@ -555,6 +559,7 @@ backend/
     compact.rs    when room is made, and the summary
     models.rs     the models of the configuration and of their servers, effort
     session.rs    the file of a session
+    skills.rs     the list of skills
     permission.rs modes, rules, what "always" covers
     repair.rs     bad calls
     prompt.md     the instructions
@@ -605,14 +610,10 @@ come next, as a small step of their own.
 the window ends well. *From here it can be used for daily work.*
 *Done on 2026-12-23.* Loop detection was there since step 1.
 
-**Step 5. Layer 2, first half:** `grep`, `find`, `plan`, skills, commands from the configuration.
-Also, an idea of the owner, to decide when these tools are there: **`shell` can be turned off** for a session, so that there is some
-safety on a machine without a sandbox. The model is then not offered it, and yach checks every
-path of the other tools itself. Without `grep` and `find` that is of little use, so not before
-this step. The user's own commands, such as `cargo test`, could stay: the model may start them,
-but not write others. They still run code that the model has changed, so this is for accidents
-too. The list of tools is at the start of a request (H11): to switch in the middle of a session
-makes the server read all of it again.
+**Step 5. Layer 2, first half:** `grep`, `find`, `plan`, skills, commands from the configuration,
+and `shell` can be turned off. *Done on 2026-12-23*, see section 9. The last one was an idea of the
+owner, for some safety on a machine without a sandbox; section 3 has how it works. The user's own
+commands stay then. They can run code that the model has changed, so it is for accidents too.
 
 **Step 6. MCP** over stdio, both versions. Exit: works with a server of each version, and with
 one that hangs, floods or dies.
@@ -768,6 +769,26 @@ session was opened again with `--resume`. `/compact` brought it from 73% to 31% 
 that the model still knew the first line of the notes and most of the wrong names. One run each.
 
 **Not tried:** other models and servers.
+
+### Step 5, on 2026-12-23
+
+With `Qwen4-35B-A3B-oQ4e-mtp:low` on a copy of this repository:
+
+- "Where is the time limit for a question in the mode auto set, and which function waits for the
+  answer? Then show me the last 3 commits." Right, with file and line, after 38 s. It used `grep`,
+  `read` and a tool from the configuration (`git log`), and nothing had to be asked.
+- Three parts of work with `/shell off` in `auto`: it read the skill about the change log before it
+  wrote the entry and followed it, wrote a plan and closed it, and said which commands the user
+  should run, since it could not. 37 s, 8 calls.
+- All instructions and tools have about 1,110 tokens (bytes / 4), so the limit of H12 did not have
+  to grow.
+
+The programs for searching were compared in a test: with links, `.env`, names and patterns that
+look like options, binary files and what `.gitignore` names, `rg`, `git` and `grep` give the same.
+Without its filter, `git -c core.fsmonitor=false` or `-e`, that test fails.
+
+Not tried: other models, a task that is so long that the reminders of 4.6 matter, and a system
+whose `grep` is neither GNU nor BSD.
 
 ## 10. Sources
 

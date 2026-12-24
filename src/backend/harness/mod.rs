@@ -16,6 +16,7 @@ mod places;
 mod repair;
 pub mod sandbox;
 mod session;
+mod skills;
 mod tools;
 mod turn;
 
@@ -77,6 +78,8 @@ pub struct Settings {
     pub sandbox: sandbox::Setting,
     /// Whether a session starts with the tool `shell`.
     pub shell: bool,
+    /// Directories with skills, besides those of the project.
+    pub skills: Vec<PathBuf>,
     /// Commands that are tools too.
     pub tools: Vec<ToolEntry>,
     /// Finds those of a project, and what the user should know about them. Only for one that
@@ -110,6 +113,7 @@ impl Settings {
             write: Vec::new(),
             sandbox: sandbox::Setting::Off,
             shell: true,
+            skills: Vec::new(),
             tools: Vec::new(),
             project_tools: None,
             max_steps: 100,
@@ -136,6 +140,7 @@ struct Common {
     write: Vec<String>,
     sandbox: Arc<Sandbox>,
     shell: bool,
+    skills: Vec<PathBuf>,
     tools: Vec<ToolEntry>,
     project_tools: Option<ProjectTools>,
     max_steps: u32,
@@ -320,6 +325,7 @@ impl HarnessBackend {
             write,
             sandbox,
             shell,
+            skills,
             tools,
             project_tools,
             max_steps,
@@ -377,6 +383,7 @@ impl HarnessBackend {
                 write,
                 sandbox: Arc::new(Sandbox::new(sandbox)),
                 shell,
+                skills,
                 tools,
                 project_tools,
                 max_steps,
@@ -428,7 +435,7 @@ impl HarnessBackend {
                 Ok(cwd) => cwd,
                 Err(err) => return failed(format!("cannot work in {}: {err}", cwd.display())),
             };
-            let (system, mut warnings) = context::instructions(&cwd);
+            let (system, mut warnings) = context::instructions(&cwd, &common.skills);
             let journal = match (&common.journals, is_old) {
                 (Some(dir), true) => load(dir, &id, &cwd, &mut warnings),
                 (dir, _) => Ok(Loaded {

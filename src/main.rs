@@ -169,6 +169,11 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
         }
     };
     settings.shell = config.shell;
+    // Other agents use the second one.
+    let home = std::env::home_dir().unwrap_or_default();
+    settings.skills = [".agents/skills", ".claude/skills"]
+        .map(|dir| home.join(dir))
+        .into();
     settings.tools = config.tools.iter().map(tool_entry).collect();
     let trusted = trusted(config);
     settings.project_tools = Some(Box::new(move |cwd| project_tools(cwd, &trusted)));

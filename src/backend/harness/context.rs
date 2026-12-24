@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::model::Model;
 use super::session::{Call, Entry};
+use super::skills;
 
 const INSTRUCTIONS: &str = include_str!("prompt.md");
 
@@ -438,19 +439,22 @@ fn cleared(message: &Value) -> Option<Value> {
 }
 
 /// The instructions for a project, and what the user should know about them.
-pub fn instructions(cwd: &Path) -> (String, Vec<String>) {
+pub fn instructions(cwd: &Path, skills: &[PathBuf]) -> (String, Vec<String>) {
     let mut out = INSTRUCTIONS.to_string();
     out.push_str(&format!(
         "\nThe project is in {}. The system is {}.\n",
         cwd.display(),
         std::env::consts::OS
     ));
-    let (texts, warnings) = of_project(cwd);
+    let (texts, mut warnings) = of_project(cwd);
     out.push_str(&texts);
+    let (list, more) = skills::list(skills);
+    out.push_str(&list);
+    warnings.extend(more);
     (out, warnings)
 }
 
-/// What the files with instructions of a project say, and what the user should know.
+/// What the files with instructions of a project say, its skills, and what the user should know.
 pub fn of_project(cwd: &Path) -> (String, Vec<String>) {
     let mut out = String::new();
     let mut warnings = Vec::new();
@@ -478,19 +482,27 @@ pub fn of_project(cwd: &Path) -> (String, Vec<String>) {
             String::from_utf8_lossy(&text).trim()
         ));
     }
+    let dirs: Vec<_> = project_dirs(cwd).map(|dir| dir.join(skills::DIR)).collect();
+    let (list, more) = skills::list(&dirs);
+    out.push_str(&list);
+    warnings.extend(more);
     (out, warnings)
+}
+
+/// The directory, and those above it up to the root of the repository.
+fn project_dirs(cwd: &Path) -> impl Iterator<Item = &Path> {
+    let root = cwd.ancestors().find(|dir| dir.join(".git").exists());
+    let root = root.unwrap_or(cwd);
+    cwd.ancestors().take_while(move |dir| dir.starts_with(root))
 }
 
 /// From the root of the repository down to the directory: the last one counts most.
 fn project_files(cwd: &Path) -> Vec<PathBuf> {
-    let root = cwd.ancestors().find(|dir| dir.join(".git").exists());
-    let root = root.unwrap_or(cwd);
-    let dirs = cwd.ancestors().take_while(|dir| dir.starts_with(root));
     let file = |dir: &Path| {
         let mut files = PROJECT_FILES.iter().map(|name| dir.join(name));
         files.find(|path| path.is_file())
     };
-    let mut files: Vec<PathBuf> = dirs.filter_map(file).collect();
+    let mut files: Vec<PathBuf> = project_dirs(cwd).filter_map(file).collect();
     files.reverse();
     files
 }
@@ -649,16 +661,39 @@ mod tests {
         fs::write(dir.join("CLAUDE.md"), "hidden").unwrap();
         fs::write(dir.join("AGENTS.md"), "deep").unwrap();
         // Without a repository only the directory itself.
-        let (text, _) = instructions(&dir);
+        let (text, _) = instructions(&dir, &[]);
         assert!(text.contains("deep") && !text.contains("top"), "{text}");
         fs::create_dir(p.place.cwd.join(".git")).unwrap();
-        let (text, warnings) = instructions(&dir);
+        let (text, _) = instructions(&dir, &[]);
         let at = |part| text.find(part);
         assert!(at("top").unwrap() < at("deep").unwrap(), "{text}");
-        assert!(at("hidden").is_none() && at("not ours").is_none() && warnings.is_empty());
+        // Skills of the project and of the user.
+        assert!(!text.contains("Skills are"));
+        let skill = |dir: &Path, name: &str| {
+            let dir = dir.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let text = format!("---\ndescription: what {name} does\n---\n");
+            fs::write(dir.join("SKILL.md"), text).unwrap();
+        };
+        skill(&p.place.cwd.join(skills::DIR), "theirs");
+        skill(&p.base.join("home"), "mine");
+        let (text, _) = instructions(&dir, &[p.base.join("home")]);
+        let at_skill = |part| text.find(part).unwrap();
+        assert!(
+            at_skill("what theirs does") < at_skill("what mine does"),
+            "{text}"
+        );
+        let (text, warnings) = instructions(&dir, &[]);
+        let at = |part| text.find(part);
+        assert!(
+            at("what mine").is_none()
+                && at("hidden").is_none()
+                && at("not ours").is_none()
+                && warnings.is_empty()
+        );
 
         fs::write(dir.join("AGENTS.md"), "x".repeat(100_000)).unwrap();
-        let (text, warnings) = instructions(&dir);
+        let (text, warnings) = instructions(&dir, &[]);
         assert!(text.len() < 70_000 && warnings.len() == 1);
     }
 
