@@ -130,6 +130,28 @@ fn script(prompt: &str) -> Vec<Step> {
             })
             .flatten()
             .collect(),
+        "helpers" => {
+            let helper = |id: &str, title: &str, status, output: &str| {
+                let patch = ToolPatch {
+                    title: Some(title.into()),
+                    kind: Some(ToolKind::Agent),
+                    status: Some(status),
+                    live_output: Some(output.into()),
+                    ..ToolPatch::default()
+                };
+                Step::Event(AgentEvent::Tool {
+                    session: sid(),
+                    id: ToolId(id.into()),
+                    patch,
+                })
+            };
+            let output: String = (1..=8).map(|n| format!("read file {n}\n")).collect();
+            vec![
+                helper("a", "Helper: first", ToolStatus::Running, &output),
+                tool("b", "cargo test", ToolStatus::Pending, ""),
+                pause(60_000),
+            ]
+        }
         "flood" => (0..count).map(|n| say(&format!("line {n}\n"))).collect(),
         "tools" => vec![
             tool(

@@ -269,6 +269,8 @@ pub enum ToolKind {
     Think,
     Fetch,
     SwitchMode,
+    /// Another agent does it, with a context of its own.
+    Agent,
     Other,
 }
 

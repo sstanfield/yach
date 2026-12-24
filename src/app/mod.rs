@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::backend::{Backend, BackendError, EventSink};
 use crate::config;
 use crate::log::{self, Log};
-use crate::model::state::{Kind, Level, Open, Phase, State};
+use crate::model::state::{Kind, Level, Open, Phase, State, ToolState};
 use crate::model::{
     AgentEvent, CloseReason, Command, PermissionAnswer, Request, SessionId, SessionOption,
     SessionSummary,
@@ -282,6 +282,8 @@ enum List {
     Options(Vec<SessionOption>),
     Choices(SessionOption),
     Status(Vec<Field>),
+    /// Blocks of the transcript.
+    Blocks(Vec<usize>),
     /// The text for the editor, for those that have one.
     Help(Vec<Option<String>>),
     /// Whether to overwrite this file.
@@ -480,6 +482,7 @@ impl App {
                 }
             }
             Action::Picked(index) => self.picked(index, now)?,
+            Action::List(blocks) => self.show_blocks(blocks, now),
             Action::Choose(category) => self.option(category, None, now),
             Action::Restart => self.restart(now),
             Action::Copy(text) => self.copy(text, now)?,
@@ -682,6 +685,31 @@ impl App {
         );
     }
 
+    /// Tasks and the agents that do them, with what each one does now.
+    fn show_blocks(&mut self, blocks: Vec<usize>, now: Instant) {
+        let one = |at: &usize| {
+            let block = self.state.blocks.get(*at)?;
+            let Kind::Tool(tool) = &block.kind else {
+                return None;
+            };
+            let mut detail = match tool.state {
+                ToolState::Pending => "waits".to_string(),
+                _ => "runs".to_string(),
+            };
+            if let Some(started) = tool.started {
+                let time = now.saturating_duration_since(started);
+                detail.push_str(&format!(" since {}", duration(time, false)));
+            }
+            let last = block.text().trim_end().lines().next_back();
+            if let Some(last) = last {
+                detail.push_str(&format!(": {last}"));
+            }
+            Some((*at, item(&tool.title, &detail)))
+        };
+        let (blocks, items) = blocks.iter().filter_map(one).unzip();
+        self.show("Tasks", items, 0, List::Blocks(blocks));
+    }
+
     fn waits_for_sessions(&self) -> bool {
         self.ui.is_picking() && matches!(self.list, Some(List::NoSessions))
     }
@@ -733,6 +761,11 @@ impl App {
                 let action = field.and_then(|field| self.ui.use_field(*field, &self.state));
                 if let Some(action) = action {
                     self.act(action, now)?;
+                }
+            }
+            Some(List::Blocks(blocks)) => {
+                if let Some(block) = blocks.get(index) {
+                    self.ui.open_block(&self.state, *block);
                 }
             }
             Some(List::Help(texts)) => self.type_in = texts.into_iter().nth(index).flatten(),

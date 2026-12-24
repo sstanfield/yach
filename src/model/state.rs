@@ -318,11 +318,7 @@ impl State {
     }
 
     /// Tools that are waiting or running.
-    pub fn active_tools(&self) -> usize {
-        let active = |b: &&Block| match &b.kind {
-            Kind::Tool(tool) => matches!(tool.state, ToolState::Pending | ToolState::Running),
-            _ => false,
-        };
+    pub fn active_tools(&self) -> impl Iterator<Item = (usize, &Tool)> {
         // Only this turn can have them. A prompt can also be in the middle of it.
         let is_prompt = |b: &Block| b.kind == Kind::Prompt;
         let first = match &self.turn {
@@ -330,7 +326,22 @@ impl State {
             None => self.blocks.iter().rposition(is_prompt).unwrap_or(0),
         };
         let turn = self.blocks.get(first..).unwrap_or_default();
-        turn.iter().filter(active).count()
+        turn.iter()
+            .enumerate()
+            .filter_map(move |(at, block)| match &block.kind {
+                Kind::Tool(tool) => {
+                    let is_active = matches!(tool.state, ToolState::Pending | ToolState::Running);
+                    is_active.then_some((first + at, tool))
+                }
+                _ => None,
+            })
+    }
+
+    /// Agents that work for this one now, and their blocks.
+    pub fn helpers(&self) -> impl Iterator<Item = (usize, &Tool)> {
+        let is_one =
+            |tool: &Tool| tool.kind == Some(ToolKind::Agent) && tool.state == ToolState::Running;
+        self.active_tools().filter(move |(_, tool)| is_one(tool))
     }
 
     /// Finished and all steps of the plan.
@@ -1320,7 +1331,7 @@ mod tests {
         assert_eq!(state.blocks.len(), 2);
         assert_eq!(state.blocks[0].text(), "1\n2\n");
         assert_eq!(state.blocks[0].revision(), revision, "it only grew");
-        assert_eq!(state.active_tools(), 2);
+        assert_eq!(state.active_tools().count(), 2);
         let done = ToolPatch {
             status: Some(ToolStatus::Completed),
             content: Some(vec![ToolContent::Text("1\n2".into())]),
@@ -1463,7 +1474,7 @@ mod tests {
         assert_eq!(ids.len(), 2);
         state.steered(ids[0], Fate::Taken);
         assert_eq!(texts(&state), ["a", "", "b"]);
-        assert_eq!(state.active_tools(), 1, "the one before the prompt");
+        assert_eq!(state.active_tools().count(), 1, "the one before the prompt");
         state.steered(ids[1], Fate::Refused);
         assert_eq!(state.next_steer(), None);
         let all = [

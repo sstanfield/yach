@@ -2598,6 +2598,8 @@ fn a_helper_for_searches() {
     assert!(told(1).starts_with("Not allowed for you"));
     (2..5).for_each(|at| assert!(told(at).contains("There is no tool"), "{}", told(at)));
     // The user sees what it does, and all tokens are counted: 110 for each answer.
+    let is_agent = |event: &AgentEvent| matches!(event, AgentEvent::Tool { patch, .. } if patch.kind == Some(ToolKind::Agent));
+    assert!(events.iter().any(is_agent), "the status line counts it");
     let shown = format!("{events:?}");
     assert!(shown.contains("read a.txt\\n") && shown.contains("Helper: Find the needle."));
     let tokens = events.iter().find_map(|event| match event {

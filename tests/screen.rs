@@ -766,6 +766,44 @@ fn status_line() {
     t.wait_for("disconnected");
 }
 
+/// The numbers in the status line lead to what they count.
+#[test]
+fn agents_and_tasks() {
+    skip_without_tmux!();
+    let t = Tmux::demo((80, 24));
+    t.prompt("helpers");
+    // The helper works, the command waits for it.
+    let screen = t.wait_for("agents 2 │ tasks 2");
+    assert!(!screen.contains("read file 1\n"), "{screen}");
+    let field = |name: &str| {
+        let screen = t.screen();
+        let (y, line) = screen.lines().enumerate().last().unwrap();
+        let before = &line[..line.find(name).unwrap()];
+        (before.chars().count() + 1, y + 1)
+    };
+    // Only one of them: straight to it, with all it has done.
+    t.click(field("agents 2"));
+    t.wait_for("read file 1\n");
+    // More than one: a list.
+    t.click(field("tasks 2"));
+    let screen = t.wait_for("cargo test  waits since");
+    assert!(screen.contains("Helper: first  runs since"), "{screen}");
+    assert!(screen.contains(": read file 8"), "{screen}");
+    t.keys(&["Escape"]);
+    t.wait("the editor", |s| !s.contains("waits since"));
+    // And with the keyboard.
+    t.prompt("/status");
+    let screen = t.wait_for("1 running, 1 waiting");
+    assert!(
+        screen.contains("this one and 1 that it has started"),
+        "{screen}"
+    );
+    t.typed("tasks");
+    t.keys(&["Enter"]);
+    t.wait_for("waits since");
+    t.keys(&["C-c"]);
+}
+
 /// Not in a terminal: say what to do.
 #[test]
 fn needs_a_terminal() {

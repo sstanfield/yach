@@ -8,7 +8,7 @@ use super::line::{Color, Line, Look, Style};
 use super::numbers::{duration, percent, short};
 use super::sanitize::SafeText;
 use super::text;
-use crate::model::state::{Activity, State};
+use crate::model::state::{Activity, State, Tool, ToolState};
 
 /// A field that shows more, or changes something, when it is clicked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +17,8 @@ pub enum Field {
     Context,
     /// An option of the agent with this category.
     Setting(&'static str),
+    /// The agents that work for this one.
+    Agents,
     Tasks,
     Plan,
     Directory,
@@ -106,9 +108,10 @@ fn fields(state: &State, message: Option<&str>, numbers: bool) -> Vec<(String, O
             fields.push((format!("{name} {count}"), field));
         }
     };
-    // Agents that work for this one are not reported by any agent we know.
-    count("agents", usize::from(state.turn.is_some()), None);
-    count("tasks", state.active_tools(), Some(Field::Tasks));
+    let helpers = state.helpers().count();
+    let field = (helpers > 0).then_some(Field::Agents);
+    count("agents", usize::from(state.turn.is_some()) + helpers, field);
+    count("tasks", state.active_tools().count(), Some(Field::Tasks));
     count("queued", state.queue.len(), None);
     if let Some((done, all)) = state.plan() {
         fields.push((format!("plan {done}/{all}"), Some(Field::Plan)));
@@ -163,9 +166,17 @@ pub fn list(state: &State) -> Vec<(Field, &'static str, String)> {
         let value = state.option(category);
         list.extend(value.map(|value| (Field::Setting(category), name, value.into())));
     }
-    let tasks = state.active_tools();
+    let helpers = state.helpers().count();
+    if helpers > 0 {
+        let text = format!("this one and {helpers} that it has started");
+        list.push((Field::Agents, "Agents", text));
+    }
+    let tasks = state.active_tools().count();
     if tasks > 0 {
-        list.push((Field::Tasks, "Tasks", format!("{tasks} running")));
+        let running = |(_, tool): &(usize, &Tool)| tool.state == ToolState::Running;
+        let running = state.active_tools().filter(running).count();
+        let text = format!("{running} running, {} waiting", tasks - running);
+        list.push((Field::Tasks, "Tasks", text));
     }
     if let Some((done, all)) = state.plan() {
         let text = format!("{done} of {all} steps done");

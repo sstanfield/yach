@@ -562,8 +562,8 @@ the state directory and its path is printed. Nothing is printed if nothing was s
 | Field | Meaning | A click |
 |---|---|---|
 | state | `starting`, `no session`, `idle`, `working`, `needs approval`, `cancelling` or `disconnected`, with time spent | |
-| agents | 1 if the main turn is running, plus child sessions reported as running | |
-| tasks | tool calls that are pending or in progress, in all sessions | goes to the last one |
+| agents | 1 if the main turn is running, plus the agents that work for it | goes to that one, or lists them |
+| tasks | tool calls that are in progress or wait for their turn | goes to it, or lists them with what each one does |
 | queued | prompts that the agent has not read | |
 | plan | finished/total steps, when the agent sends a plan | goes to it |
 | ctx | how full the context is, from the agent's usage updates | shows or hides the numbers |
@@ -575,7 +575,9 @@ the state directory and its path is printed. Nothing is printed if nothing was s
 Empty fields are hidden. On narrow terminals fields are dropped from the right;
 state is never dropped, and a message is cut off instead. `/status` has them all.
 Fields that do nothing are dim. While a permission request waits only ctx can be
-clicked, so nothing comes between. `agents` counts only what the agent reports.
+clicked, so nothing comes between. An agent that works for
+another is a tool call of the kind `Agent`: the built-in one reports them, goose does not.
+One that waits for its turn is a task and not yet an agent.
 
 ### Permission requests
 

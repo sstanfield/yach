@@ -632,6 +632,13 @@ impl Transcript {
         self.end_seen
     }
 
+    /// Show all of a block.
+    pub fn unfold(&mut self, state: &State, block: usize) {
+        if self.is_folded(state, block) {
+            self.toggle(state, block);
+        }
+    }
+
     /// Fold or unfold a block. Its first line stays where it is.
     pub fn toggle(&mut self, state: &State, block: usize) {
         if state.blocks.get(block).is_none_or(|b| header(b).is_none()) {

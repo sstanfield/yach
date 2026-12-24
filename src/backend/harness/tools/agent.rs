@@ -24,7 +24,7 @@ impl Agent {
                 "required": ["task"],
                 "additionalProperties": false
             }),
-            kind: ToolKind::Search,
+            kind: ToolKind::Agent,
         })
     }
 }

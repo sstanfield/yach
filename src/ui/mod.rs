@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use sl_console::event::{Event, Key, KeyCode, KeyMod, MouseButton, MouseEvent};
 
-use crate::model::state::{Activity, Ask, Kind, Offer, State, ToolState};
+use crate::model::state::{Activity, Ask, Block, Kind, Offer, State};
 use crate::model::{PermissionAnswer, PermissionId};
 
 pub mod clipboard;
@@ -84,6 +84,8 @@ pub enum Action {
     Copy(String),
     /// Let the user change the option of the agent with this category.
     Choose(&'static str),
+    /// Let the user choose one of these blocks, to see more of it.
+    List(Vec<usize>),
     /// The terminal has the kitty keyboard protocol.
     UseKitty,
     /// Draw everything again.
@@ -267,25 +269,38 @@ impl Ui {
     /// Show more about a field of the status line, or let the user change it.
     pub fn use_field(&mut self, field: Field, state: &State) -> Option<Action> {
         self.follow(state);
-        let is_it = |kind: &Kind| match kind {
-            Kind::Tool(tool) => {
-                field == Field::Tasks
-                    && matches!(tool.state, ToolState::Pending | ToolState::Running)
-            }
-            Kind::Plan(_) => field == Field::Plan,
-            _ => false,
-        };
         match field {
             Field::Context => self.numbers = !self.numbers,
             Field::Setting(category) => return Some(Action::Choose(category)),
             Field::Directory => return Some(Action::Copy(state.cwd.display().to_string())),
-            Field::Tasks | Field::Plan => {
-                if let Some(block) = state.blocks.iter().rposition(|b| is_it(&b.kind)) {
+            Field::Plan => {
+                let is_plan = |block: &Block| matches!(block.kind, Kind::Plan(_));
+                if let Some(block) = state.blocks.iter().rposition(is_plan) {
                     self.view.reveal(state, block);
+                }
+            }
+            Field::Agents | Field::Tasks => {
+                let blocks: Vec<_> = match field {
+                    Field::Agents => state.helpers().map(|(block, _)| block).collect(),
+                    _ => state.active_tools().map(|(block, _)| block).collect(),
+                };
+                match blocks[..] {
+                    [] => {}
+                    [block] => self.open_block(state, block),
+                    _ => return Some(Action::List(blocks)),
                 }
             }
         }
         None
+    }
+
+    /// Show a block with all that is in it.
+    pub fn open_block(&mut self, state: &State, block: usize) {
+        self.follow(state);
+        if block < state.blocks.len() {
+            self.view.unfold(state, block);
+            self.view.reveal(state, block);
+        }
     }
 
     /// The question that has the panel.
