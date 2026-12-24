@@ -151,7 +151,13 @@ impl Client {
         }
     }
 
-    fn ask_once(&mut self, model: &Model, body: &[u8], cancel: &Cancel) -> Result<Reply, Failure> {
+    /// Ask, and say at once if it did not work.
+    pub fn ask_once(
+        &mut self,
+        model: &Model,
+        body: &[u8],
+        cancel: &Cancel,
+    ) -> Result<Reply, Failure> {
         if let Some(tap) = &self.common.tap {
             tap(Way::ToAgent, body);
         }

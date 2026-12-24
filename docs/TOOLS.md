@@ -133,7 +133,7 @@ answers in `auto`, and with `--print`, the model decides and says what it assume
 |---|---|
 | `task` | What to find out. The helper knows nothing else. |
 | `background` | The model goes on meanwhile |
-| `helper` | Which one, only there if the configuration has some |
+| `helper` | Which one, only there if the configuration has some. Without it the one of `helper` in the configuration, else one with the model of the session |
 
 - A helper has a context of its own and only `read`, `grep` and `find`. It asks nothing: what would
   need a yes is refused. Only its answer comes back.

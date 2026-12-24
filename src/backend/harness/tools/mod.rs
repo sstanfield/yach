@@ -456,11 +456,7 @@ pub mod tests {
     #[test]
     fn the_documentation() {
         let docs = include_str!("../../../../docs/TOOLS.md");
-        let helper = agent::Entry {
-            name: "h".into(),
-            model: "m".into(),
-            description: "d".into(),
-        };
+        let helper = agent::Entry::new("h", "m", "d");
         let tools = Tools::new(true, &[helper], &[]).all;
         let sections: Vec<_> = docs.split("\n### `").skip(1).collect();
         assert_eq!(sections.len(), tools.len());

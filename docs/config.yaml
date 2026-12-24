@@ -52,6 +52,19 @@ helpers:
   deep:
     model: cloud
     description: Questions about how the code works
+  scout:
+    model: [local, other]  # one of these for each task
+    pick: free             # the one with the least to do; or turns, or order
+    effort: low
+    description: Broad searches for names, files and uses
+# The one for a task that names none. Without this it is the main model.
+helper: scout
+
+# Another model or effort for some modes. The rest work with "model" and "effort".
+modes:
+  plan:
+    model: cloud
+    effort: high
 
 # Commands run in a sandbox: on, offline (no network), off, or a name of "sandboxes".
 # Without this it is on if the system has one.

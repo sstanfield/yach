@@ -9,7 +9,8 @@ use std::time::Duration;
 use yach::app;
 use yach::backend::acp::AcpBackend;
 use yach::backend::harness::{
-    Brought, HarnessBackend, HelperEntry, Mode, Settings, ToolEntry, mcp, model, models, sandbox,
+    Brought, HarnessBackend, HelperEntry, Mode, ModeModel, Pick, Settings, ToolEntry, mcp, model,
+    models, sandbox,
 };
 use yach::backend::{Backend, Tap, Way};
 use yach::cli::{self, Action, Agent};
@@ -17,10 +18,6 @@ use yach::config::{self, Config, Sandbox, Word};
 use yach::log::ProtocolLog;
 use yach::model::{SessionId, ToolKind};
 use yach::ui::sanitize::SafeText;
-
-/// How much a model can think if the configuration does not say it. Most servers know
-/// these, and one that does not says so.
-const EFFORTS: [&str; 5] = ["none", "low", "medium", "high", "xhigh"];
 
 /// Exit code for wrong arguments, as most programs use.
 const USAGE_ERROR: u8 = 2;
@@ -106,13 +103,16 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
     let used = config.server_of(first);
     for (name, model) in &config.models {
         let is_used = Some(name.as_str()) == used;
-        let mut helpers = config.helpers.values();
-        let helps = helpers.any(|one| config.server_of(&one.model) == Some(name));
+        let helpers = config.helpers.values().flat_map(|one| &one.models);
+        let modes = config.modes.values().filter_map(|mode| mode.model.as_ref());
+        let is_named = helpers
+            .chain(modes)
+            .any(|model| config.server_of(model) == Some(name));
         let key = match &model.key_env {
             // Only the one that is used has to be there.
             Some(variable) => match std::env::var(variable).unwrap_or_default().trim() {
                 key if !key.is_empty() => Some(key.to_string()),
-                _ if !is_used && !helps => continue,
+                _ if !is_used && !is_named => continue,
                 _ => {
                     return Err(format!(
                         "the model {name:?} needs a key, but the environment variable \
@@ -131,7 +131,7 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
         made.request = model.request.clone();
         made.efforts = match &model.efforts {
             Some(efforts) => efforts.clone(),
-            None => EFFORTS.map(config::effort).into(),
+            None => config::EFFORTS.map(config::effort).into(),
         };
         made.thoughts = model.thoughts;
         made.images = model.images;
@@ -153,7 +153,7 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
             return Err(no_model(&found.locked));
         }
         for mut model in found.models {
-            model.efforts = EFFORTS.map(config::effort).into();
+            model.efforts = config::EFFORTS.map(config::effort).into();
             models.push(model);
         }
         let servers: Vec<_> = models.iter().map(|m| m.target.authority()).collect();
@@ -203,10 +203,25 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
     settings.write.clone_from(&config.write);
     let helper = |(name, helper): (&String, &config::Helper)| HelperEntry {
         name: name.clone(),
-        model: helper.model.clone(),
+        models: helper.models.clone(),
+        pick: match helper.pick.as_deref() {
+            Some("turns") => Pick::Turns,
+            Some("order") => Pick::Order,
+            _ => Pick::Free,
+        },
+        effort: helper.effort.clone(),
         description: helper.description.clone(),
+        is_default: config.helper.as_ref() == Some(name),
     };
     settings.helpers = config.helpers.iter().map(helper).collect();
+    let mode = |(name, mode): (&String, &config::ModeModel)| {
+        let model = ModeModel {
+            model: mode.model.clone(),
+            effort: mode.effort.clone(),
+        };
+        Some((Mode::from_value(name)?, model))
+    };
+    settings.modes = config.modes.iter().filter_map(mode).collect();
     settings.auto_steps = config.auto_steps;
     let minutes = |n: u32| Duration::from_secs(60 * u64::from(n));
     settings.auto_time = config.auto_minutes.map(minutes);

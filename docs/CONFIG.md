@@ -70,7 +70,9 @@ and yach does not change it.
 | `read` | A list of directories that may be read without a question | Only what [SANDBOX.md](SANDBOX.md) lists |
 | `write` | A list of directories that may be changed as the project, besides the one yach starts in. The model gets their `AGENTS.md` and skills too. | None |
 | `tools` | Names, each with a command that the model can use as a tool, see below | None |
-| `helpers` | Names, each with a model that the main one can give tasks to, see below | One with the model of the session |
+| `helpers` | Names, each with what the main model can give tasks to, see below | One with the model of the session |
+| `helper` | The name in `helpers` that gets the tasks for which the model names none | The model of the session does them |
+| `modes` | Modes with a model or an effort of their own, see below | All work with `model` and `effort` |
 | `mcpServers` | Names, each with a program that brings tools over MCP, see below | None |
 | `trusted` | A list of directories. Projects in them may bring tools and MCP servers of their own. | None |
 | `auto` | `steps` and `minutes`, limits of a turn in the mode `auto`. In the other modes a turn ends after 100 steps, and you can say to go on. | No limits |
@@ -230,7 +232,7 @@ API was tried with that of oMLX.
 
 The model can give a search to a helper, with the tool `agent`. A helper has a context of its own,
 can only read and search, and asks nothing. Several work at the same time, and the model can go on
-meanwhile. There is always one with the model of the session. More of them can spread the work over
+meanwhile. Without `helpers` there is one with the model of the session. More of them can spread the work over
 other machines, or a mix of local and hosted models:
 
 ```yaml
@@ -245,8 +247,21 @@ helpers:
 
 | Key | Value | Without it |
 |---|---|---|
-| `model` | A name of `models`, or `NAME/MODEL` for another one of its server | It has to be there |
 | `description` | When to use it. The main model reads this to choose. | It has to be there |
+| `model` | A name of `models`, or `NAME/MODEL` for another one of its server. Or a list of them: each task gets one. | The model of the session |
+| `pick` | Which one of a list, see below | `free` |
+| `effort` | How much it thinks, one of the `efforts` of its model. In a list it counts for those that have it. | The default of the server, or that of the session if there is no `model` |
+
+**A list of models** spreads the tasks, for example over several machines:
+
+| `pick` | Each task goes to |
+|---|---|
+| `free` | the one with the least to do for its `parallel`. If that is the same for some, they take turns. |
+| `turns` | the next one of the list, strictly in turn, also if it has to wait there |
+| `order` | the first one with a free place. The others get what is too much for it, so put a paid one last. |
+
+If a server has no answer the next model goes on with the same task, and has all that was read so
+far. For a minute new tasks go to the others first. The screen shows who works: `Helper scout (rack): ...`.
 
 - **`parallel` belongs to the model**, since the server is what gets busy. It counts the helpers and
   not the main model. More of them wait for their turn.
@@ -255,72 +270,84 @@ helpers:
 - A helper reads your files, and what it reads goes to its server. Think about that before you make
   one with a hosted model.
 
-### Several models at work
-
-There are two ways to use more than one model. **You change the main model** with `/model`, or **the
-main model gives questions to helpers** with models of their own. Only the main model changes files and
-runs commands. A helper reads, searches and answers.
-
-This file is for both. Opus is there for design, and a local model for the rest:
+### Models for modes
 
 ```yaml
-model: local              # the main model at the start
+model: local
 models:
-  local:
-    url: http://127.0.0.1:8000/v1
-    model: qwen4
-    context: 65536
-    parallel: off
+  local: {url: "http://127.0.0.1:8000/v1"}
+  opus: {url: "https://api.anthropic.com/v1", key_env: ANTHROPIC_API_KEY, model: claude-opus-5-6}
+modes:
+  plan: {model: opus}
+  auto: {effort: high}
+```
+
+| Key | Value | Without it |
+|---|---|---|
+| `model` | The model in this mode, as `model` of the file | It stays |
+| `effort` | The effort in this mode | It stays |
+
+`/mode plan` takes Opus, and `/mode edit` goes back to the model and the effort from before. The conversation
+stays. `/model` works in every mode; what you take in a mode that is listed here is only until you leave it.
+
+### Several models at work
+
+There is always one main model. It changes files and runs commands. Helpers read, search and answer.
+
+| You want | Write |
+|---|---|
+| One model for design, another one to build | `modes: {plan: {model: opus}}`, see above |
+| All helpers on another model | `helper: NAME`, and that one in `helpers` |
+| Helpers spread over several servers | A list as `model` of a helper |
+| A paid model only when the local one is busy or gone | The same with `pick: order` |
+| A strong model that the main one can ask | A helper with a `description` that says when |
+| Another main model for now | `/model` |
+| Searches with less thinking, on the same server | A helper with only an `effort` |
+
+This file has most of it:
+
+```yaml
+model: desk
+models:
+  desk: {url: "http://127.0.0.1:8000/v1", model: qwen4, context: 65536, parallel: off}
+  rack: {url: "http://192.168.1.5:8080/v1", model: qwen4, context: 65536, parallel: 2}
   opus:
     url: https://api.anthropic.com/v1
     key_env: ANTHROPIC_API_KEY
     model: claude-opus-5-6
     context: 1000000
     efforts: []
+modes:
+  plan: {model: opus}
+helper: scout
 helpers:
+  scout:
+    model: [rack, desk]
+    description: Broad searches for names, files and uses
   architect:
     model: opus
     description: Design questions, and a review of a plan before the work starts
-  scout:
-    model: local
-    description: Broad searches for names, files and uses
 ```
 
-**Design with one, build with the other.** The conversation stays when the model changes:
+`/mode plan`, and talk with Opus about the design until the plan is right. Then `/mode edit` and "do it": the
+local model has the whole conversation. If that does not fit, yach makes room first, and details can get
+lost. For a large design let the plan be written into a file, and start with `/new` and that file.
 
-1. `/model opus` and `/mode plan`. Talk about the design until the plan is right.
-2. `/model local` and `/mode edit`. Say "do it". The local model has read the whole conversation.
-
-If the conversation does not fit into the smaller model, yach makes room first, and details can get
-lost. For a large design let the first model write it into a file, which needs `/mode ask` or `edit`, and
-start with `/new` and that file.
-
-**The local model as the main one, and a stronger one to ask.** It does the work and calls `architect` for
-the hard questions. The main model decides when, by the `description`. To be more certain, say it in the
-`AGENTS.md` of the project, or in `~/.agents/AGENTS.md` for all projects:
+**When to ask a helper** is the choice of the main model, by the `description`. To be more certain, say it in the
+`AGENTS.md` of the project, or in `~/.agents/AGENTS.md` for all projects. A model can still forget it:
 
 ```
 Before you change more than one file, give your plan to the helper "architect" and ask what is
 wrong with it. Write all it has to know into the task, it does not see our conversation.
 ```
 
-**A strong main model, and searches elsewhere.** Start with `model: opus`, and write into `AGENTS.md`:
-
-```
-Always name a helper when you use the tool "agent": "scout" for searches.
-```
-
 Good to know:
 
-- A call that names no helper goes to the main model. `AGENTS.md` is an instruction and no setting: a model
-  can forget it. The screen shows the name with each call, `Helper scout: ...`, and `/agents` shows its work.
 - A helper gets its task and where the project is, but not the conversation and not `AGENTS.md`.
-- `/effort` is for the main model. A named helper works with the default of its server. For another
-  effort give it an entry in `models` of its own, with `request: {reasoning_effort: high}`.
-- With several servers each has its own `parallel`, so helpers on different ones do not wait for each
-  other. Two entries with the same server share it.
-- **Not possible yet:** a helper that changes files. So a strong main model cannot give the writing of
-  code to a local one by itself. Change the main model for that, as above.
+- `/agents` shows what each one does.
+- With several servers each has its own `parallel`. Two entries with the same server share it.
+- **Not possible yet:** a helper that changes files, and a change from plan to build without `/mode`.
+  [WRITERS.md](WRITERS.md) is the plan for both.
 
 ### Efforts
 

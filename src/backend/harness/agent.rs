@@ -1,21 +1,22 @@
 //! A helper for the model: it searches with a context of its own, and only its answer comes
 //! back. What it has read does not fill the conversation.
 
-use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::Session;
 use super::client::{Client, Failure};
 use super::compact::room;
 use super::context::Context;
 use super::model::Model;
+use super::model::chat::Reply;
 use super::permission::{Decision, Rules};
 use super::session::{Call, Entry};
-use super::tools::agent::{Task, short};
+use super::tools::agent::{self as tool, Pick, Task, short};
 use super::tools::{self, Cancel, Job, Known, Output, Place, TICK, ToolError, Tools};
 use super::turn::{self, Turns};
 use crate::model::{AgentEvent, Role, Tokens, ToolContent, ToolId, ToolPatch, ToolStatus};
@@ -33,11 +34,16 @@ const LAST_STEP: &str = "[yach: this is your last step. Call no tool, answer wit
 /// The most that work or wait, so that a confused model does not start hundreds.
 const MOST: usize = 16;
 
+/// So long the others are asked first after a server had no answer.
+const AWAY: Duration = Duration::from_secs(60);
+
 /// Those of a session.
 #[derive(Default)]
 pub struct Helpers {
-    /// How many work now with each server. The others wait.
-    working: Vec<(Model, Arc<AtomicUsize>)>,
+    /// Those that some have worked with.
+    servers: Vec<(Model, Arc<Server>)>,
+    /// How many tasks each helper has had, by name.
+    turns: HashMap<String, usize>,
     /// Those in the background.
     running: Vec<Running>,
     /// Ends all of this turn.
@@ -68,65 +74,164 @@ impl Helpers {
         lines.collect::<Vec<_>>().join("\n")
     }
 
-    fn working_with(&mut self, model: &Model) -> Arc<AtomicUsize> {
-        let known = self
-            .working
-            .iter()
-            .find(|(one, _)| one.has_server_of(model));
-        if let Some((_, count)) = known {
-            return Arc::clone(count);
+    fn server_of(&mut self, model: &Model) -> Arc<Server> {
+        let mut known = self.servers.iter();
+        if let Some((_, server)) = known.find(|(one, _)| one.has_server_of(model)) {
+            return Arc::clone(server);
         }
-        let count = Arc::<AtomicUsize>::default();
-        self.working.push((model.clone(), Arc::clone(&count)));
-        count
+        let server = Arc::<Server>::default();
+        self.servers.push((model.clone(), Arc::clone(&server)));
+        server
     }
 }
 
-/// A place among those that work. It is free again however the work ends.
-struct Slot(Arc<AtomicUsize>);
+/// What helpers know of a server.
+#[derive(Default)]
+struct Server {
+    /// How many work with it now. The others wait.
+    working: AtomicUsize,
+    /// It has answered once. Then it will come back.
+    has_worked: AtomicBool,
+    /// When it had no answer.
+    failed: Mutex<Option<Instant>>,
+}
 
-impl Slot {
-    /// Wait for one. `None` if it is cancelled.
-    fn wait(working: &Arc<AtomicUsize>, most: usize, cancel: &Cancel) -> Option<Self> {
-        let one_more = |now| (now < most).then_some(now + 1);
+impl Server {
+    fn is_away(&self) -> bool {
+        let failed = *self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        failed.is_some_and(|at| at.elapsed() < AWAY)
+    }
+
+    fn set_away(&self, is_away: bool) {
+        let at = is_away.then(Instant::now);
+        *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = at;
+    }
+}
+
+/// The models that a helper can still take.
+struct Pool {
+    models: Vec<(Model, Arc<Server>)>,
+    pick: Pick,
+}
+
+impl Pool {
+    /// Wait for a place with one of them. `None` if it is cancelled.
+    fn take(&mut self, cancel: &Cancel) -> Option<(Model, Slot)> {
         while !cancel.is_cancelled() {
-            let taken = working.try_update(Ordering::Relaxed, Ordering::Relaxed, one_more);
-            if taken.is_ok() {
-                return Some(Self(Arc::clone(working)));
+            for at in self.order() {
+                let (model, server) = &self.models[at];
+                if let Some(slot) = Slot::take(server, model.parallel) {
+                    let (model, _) = self.models.remove(at);
+                    return Some((model, slot));
+                }
             }
             thread::sleep(TICK);
         }
         None
     }
+
+    /// Whom to try now, the best one first.
+    fn order(&self) -> Vec<usize> {
+        let all = 0..self.models.len();
+        let is_here = |at: &usize| !self.models[*at].1.is_away();
+        let mut order: Vec<usize> = all.clone().filter(is_here).collect();
+        if order.is_empty() {
+            order = all.collect();
+        }
+        match self.pick {
+            Pick::Order => {}
+            Pick::Turns => order.truncate(1),
+            Pick::Free => {
+                // Parts of what each one can do, without fractions.
+                let load = |at: usize| {
+                    let (model, server) = &self.models[at];
+                    let working = server.working.load(Ordering::Relaxed);
+                    working * 1000 / model.parallel.max(1)
+                };
+                order.sort_by_cached_key(|at| load(*at));
+            }
+        }
+        order
+    }
+}
+
+/// A place among those that work with a server. It is free again however the work ends.
+struct Slot(Arc<Server>);
+
+impl Slot {
+    fn take(server: &Arc<Server>, most: usize) -> Option<Self> {
+        let one_more = |now| (now < most).then_some(now + 1);
+        let working = &server.working;
+        let taken = working.try_update(Ordering::Relaxed, Ordering::Relaxed, one_more);
+        taken.is_ok().then(|| Self(Arc::clone(server)))
+    }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.working.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-/// Whether the model can go on while a helper works. Not if both need a server that does
-/// one thing at a time.
-pub fn is_apart(own: &Model, model: &Model) -> bool {
-    own.parallel > 1 || !own.has_server_of(model)
+/// Those that can start while the model goes on, or waits for them all together. One that needs
+/// the server of the model, and that does one thing at a time, has to be waited for alone.
+pub fn that_can_start(own: &Model, mut models: Vec<Model>, is_background: bool) -> Vec<Model> {
+    if is_background || models.len() == 1 {
+        models.retain(|model| own.parallel > 1 || !own.has_server_of(model));
+    }
+    models
 }
 
 impl Turns {
-    /// The model for a task.
-    pub fn helper_model(
+    /// The task, if a call has one that a helper can start with.
+    pub fn task_of(&self, known: &Result<Known, ToolError>) -> Option<Task> {
+        let mut task = tool::of(known)?;
+        if task.helper.is_none() {
+            let default = self.common.helpers.iter().find(|one| one.is_default);
+            task.helper = default.map(|one| one.name.clone());
+        }
+        Some(task)
+    }
+
+    /// The models for a task, at least one.
+    pub fn helper_models(
         &self,
         task: &Task,
         model: &Model,
         cancel: &Cancel,
-    ) -> Result<Model, ToolError> {
+    ) -> Result<Vec<Model>, ToolError> {
         let Some(name) = &task.helper else {
-            return Ok(model.clone());
+            return Ok(vec![model.clone()]);
         };
         let entry = self.common.helpers.iter().find(|one| one.name == *name);
-        let index = entry.and_then(|one| self.common.models.find(&one.model));
-        let index = index.ok_or_else(|| no_answer(&format!("there is no {name:?}")))?;
-        self.ready(index, cancel).map_err(why)
+        let entry = entry.ok_or_else(|| no_answer(&format!("there is no {name:?}")))?;
+        let effort = entry.effort.as_deref();
+        if entry.models.is_empty() {
+            let Some(effort) = effort else {
+                return Ok(vec![model.clone()]);
+            };
+            // Without the effort of the user in it.
+            let own = self.session.settings().model;
+            let own = self.ready(own, cancel).map_err(why)?;
+            return Ok(vec![own.with_effort(Some(effort))]);
+        }
+        let mut models = Vec::new();
+        let mut failed = no_answer("it has no model");
+        for name in &entry.models {
+            let Some(index) = self.common.models.find(name) else {
+                failed = no_answer(&format!("there is no model {name:?}"));
+                continue;
+            };
+            match self.ready(index, cancel) {
+                Ok(model) => models.push(model.with_effort(effort)),
+                Err(Failure::Cancelled) => return Err(why(Failure::Cancelled)),
+                Err(failure) => failed = why(failure),
+            }
+        }
+        match models.is_empty() {
+            true => Err(failed),
+            false => Ok(models),
+        }
     }
 
     /// Start one. If the model does not want to wait there is no answer here, it comes later.
@@ -135,7 +240,7 @@ impl Turns {
         tool: &ToolId,
         call: &str,
         task: Task,
-        (own, model): (Model, &Model),
+        (models, model): (Vec<Model>, &Model),
         cancel: &Cancel,
     ) -> Result<Option<Receiver<Answer>>, ToolError> {
         if cancel.is_cancelled() {
@@ -147,16 +252,39 @@ impl Turns {
         }
         // The answer has to fit for the one who asked.
         let most = room(model).result();
-        let is_known = own.has_server_of(model) && self.client.has_worked;
-        let (working, at_once) = (self.helpers.working_with(&own), own.parallel);
+        let own = self.helpers.server_of(model);
+        own.has_worked
+            .fetch_or(self.client.has_worked, Ordering::Relaxed);
+        let name = task.helper.clone();
+        let entry = self
+            .common
+            .helpers
+            .iter()
+            .find(|one| Some(&one.name) == name.as_ref());
+        let pick = entry.map(|one| one.pick).unwrap_or_default();
+        let servers = models.into_iter().map(|model| {
+            let server = self.helpers.server_of(&model);
+            (model, server)
+        });
+        let mut models: Vec<_> = servers.collect();
+        if pick != Pick::Order {
+            let turns = self.helpers.turns.entry(name.clone().unwrap_or_default());
+            let turn = turns.or_default();
+            let first = *turn % models.len().max(1);
+            models.rotate_left(first);
+            *turn += 1;
+        }
+        let has_choice = models.len() > 1;
         let whole = self.helpers.cancel.get_or_insert_with(|| cancel.part());
         let helper = Helper {
-            client: self.client.apart(tool.clone(), is_known),
+            client: self.client.apart(tool.clone(), false),
             place: self.place.apart(),
             tools: self.tools.only(&TOOLS),
             rules: self.rules.clone(),
             session: Arc::clone(&self.session),
-            model: own,
+            name,
+            has_choice,
+            pool: Pool { models, pick },
             until: self.until,
             cancel: whole.clone(),
             tokens: Tokens::default(),
@@ -164,7 +292,7 @@ impl Turns {
         let (sender, answer) = mpsc::channel();
         let (id, text) = (tool.clone(), task.text.clone());
         thread::spawn(move || {
-            let _ = sender.send(helper.work(&id, &text, &working, at_once, most));
+            let _ = sender.send(helper.work(&id, &text, most));
         });
         if !task.is_background {
             return Ok(Some(answer));
@@ -274,28 +402,19 @@ struct Helper {
     /// What the user had allowed when it started.
     rules: Rules,
     session: Arc<Session>,
-    model: Model,
+    name: Option<String>,
+    /// It has more than one model.
+    has_choice: bool,
+    /// The models that it has not taken yet.
+    pool: Pool,
     until: Option<Instant>,
     cancel: Cancel,
     tokens: Tokens,
 }
 
 impl Helper {
-    fn work(
-        mut self,
-        id: &ToolId,
-        task: &str,
-        working: &Arc<AtomicUsize>,
-        at_once: usize,
-        most: usize,
-    ) -> Answer {
-        let result = match Slot::wait(working, at_once, &self.cancel) {
-            None => Err(ToolError(STOPPED.into())),
-            Some(_slot) => {
-                self.client.tool_event(id, with_status(ToolStatus::Running));
-                self.search(id, task)
-            }
-        };
+    fn work(mut self, id: &ToolId, task: &str, most: usize) -> Answer {
+        let result = self.search(id, task);
         let (failed, mut text) = match result {
             Ok(text) => (false, text),
             Err(ToolError(text)) => {
@@ -313,9 +432,42 @@ impl Helper {
         }
     }
 
+    /// Wait for a place with one of the models that are left, and take it.
+    fn next_model(&mut self, id: &ToolId, task: &str) -> Result<(Model, Slot), ToolError> {
+        let taken = self.pool.take(&self.cancel);
+        let (model, slot) = taken.ok_or_else(|| ToolError(STOPPED.into()))?;
+        let title = |model| tool::title(self.name.as_deref(), Some(model), task);
+        self.client.tool_event(
+            id,
+            ToolPatch {
+                title: self.has_choice.then(|| title(&model.name)),
+                ..with_status(ToolStatus::Running)
+            },
+        );
+        self.client.has_worked = slot.0.has_worked.load(Ordering::Relaxed);
+        Ok((model, slot))
+    }
+
+    /// The next answer. As long as there are others a server is asked only once.
+    fn ask(&mut self, model: &Model, slot: &Slot, body: &[u8]) -> Result<Reply, Failure> {
+        let reply = match self.pool.models.is_empty() {
+            true => self.client.ask(model, body, &self.cancel),
+            false => self.client.ask_once(model, body, &self.cancel),
+        };
+        match &reply {
+            Ok(_) => {
+                self.client.has_worked = true;
+                slot.0.has_worked.store(true, Ordering::Relaxed);
+                slot.0.set_away(false);
+            }
+            Err(Failure::Later(..) | Failure::Final(_)) => slot.0.set_away(true),
+            Err(Failure::Cancelled | Failure::TooLong(_)) => {}
+        }
+        reply
+    }
+
     fn search(&mut self, id: &ToolId, task: &str) -> Result<String, ToolError> {
-        let model = self.model.clone();
-        let model = &model;
+        let (mut model, mut slot) = self.next_model(id, task)?;
         let mut system = format!(
             "{INSTRUCTIONS}\nThe project is in {}.\n",
             self.place.cwd.display()
@@ -334,7 +486,7 @@ impl Helper {
             if step == MAX_STEPS {
                 context.add(&Entry::Note(LAST_STEP.into()), true);
             }
-            let room = room(model);
+            let room = room(&model);
             if context.is_full(room) {
                 let keep = context.clear_some(room);
                 let keep = keep.unwrap_or_else(|| context.clear_read());
@@ -345,8 +497,20 @@ impl Helper {
                     return Err(no_answer("its context is full. Give it a smaller task"));
                 }
             }
-            let body = context.request(model);
-            let reply = self.client.ask(model, &body, &self.cancel).map_err(why)?;
+            let body = context.request(&model);
+            let reply = match self.ask(&model, &slot, &body) {
+                Err(Failure::Later(why, _) | Failure::Final(why))
+                    if !self.pool.models.is_empty() =>
+                {
+                    let text = format!("{why}. Another model goes on");
+                    self.client.apart_event(AgentEvent::Warning(text));
+                    // The place is for others while this one waits.
+                    drop(slot);
+                    (model, slot) = self.next_model(id, task)?;
+                    continue;
+                }
+                reply => reply.map_err(why)?,
+            };
             if let Some(count) = reply.count {
                 self.tokens.total += count.read + count.written;
                 self.tokens.written += count.written;
@@ -383,7 +547,7 @@ impl Helper {
                 ));
             }
             let list = calls.iter().map(|(call, _)| call.clone()).collect();
-            context.add(&turn::entry(&reply, list, model), model.thoughts);
+            context.add(&turn::entry(&reply, list, &model), model.thoughts);
             let mut used = 0;
             for (call, known) in calls {
                 let most = room.next_result(used);
@@ -456,5 +620,50 @@ impl Helper {
             live: &|_| {},
         };
         tool.run(&args, &intent, &job)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn who_is_next() {
+        let entry = |url: &str, parallel| {
+            let mut model = Model::new("m", url, "x", None).unwrap();
+            model.parallel = parallel;
+            (model, Arc::<Server>::default())
+        };
+        let models = vec![
+            entry("http://a", 1),
+            entry("http://b", 4),
+            entry("http://c", 2),
+        ];
+        let mut pool = Pool {
+            models,
+            pick: Pick::Free,
+        };
+        let work = |pool: &Pool, now: [usize; 3]| {
+            for ((_, server), now) in pool.models.iter().zip(now) {
+                server.working.store(now, Ordering::Relaxed);
+            }
+        };
+        assert_eq!(pool.order(), [0, 1, 2]);
+        work(&pool, [1, 2, 0]);
+        assert_eq!(pool.order(), [2, 1, 0]);
+        pool.pick = Pick::Order;
+        assert_eq!(pool.order(), [0, 1, 2]);
+        // It waits for this one, though others are free.
+        pool.pick = Pick::Turns;
+        assert_eq!(pool.order(), [0]);
+        pool.models[0].1.set_away(true);
+        assert_eq!(pool.order(), [1]);
+        // If all are away there is nothing better.
+        pool.models[1].1.set_away(true);
+        pool.models[2].1.set_away(true);
+        assert_eq!(pool.order(), [0]);
+        let cancel = Cancel::default();
+        cancel.cancel();
+        assert!(pool.take(&cancel).is_none());
     }
 }

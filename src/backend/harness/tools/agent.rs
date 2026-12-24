@@ -12,16 +12,52 @@ pub const NAME: &str = "agent";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
-    /// The name of the model.
-    pub model: String,
+    /// The names of its models. Without any it has that of the session.
+    pub models: Vec<String>,
+    pub pick: Pick,
+    /// Used if the model has it.
+    pub effort: Option<String>,
     /// What it is good for, so that the model can choose.
     pub description: String,
+    /// It gets the tasks that name nobody.
+    pub is_default: bool,
 }
 
-pub struct Agent(Spec);
+/// How a helper takes one of its models.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Pick {
+    /// The one that has the least to do, and each in its turn if that is the same.
+    #[default]
+    Free,
+    /// Each in its turn, also if another one is free.
+    Turns,
+    /// The first one with a free place.
+    Order,
+}
+
+impl Entry {
+    pub fn new(name: &str, model: &str, description: &str) -> Self {
+        Self {
+            name: name.into(),
+            models: vec![model.into()],
+            pick: Pick::default(),
+            effort: None,
+            description: description.into(),
+            is_default: false,
+        }
+    }
+}
+
+pub struct Agent {
+    spec: Spec,
+    /// The helper for a task that names nobody.
+    default: Option<String>,
+}
 
 impl Agent {
     pub fn new(helpers: &[Entry]) -> Self {
+        let default = helpers.iter().find(|one| one.is_default);
+        let default = default.map(|one| one.name.clone());
         let about = "Go on meanwhile, its answer comes by itself";
         let mut fields = json!({"task": {"type": "string"},
                                 "background": {"type": "boolean", "description": about}});
@@ -31,10 +67,11 @@ impl Agent {
                 .iter()
                 .map(|one| format!("{}: {}", one.name, one.description));
             let about = about.collect::<Vec<_>>().join("; ");
-            let about = format!("Who does it. {about}. Without it one like you");
+            let other = default.as_deref().unwrap_or("one like you");
+            let about = format!("Who does it. {about}. Without it {other}");
             fields["helper"] = json!({"type": "string", "enum": names, "description": about});
         }
-        Self(Spec {
+        let spec = Spec {
             name: NAME.into(),
             description: "Let a helper search the project and answer a question. Only its answer \
                           comes back: for broad searches whose details you do not need. It can \
@@ -47,7 +84,8 @@ impl Agent {
                 "additionalProperties": false
             }),
             kind: ToolKind::Agent,
-        })
+        };
+        Self { spec, default }
     }
 }
 
@@ -57,10 +95,18 @@ pub const STARTED: &str = "The helper has started. Its answer comes by itself: g
                            you get it then.";
 pub const GONE: &str = "It has no answer: yach was started again before it was done.";
 
+/// What the user sees of a task. The model only if it is one of several.
+pub fn title(helper: Option<&str>, model: Option<&str>, task: &str) -> String {
+    let name = helper.map(|name| format!(" {name}")).unwrap_or_default();
+    let model = model.map(|name| format!(" ({name})")).unwrap_or_default();
+    let line = task.lines().next().unwrap_or_default();
+    format!("Helper{name}{model}: {line}")
+}
+
 /// What a helper has to do.
 pub struct Task {
     pub text: String,
-    /// `None` for one with the model of the session.
+    /// `None` if the call does not say it.
     pub helper: Option<String>,
     pub is_background: bool,
 }
@@ -100,23 +146,20 @@ pub fn task(args: &Value) -> &str {
 
 impl Tool for Agent {
     fn spec(&self) -> &Spec {
-        &self.0
+        &self.spec
     }
 
     fn view(&self, args: &Value, _: &Place) -> Intent {
         let task = task(args);
-        let line = task.lines().next().unwrap_or_default();
         let mut input = vec![("task".into(), task.into())];
-        let name = helper(args)
-            .map(|name| format!(" {name}"))
-            .unwrap_or_default();
-        if let Some(name) = helper(args) {
+        let name = helper(args).or(self.default.as_deref());
+        if let Some(name) = name {
             input.push(("helper".into(), name.into()));
         }
         Intent {
             input,
             // It only does what needs no question.
-            ..Intent::new(format!("Helper{name}: {line}"), Need::Nothing)
+            ..Intent::new(title(name, None, task), Need::Nothing)
         }
     }
 

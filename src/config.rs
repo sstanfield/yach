@@ -25,6 +25,13 @@ pub const DEFAULT_EFFORT: &str = "default";
 /// The modes of the agent that is built in.
 pub const MODES: [&str; 4] = ["plan", "ask", "edit", "auto"];
 
+/// How much a model can think if the configuration does not say it. Most servers know
+/// these, and one that does not says so.
+pub const EFFORTS: [&str; 5] = ["none", "low", "medium", "high", "xhigh"];
+
+/// How a helper takes one of its models.
+pub const PICKS: [&str; 3] = ["free", "turns", "order"];
+
 /// The files that can be the configuration. Only one of them may be there.
 const FILES: [&str; 3] = ["config.yaml", "config.yml", "config.json"];
 
@@ -67,11 +74,21 @@ pub struct Model {
 }
 
 /// A helper of the agent that is built in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Helper {
-    /// As `model` of the file.
-    pub model: String,
+    /// Each as `model` of the file. Without any it has the main model.
+    pub models: Vec<String>,
+    /// How one of several is taken, one of [`PICKS`].
+    pub pick: Option<String>,
+    pub effort: Option<String>,
     pub description: String,
+}
+
+/// What a mode of the agent that is built in works with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModeModel {
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 /// A part of a command: a word, or some that are there once for each directory of a kind.
@@ -157,6 +174,10 @@ pub struct Config {
     /// of the server of that name.
     pub model: Option<String>,
     pub helpers: BTreeMap<String, Helper>,
+    /// The helper for a task that names none.
+    pub helper: Option<String>,
+    /// Modes with a model or an effort of their own.
+    pub modes: BTreeMap<String, ModeModel>,
     /// What a session of the agent that is built in starts with.
     pub mode: Option<String>,
     pub effort: Option<String>,
@@ -192,6 +213,8 @@ impl Default for Config {
             models: BTreeMap::new(),
             model: None,
             helpers: BTreeMap::new(),
+            helper: None,
+            modes: BTreeMap::new(),
             mode: None,
             effort: None,
             sandbox: None,
@@ -275,6 +298,11 @@ impl Config {
                     }
                 }
                 "helpers" => config.helpers = parse_helpers(key, value)?,
+                "helper" => {
+                    let name = value.text().ok_or_else(|| wrong("a name of \"helpers\""))?;
+                    config.helper = Some(name.into());
+                }
+                "modes" => config.modes = parse_modes(key, value)?,
                 "models" => {
                     let models = value.map();
                     for (name, model) in
@@ -376,13 +404,20 @@ impl Config {
             return Err(error(line_of("agent"), message));
         }
         for (name, helper) in &config.helpers {
-            if config.server_of(&helper.model).is_none() {
-                let model = &helper.model;
-                let text = format!(
-                    "the helper {name:?} needs the model {model:?}, it is not in \"models\""
-                );
-                return Err(error(line_of("helpers"), text));
-            }
+            let (models, effort) = (&helper.models, helper.effort.as_deref());
+            let checked = config.check_models(&format!("the helper {name:?}"), models, effort);
+            checked.map_err(|text| error(line_of("helpers"), text))?;
+        }
+        for (name, mode) in &config.modes {
+            let (models, effort) = (mode.model.as_slice(), mode.effort.as_deref());
+            let checked = config.check_models(&format!("the mode {name:?}"), models, effort);
+            checked.map_err(|text| error(line_of("modes"), text))?;
+        }
+        if let Some(name) = &config.helper
+            && !config.helpers.contains_key(name)
+        {
+            let text = format!("there is no helper {name:?} in \"helpers\"");
+            return Err(error(line_of("helper"), text));
         }
         if let Some(Sandbox::Own(name)) = &config.sandbox
             && !config.sandboxes.contains_key(name)
@@ -414,6 +449,33 @@ impl Config {
         names.max_by_key(|name| name.len()).map(String::as_str)
     }
 
+    /// Whether these can be used by `who`, and at least one of them has the effort.
+    fn check_models(
+        &self,
+        who: &str,
+        models: &[String],
+        effort: Option<&str>,
+    ) -> Result<(), String> {
+        let entry = |model: &String| {
+            let entry = self.server_of(model).and_then(|name| self.models.get(name));
+            entry.ok_or_else(|| format!("{who} needs the model {model:?}, it is not in \"models\""))
+        };
+        let entries = models.iter().map(entry).collect::<Result<Vec<_>, _>>()?;
+        let Some(effort) = effort.filter(|effort| *effort != DEFAULT_EFFORT) else {
+            return Ok(());
+        };
+        let has_it = |model: &&Model| match &model.efforts {
+            Some(efforts) => efforts.iter().any(|(name, _)| name == effort),
+            None => EFFORTS.contains(&effort),
+        };
+        match entries.is_empty() || entries.iter().any(has_it) {
+            true => Ok(()),
+            false => Err(format!(
+                "{who} has the effort {effort:?}, but its model does not"
+            )),
+        }
+    }
+
     /// The command of an agent. The error says which ones there are.
     pub fn command(&self, name: &str) -> Result<&[String], String> {
         let command = self.agents.get(name).map(Vec::as_slice);
@@ -426,19 +488,23 @@ impl Config {
 }
 
 /// All keys of the file, and those of a model.
-const HELPER_KEYS: [&str; 2] = ["description", "model"];
+const HELPER_KEYS: [&str; 4] = ["description", "effort", "model", "pick"];
 
-const KEYS: [&str; 18] = [
+const MODE_KEYS: [&str; 2] = ["effort", "model"];
+
+const KEYS: [&str; 20] = [
     "agent",
     "agents",
     "auto",
     "editor",
     "effort",
+    "helper",
     "helpers",
     "mcpServers",
     "mode",
     "model",
     "models",
+    "modes",
     "read",
     "sandbox",
     "sandboxes",
@@ -553,26 +619,56 @@ fn parse_helpers(key: &Key, value: &Node) -> Result<BTreeMap<String, Helper>, Co
     let mut helpers = BTreeMap::new();
     let all = value.map();
     for (name, value) in all.ok_or_else(|| wrong(key, "names of helpers and what they are"))? {
-        let mut helper = Helper {
-            model: String::new(),
-            description: String::new(),
-        };
-        let what = "must have a \"model\" and a \"description\", which says when to use it";
+        let mut helper = Helper::default();
+        let what = "must have a \"description\", which says when to use it";
         let less = || error(name.line, format!("{:?} {what}", name.name));
         for (key, value) in value.map().ok_or_else(less)? {
-            let field = match key.name.as_str() {
-                "model" => &mut helper.model,
-                "description" => &mut helper.description,
+            let text = |what| value.text().ok_or_else(|| wrong(key, what));
+            match key.name.as_str() {
+                "model" => {
+                    let one = || value.text().map(|name| vec![name.to_string()]);
+                    let models = one().or_else(|| words_of(value));
+                    let models = models.filter(|models| !models.is_empty());
+                    let what = "the name of a model, or a list of them";
+                    helper.models = models.ok_or_else(|| wrong(key, what))?;
+                }
+                "pick" => {
+                    let pick = value.text().filter(|pick| PICKS.contains(pick));
+                    let pick = pick.ok_or_else(|| wrong(key, "free, turns or order"))?;
+                    helper.pick = Some(pick.into());
+                }
+                "effort" => helper.effort = Some(text("the name of an effort")?.into()),
+                "description" => helper.description = text("a text")?.into(),
                 _ => return Err(unknown(key, &HELPER_KEYS)),
-            };
-            *field = value.text().ok_or_else(|| wrong(key, "a text"))?.into();
+            }
         }
-        if helper.model.is_empty() || helper.description.is_empty() {
+        if helper.description.is_empty() {
             return Err(less());
         }
         helpers.insert(name.name.clone(), helper);
     }
     Ok(helpers)
+}
+
+fn parse_modes(key: &Key, value: &Node) -> Result<BTreeMap<String, ModeModel>, ConfigError> {
+    let mut modes = BTreeMap::new();
+    let what = "modes, each with a \"model\", an \"effort\" or both";
+    for (name, value) in value.map().ok_or_else(|| wrong(key, what))? {
+        if !MODES.contains(&name.name.as_str()) {
+            return Err(unknown(name, &MODES));
+        }
+        let mut mode = ModeModel::default();
+        for (key, value) in value.map().ok_or_else(|| wrong(name, what))? {
+            let (field, what) = match key.name.as_str() {
+                "model" => (&mut mode.model, "the name of a model"),
+                "effort" => (&mut mode.effort, "the name of an effort"),
+                _ => return Err(unknown(key, &MODE_KEYS)),
+            };
+            *field = Some(value.text().ok_or_else(|| wrong(key, what))?.into());
+        }
+        modes.insert(name.name.clone(), mode);
+    }
+    Ok(modes)
 }
 
 fn parse_tools(key: &Key, value: &Node) -> Result<BTreeMap<String, Tool>, ConfigError> {
@@ -1121,6 +1217,7 @@ write: [/a]
             .iter()
             .chain(&MODEL_KEYS)
             .chain(&HELPER_KEYS)
+            .chain(&MODE_KEYS)
             .chain(&TOOL_KEYS)
             .chain(&SERVER_KEYS)
         {
@@ -1298,14 +1395,22 @@ write: [/a]
         let config = parse("model: a/b, description: for names", ", parallel: 2").unwrap();
         let quick = &config.helpers["quick"];
         assert_eq!(
-            (quick.model.as_str(), quick.description.as_str()),
-            ("a/b", "for names")
+            (quick.models.as_slice(), quick.description.as_str()),
+            (["a/b".to_string()].as_slice(), "for names")
         );
         assert_eq!(config.models["a"].parallel, Some(2));
         let one = parse("model: a, description: d", ", parallel: off").unwrap();
         assert_eq!(one.models["a"].parallel, Some(1));
         for (helper, more, part) in [
-            ("model: a", "", "must have a \"model\" and"),
+            ("model: a", "", "must have a \"description\""),
+            ("model: [], description: d", "", "or a list of them"),
+            ("model: [a, b], description: d", "", "needs the model \"b\""),
+            ("pick: best, description: d", "", "free, turns or order"),
+            (
+                "model: a, effort: x, description: d",
+                "",
+                "its model does not",
+            ),
             ("model: b, description: d", "", "needs the model \"b\""),
             ("model: a, description: d, x: 1", "", "\"x\" is not known"),
             ("model: a, description: d", ", parallel: 0", "from 1 to 16"),
@@ -1313,6 +1418,43 @@ write: [/a]
         ] {
             let error = parse(helper, more).unwrap_err();
             assert!(error.message.contains(part), "{error}");
+        }
+    }
+
+    #[test]
+    fn which_model_does_what() {
+        let models = "models:\n  a: {url: x, efforts: [deep]}\n  b: {url: y}\n";
+        let parse = |text: &str| Config::parse(&format!("{models}{text}"));
+        let config = parse(
+            "helper: h\nhelpers:\n  h: {model: [a, b/c], pick: turns, effort: deep, \
+             description: d}\n  own: {effort: low, description: d}\n\
+             modes:\n  plan: {model: a, effort: deep}\n  auto: {effort: low}\n",
+        );
+        let config = config.unwrap();
+        assert_eq!(config.helper.as_deref(), Some("h"));
+        let helper = &config.helpers["h"];
+        assert_eq!(helper.models, ["a", "b/c"]);
+        assert_eq!(helper.pick.as_deref(), Some("turns"));
+        assert!(config.helpers["own"].models.is_empty());
+        assert_eq!(config.modes["plan"].model.as_deref(), Some("a"));
+        assert_eq!(config.modes["auto"].effort.as_deref(), Some("low"));
+        for (text, part) in [
+            ("helper: h", "no helper \"h\""),
+            ("modes: {night: {model: a}}", "\"night\" is not known"),
+            ("modes: {plan: a}", "a \"model\", an \"effort\" or both"),
+            (
+                "modes: {plan: {model: c}}",
+                "the mode \"plan\" needs the model \"c\"",
+            ),
+            (
+                "modes: {plan: {model: a, effort: low}}",
+                "its model does not",
+            ),
+            ("modes: {plan: {pick: a}}", "\"pick\" is not known"),
+        ] {
+            let error = parse(text).unwrap_err();
+            assert!(error.message.contains(part), "{text}: {error}");
+            assert_eq!(error.line, 4, "{text}");
         }
     }
 

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::agent::{Helpers, TOOLS, is_apart};
+use super::agent::{Helpers, TOOLS, that_can_start};
 use super::client::{Client, Failure};
 use super::compact::{self, Reason};
 use super::context::{self, Context, LOST};
@@ -1316,15 +1316,16 @@ impl Turns {
         let room = compact::room(model);
         let mut used = 0;
         for (call, id, known) in calls {
-            let Some(task) = agent::of(&known) else {
+            let Some(task) = self.task_of(&known) else {
                 others.push((call, id, known));
                 continue;
             };
-            let started = self.helper_model(&task, model, cancel).and_then(|own| {
-                if !is_apart(&own, model) {
+            let started = self.helper_models(&task, model, cancel).and_then(|all| {
+                let all = that_can_start(model, all, task.is_background);
+                if all.is_empty() {
                     return Ok(None);
                 }
-                let answer = self.start_helper(&id, &call.id, task, (own, model), cancel)?;
+                let answer = self.start_helper(&id, &call.id, task, (all, model), cancel)?;
                 Ok(Some(answer))
             });
             match started {
@@ -1525,12 +1526,12 @@ impl Turns {
         );
         if tool.spec().name == agent::NAME {
             let known = Ok((tool, args));
-            let task = agent::of(&known).map(|task| agent::Task {
+            let task = self.task_of(&known).map(|task| agent::Task {
                 is_background: false,
                 ..task
             });
             let task = task.ok_or_else(|| ToolError("The task is empty.".into()))?;
-            let own = self.helper_model(&task, model, cancel)?;
+            let own = self.helper_models(&task, model, cancel)?;
             let Some(answer) = self.start_helper(id, "", task, (own, model), cancel)? else {
                 return Err(ToolError("There is no helper.".into()));
             };

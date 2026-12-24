@@ -265,8 +265,12 @@ All of it is built. This was the order, by what they give for the work, by my ju
 
 - It gets the task, short instructions of its own and where the projects are. Not the conversation,
   and not `AGENTS.md`.
-- **Which model:** that of the session, or a helper of the configuration with one of its own. The
-  main model chooses by name and description.
+- **Which model:** the main model chooses a helper of the configuration by name and description. Without a
+  name it is the one of `helper` in the configuration, else the model of the session.
+- **A helper can have several models.** It takes one when it has a place there, not before, so the choice is
+  between servers that are free now (`pick`). If that one has no answer the next one goes on with the same
+  context. While there are others a server is asked once and not again and again, and for a minute it is
+  the last choice.
 - It has `read`, `grep` and `find`, and no `agent`. **It never asks**: what would need a question is
   refused, and it says in its answer what is missing. So the tool needs no permission. What the user
   has allowed by the time it starts counts for it.
@@ -789,6 +793,7 @@ step 7. An ACP agent as a helper was in this plan and is out: it has tools of it
 read" cannot be promised, and nothing needs it. Open:
 
 - **Helpers that change files.** Two at once in one directory get in each other's way. Each one needs a git worktree, or only one may write.
+  [WRITERS.md](WRITERS.md) is a proposal for this, and for a plan of one model that another one builds.
 - **`/project switch` and `back`**, from step 3: SANDBOX.md, section 3.
 
 ### Requirements

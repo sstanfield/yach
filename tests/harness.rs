@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use yach::backend::BackendError;
 use yach::backend::harness::model::Model;
 use yach::backend::harness::sandbox::{Setting, Word};
-use yach::backend::harness::{HarnessBackend, HelperEntry, Mode, Settings};
+use yach::backend::harness::{HarnessBackend, HelperEntry, Mode, ModeModel, Pick, Settings};
 use yach::model::state::{Kind, State, ToolState};
 use yach::model::*;
 
@@ -1629,11 +1629,9 @@ fn a_server_that_says_the_key() {
         settings.patience = Duration::ZERO;
         let other = Model::new("other", &url, "x", Some(KEY.into())).unwrap();
         settings.models.push(other);
-        settings.helpers.push(HelperEntry {
-            name: "deep".into(),
-            model: "other".into(),
-            description: "d".into(),
-        });
+        settings
+            .helpers
+            .push(HelperEntry::new("deep", "other", "d"));
         let logged = Arc::new(Mutex::new(String::new()));
         let log = Arc::clone(&logged);
         settings.tap = Some(Arc::new(move |_, bytes| {
@@ -3328,11 +3326,9 @@ fn helpers_with_other_models() {
         (model.name, model.server) = (format!("m-{name}"), format!("m-{name}"));
         (model.id, model.parallel) = (format!("id-{name}"), 1);
         settings.models.push(model);
-        settings.helpers.push(HelperEntry {
-            name: name.into(),
-            model: format!("m-{name}"),
-            description: format!("for {name} things"),
-        });
+        let about = format!("for {name} things");
+        let helper = HelperEntry::new(name, &format!("m-{name}"), &about);
+        settings.helpers.push(helper);
     }
     let mut agent = project.agent(settings);
     let (events, _) = work(&mut agent, "yes");
@@ -4887,4 +4883,162 @@ fn the_other_api_of_openai() {
         assert_eq!(bodies[at]["instructions"], bodies[0]["instructions"]);
         assert_eq!(bodies[at]["tools"], bodies[0]["tools"]);
     }
+}
+
+/// A model of this server with a name of its own.
+fn named(server: &ModelServer, name: &str) -> Model {
+    let mut model = server.settings().models.remove(0);
+    (model.name, model.server, model.id) = (name.into(), name.into(), format!("id-{name}"));
+    model.parallel = 1;
+    model
+}
+
+/// Two servers for the helper that gets the tasks that name nobody.
+fn with_pool(main: &ModelServer, pool: [&ModelServer; 2], pick: Pick) -> Settings {
+    let mut settings = main.settings();
+    let mut helper = HelperEntry::new("scout", "a", "for searches");
+    helper.models = vec!["a".into(), "b".into()];
+    (helper.pick, helper.is_default) = (pick, true);
+    helper.effort = Some("deep".into());
+    settings.helpers.push(helper);
+    for (server, name) in pool.into_iter().zip(["a", "b"]) {
+        let mut model = named(server, name);
+        let fields = json!({"think": name}).as_object().unwrap().clone();
+        model.efforts = vec![("deep".into(), fields)];
+        settings.models.push(model);
+    }
+    settings
+}
+
+#[test]
+fn helpers_with_more_than_one_model() {
+    let project = Project::new();
+    // How many tasks each server gets of three answers with one task, and one with two.
+    for (pick, expected) in [
+        (Pick::Free, [3, 2]),
+        (Pick::Turns, [3, 2]),
+        (Pick::Order, [4, 1]),
+    ] {
+        let meeting = Arc::new(Meeting::default());
+        let answers = || {
+            let meeting = Arc::clone(&meeting);
+            ModelServer::start(move |request| {
+                let is_both = request.to_string().contains("both");
+                vec![Say::Text(match is_both && !meeting.meet(2) {
+                    true => "alone",
+                    false => "found",
+                })]
+            })
+        };
+        let (a, b) = (answers(), answers());
+        let both = vec![helper("both 1"), helper("both 2")];
+        let one = |task: &str| vec![helper(task)];
+        let main = steps(vec![one("x"), one("y"), one("z"), both]);
+        let mut agent = project.agent(with_pool(&main, [&a, &b], pick));
+        let (events, _) = work(&mut agent, "yes");
+        assert_eq!(results(&main), ["found"; 5], "{pick:?}");
+        assert_eq!([a.bodies().len(), b.bodies().len()], expected, "{pick:?}");
+        assert!(a.bodies()[0].contains("\"think\":\"a\""));
+        assert!(b.bodies()[0].contains("\"think\":\"b\""));
+        let events = format!("{events:?}");
+        assert!(events.contains("Helper scout (a): x"), "{events}");
+        assert!(main.bodies()[0].contains("Without it scout"));
+    }
+}
+
+/// Another model takes over in the middle of the work, and the next task does not go to a
+/// server that had no answer.
+#[test]
+fn a_helper_whose_server_goes_away() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a.txt"), "word").unwrap();
+    let requests = AtomicUsize::new(0);
+    let a = ModelServer::start(move |_| match requests.fetch_add(1, Ordering::Relaxed) {
+        0 => vec![read("a.txt")],
+        _ => vec![Say::Status(503, "busy")],
+    });
+    let b = ModelServer::start(|_| vec![Say::Text("found")]);
+    let main = steps(vec![vec![helper("x")], vec![helper("y")]]);
+    let mut agent = project.agent(with_pool(&main, [&a, &b], Pick::Order));
+    let (events, _) = work(&mut agent, "yes");
+    assert_eq!(results(&main), ["found"; 2]);
+    assert_eq!([a.bodies().len(), b.bodies().len()], [2, 2]);
+    check_history(&b.bodies()[0]);
+    assert!(
+        b.bodies()[0].contains("word"),
+        "what it has read is still there"
+    );
+    let events = format!("{events:?}");
+    assert!(events.contains("Another model goes on") && events.contains("Helper scout (b): x"));
+
+    // Nobody is there.
+    let gone = || ModelServer::start(|_| vec![Say::Status(401, "no")]);
+    let (a, b) = (gone(), gone());
+    let main = steps(vec![vec![helper("x")]]);
+    let mut agent = project.agent(with_pool(&main, [&a, &b], Pick::Free));
+    work(&mut agent, "yes");
+    let told = &results(&main)[0];
+    assert!(
+        told.contains("has no answer") && told.contains("401"),
+        "{told}"
+    );
+    assert_eq!([a.bodies().len(), b.bodies().len()], [1, 1]);
+}
+
+/// A mode can have its model. The others go on with the one that was there before.
+#[test]
+fn modes_with_models() {
+    let project = Project::new();
+    let server = steps(Vec::new());
+    let settings = || {
+        let mut settings = server.settings();
+        settings.sessions = Some(project.0.join("sessions"));
+        settings.models[0].id = "id-main".into();
+        settings
+            .models
+            .extend([named(&server, "strong"), named(&server, "other")]);
+        let own = ModeModel {
+            model: Some("strong".into()),
+            effort: None,
+        };
+        settings.modes.push((Mode::Plan, own));
+        settings.mode = Mode::Plan;
+        settings
+    };
+    let used = || {
+        let body: Value = serde_json::from_str(server.bodies().last().unwrap()).unwrap();
+        body["model"].as_str().unwrap().to_string()
+    };
+    let mut agent = project.agent(settings());
+    for (mode, model, expected) in [
+        ("plan", None, "id-strong"),
+        ("edit", None, "id-main"),
+        ("ask", Some("other"), "id-other"),
+        ("plan", None, "id-strong"),
+        ("plan", Some("main"), "id-main"),
+        ("plan", None, "id-main"),
+        ("auto", None, "id-other"),
+        ("plan", None, "id-strong"),
+    ] {
+        set_mode(&mut agent, mode);
+        if let Some(model) = model {
+            let name = match model {
+                "main" => server.settings().models[0].name.clone(),
+                other => other.into(),
+            };
+            choose(&mut agent, "model", &name);
+        }
+        work(&mut agent, "yes");
+        assert_eq!(used(), expected, "{mode} {model:?}");
+    }
+    // The next yach starts in another mode: not with the model for plans.
+    let id = agent.session.clone();
+    drop(agent);
+    let mut settings = settings();
+    settings.mode = Mode::Edit;
+    let mut agent = project.agent(settings);
+    load(&mut agent, &id, project.cwd());
+    agent.session = id;
+    work(&mut agent, "yes");
+    assert_eq!(used(), "id-main");
 }

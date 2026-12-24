@@ -44,7 +44,7 @@ use self::permission::Rules;
 use self::sandbox::Sandbox;
 use self::session::{Entry, Journal, Loaded};
 pub use self::tools::Entry as ToolEntry;
-pub use self::tools::agent::Entry as HelperEntry;
+pub use self::tools::agent::{Entry as HelperEntry, Pick};
 use self::tools::{Cancel, Jobs, Place, Seen, TICK, Tools};
 use self::turn::Turns;
 use super::{Backend, BackendError, EventSink, Tap};
@@ -68,6 +68,13 @@ pub struct Brought {
 }
 
 pub type FindBrought = Box<dyn Fn(&Path) -> Brought + Send + Sync>;
+
+/// What a mode works with, if it is not the main model.
+#[derive(Debug, Clone, Default)]
+pub struct ModeModel {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
 
 /// What the agent needs to know.
 pub struct Settings {
@@ -113,6 +120,7 @@ pub struct Settings {
     pub auto_time: Option<Duration>,
     /// Helpers with a model of their own, besides the one with the model of the session.
     pub helpers: Vec<HelperEntry>,
+    pub modes: Vec<(Mode, ModeModel)>,
     /// How long to wait for a server that is away.
     pub patience: Duration,
     /// The first pause before another try, the next ones are longer.
@@ -147,6 +155,7 @@ impl Settings {
             auto_steps: None,
             auto_time: None,
             helpers: Vec::new(),
+            modes: Vec::new(),
             patience: Duration::from_secs(60 * 60),
             pause: Duration::from_secs(1),
             answer_time: Duration::from_secs(10 * 60),
@@ -177,6 +186,7 @@ struct Common {
     auto_steps: Option<u32>,
     auto_time: Option<Duration>,
     helpers: Vec<HelperEntry>,
+    modes: Vec<(Mode, ModeModel)>,
     patience: Duration,
     pause: Duration,
     answer_time: Duration,
@@ -202,6 +212,25 @@ struct Chosen {
     model: usize,
     /// Used if the model has it, `None` is the default.
     effort: Option<String>,
+    /// Model and effort for the modes that have none of their own, while in one that has.
+    main: Option<(usize, Option<String>)>,
+}
+
+impl Chosen {
+    /// Change the mode, and to its model.
+    fn enter(&mut self, mode: Mode, common: &Common) {
+        self.mode = mode;
+        if let Some((model, effort)) = self.main.take() {
+            (self.model, self.effort) = (model, effort);
+        }
+        let Some((_, own)) = common.modes.iter().find(|(one, _)| *one == mode) else {
+            return;
+        };
+        self.main = Some((self.model, self.effort.clone()));
+        let model = own.model.as_ref().and_then(|name| common.models.find(name));
+        self.model = model.unwrap_or(self.model);
+        self.effort = own.effort.clone().or_else(|| self.effort.take());
+    }
 }
 
 #[derive(Default)]
@@ -383,6 +412,7 @@ impl HarnessBackend {
             auto_steps,
             auto_time,
             helpers,
+            modes,
             patience,
             pause,
             answer_time,
@@ -454,6 +484,7 @@ impl HarnessBackend {
                 auto_steps,
                 auto_time,
                 helpers,
+                modes,
                 patience,
                 pause,
                 answer_time,
@@ -516,17 +547,24 @@ impl HarnessBackend {
                 Entry::Answer { model, .. } => Some(model),
                 _ => None,
             });
+            // Not with one that it had only for a mode.
+            let is_of_mode = |name: &&String| {
+                let mut modes = common.modes.iter();
+                modes.any(|(_, own)| own.model.as_ref() == Some(*name))
+            };
+            let last = last.filter(|name| !is_of_mode(name));
             let model = last.and_then(|name| common.models.find(name)).unwrap_or(0);
             let (sandbox, warning) = common.sandbox.start();
             warnings.extend(warning);
-            let chosen = Chosen {
-                mode: common.mode,
+            let mut chosen = Chosen {
                 sandbox,
                 model,
                 effort: common.effort.clone(),
+                ..Chosen::default()
             };
+            chosen.enter(common.mode, &common);
             session.lock().chosen = chosen.clone();
-            let model = common.models.get(model);
+            let model = common.models.get(chosen.model);
             let keep_thoughts = model.as_ref().is_none_or(|m| m.thoughts);
             if let (Some(model), Some(effort)) = (&model, &common.effort) {
                 warnings.extend(models::known_effort(model, effort).err());
@@ -1053,8 +1091,11 @@ impl Backend for HarnessBackend {
                 let mut state = session.lock();
                 match option.as_str() {
                     "mode" => {
-                        state.chosen.mode =
-                            Mode::from_value(&value).ok_or(BackendError::UnknownOption)?;
+                        let mode = Mode::from_value(&value).ok_or(BackendError::UnknownOption)?;
+                        // The user may have taken another model in it.
+                        if mode != state.chosen.mode {
+                            state.chosen.enter(mode, &self.common);
+                        }
                     }
                     "sandbox" => {
                         let sandbox = self.common.sandbox.state(&value);
