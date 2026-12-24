@@ -628,11 +628,12 @@ fn click_the_plan() {
     t.wait_for("plan 1/3");
     t.keys(&["C-Home"]);
     let screen = t.wait_for("❯ count 100");
-    assert!(!screen.contains("[>] fix it"), "{screen}");
+    assert!(!screen.contains("] fix it"), "{screen}");
     let last = screen.lines().last().unwrap().to_string();
     let column = last[..last.find("plan").unwrap()].chars().count();
     t.click((column, 23));
-    t.wait_for("[>] fix it");
+    // Its mark turns.
+    t.wait_for("] fix it");
 }
 
 /// Hidden thoughts leave nothing behind, not for the keyboard and not in what is

@@ -645,3 +645,88 @@ fn code_without_color_keeps_its_marks() {
     t.view.resize(20, 1);
     assert_eq!(t.rows(), ["  a b"]);
 }
+
+/// What the agent works on has a mark that turns, and nothing else has.
+#[test]
+fn what_is_active_turns() {
+    let mut t = Test::new(30, 12);
+    let start = t.now;
+    let session = || SessionId("s".into());
+    let plan = |state| AgentEvent::Plan {
+        session: session(),
+        entries: vec![crate::model::PlanEntry {
+            text: "a > [> b".into(),
+            state,
+        }],
+    };
+    t.state.apply(plan(crate::model::PlanState::Running), t.now);
+    t.tool("a", ToolStatus::Running, "x");
+    t.tool("b", ToolStatus::Pending, "");
+    t.say("1", "hello");
+    // Loaded, or the turn is over: all of it is history.
+    let rows = t.rows();
+    assert_eq!([&*rows[0], &*rows[5]], ["  [>] a > [> b", "  hello"]);
+    assert!(!t.view.is_moving());
+
+    t.view.set_work(Some(start));
+    for (step, mark) in ["◐", "◓", "◑", "◒", "◐"].into_iter().enumerate() {
+        t.now = start + crate::ui::line::STEP * step as u32;
+        let rows = t.rows();
+        assert_eq!(rows[0], format!("  [{mark}] a > [> b"));
+        assert!(rows[2].contains(mark), "{rows:?}");
+        // It waits for the user.
+        assert!(rows[3].contains('○'), "{rows:?}");
+        assert_eq!(rows[5], format!("{mark} hello"));
+        assert!(t.view.is_moving());
+    }
+    assert_eq!(t.drag((0, 0), (29, 0)), "[>] a > [> b");
+    t.view.clear_selection();
+
+    // Something comes after the answer, and the others end.
+    t.now = start + crate::ui::line::STEP;
+    let think = AgentEvent::Text {
+        session: session(),
+        role: Role::Thought,
+        message: Some(MessageId("2".into())),
+        text: "hm".into(),
+    };
+    t.state.apply(think, t.now);
+    t.tool("a", ToolStatus::Completed, "x");
+    t.state
+        .apply(plan(crate::model::PlanState::Completed), t.now);
+    let rows = t.rows();
+    assert_eq!([&*rows[0], &*rows[5]], ["  [x] a > [> b", "  hello"]);
+    assert!(rows[2].contains('✓'), "{rows:?}");
+    assert!(rows[7].starts_with("▸ thought") && rows[7].ends_with("◓ +1"));
+    t.say("3", "done");
+    assert!(t.rows()[7].ends_with(" +1") && !t.rows()[7].contains('◓'));
+    t.view.set_work(None);
+    let rows = t.rows().join("");
+    assert!(
+        !t.view.is_moving() && !rows.contains(['◐', '◓', '◑', '◒']),
+        "{rows}"
+    );
+}
+
+/// Without Unicode the words stay, and the other marks keep their style.
+#[test]
+fn active_in_ascii() {
+    let mut t = Test::new(30, 6);
+    t.view = Transcript::new(Look {
+        color: false,
+        unicode: false,
+    });
+    t.view.resize(30, 6);
+    t.tool("a", ToolStatus::Running, "x");
+    t.view.set_work(Some(t.now));
+    for (step, mark) in ["|", "/", "-", "\\"].into_iter().enumerate() {
+        let now = t.now;
+        t.now += crate::ui::line::STEP * step as u32;
+        assert!(
+            t.rows()[0].contains(&format!(" {mark} running")),
+            "{:?}",
+            t.rows()
+        );
+        t.now = now;
+    }
+}

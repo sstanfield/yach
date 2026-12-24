@@ -355,6 +355,20 @@ impl Ui {
         self.watched_state(state).unwrap_or(state)
     }
 
+    /// Since when what the transcript shows is worked on, if it is.
+    fn works_since(&self, state: &State) -> Option<Instant> {
+        let turn = state.turn.as_ref().map(|turn| turn.started);
+        match self.watched {
+            None => turn,
+            Some((Watched::Side, _)) => Some(state.side.as_ref()?.turn.as_ref()?.started),
+            // The conversation of a helper has no turns of its own.
+            Some((Watched::Block(block), _)) => match &state.blocks.get(block)?.kind {
+                Kind::Tool(tool) if tool.state == ToolState::Running => turn,
+                _ => None,
+            },
+        }
+    }
+
     fn watched_kind(&self, state: &State) -> Option<&'static str> {
         if self.is_aside() {
             return Some("side question");
@@ -377,9 +391,14 @@ impl Ui {
             let time = end.saturating_duration_since(start);
             format!(" {}", numbers::duration(time, false))
         };
+        let turning = self.works_since(state).map(|start| {
+            let mark = self.look.turning(now.saturating_duration_since(start));
+            format!("{mark} ")
+        });
+        let turning = turning.unwrap_or_default();
         let (title, does, back) = if self.is_aside() {
             let turn = state.side.as_ref().and_then(|side| side.turn.as_ref());
-            let does = turn.map(|turn| format!("works{}", since(turn.started, now)));
+            let does = turn.map(|turn| format!("{turning}works{}", since(turn.started, now)));
             let title = "main goes on and does not see this";
             (title, does.unwrap_or_default(), ["close", "close this"])
         } else {
@@ -396,7 +415,7 @@ impl Ui {
             };
             let end = tool.ended.unwrap_or(now);
             let time = tool.started.map(|start| since(start, end));
-            let does = format!("{does}{}", time.unwrap_or_default());
+            let does = format!("{turning}{does}{}", time.unwrap_or_default());
             (tool.title.as_str(), does, ["main", "back to main"])
         };
         let width = self.size.0;
@@ -519,7 +538,13 @@ impl Ui {
             (*since + MESSAGE_TIME + Duration::from_millis(1)).saturating_duration_since(now)
         });
         let works = state.turn.is_some() || state.addressed().turn.is_some();
-        let clock = works.then_some(Duration::from_secs(1));
+        // While all of it waits for the user nothing turns, only the time goes on.
+        let waits = state.activity() == Activity::NeedsApproval && state.side.is_none();
+        let step = match waits && !self.view.is_moving() {
+            true => Duration::from_secs(1),
+            false => line::STEP,
+        };
+        let clock = works.then_some(step);
         let scroll = self.press.as_ref().filter(|press| press.scroll != 0);
         let scroll = scroll.map(|_| DRAG_SCROLL);
         [message, clock, scroll].into_iter().flatten().min()
@@ -594,6 +619,8 @@ impl Ui {
         self.top = usize::from(bar.is_some());
         self.view_rows -= self.top;
         self.view.resize(width, self.view_rows);
+
+        self.view.set_work(self.works_since(state));
 
         if self.press.is_none() {
             // What was found stays in view.

@@ -3366,7 +3366,8 @@ fn btw_in_a_terminal() {
     assert!(screen.contains("first answer"), "{screen}");
     // Enter with nothing typed does nothing, and Ctrl-C stops only this answer.
     t.prompt("three?");
-    t.wait_for("  so");
+    // With the mark of an answer that is written.
+    t.wait("so", |s| s.lines().any(|line| line.ends_with(" so")));
     t.keys(&["Enter"]);
     t.keys(&["C-c"]);
     let screen = t.wait_for("cancelled");
@@ -3757,4 +3758,30 @@ fn commands_and_an_editor_in_a_terminal() {
     t.wait_for("code 0");
     // And the terminal is as it was, whatever the editor did with it.
     t.wait_for("modes icanon echo");
+}
+
+/// The mark of a command turns while it runs, also when nothing else happens, and stops.
+#[test]
+fn an_active_command_turns_in_a_terminal() {
+    skip_without_tmux!();
+    let project = Project::new();
+    let wait = "while ! test -e go; do sleep 0.05; done";
+    let server = steps(vec![vec![shell(wait)], vec![Say::Text("an answer")]]);
+    let t = Tmux::new((70, 16), &in_shell(&project, &server));
+    t.wait_for("idle");
+    t.prompt("/mode auto");
+    t.wait_for("auto");
+    t.prompt("go");
+    // On the line of the command, and in the status line.
+    let marks = ['◐', '◓', '◑', '◒'];
+    let start = Instant::now();
+    for mark in marks.iter().chain(&marks) {
+        t.wait("two marks", |screen| screen.matches(*mark).count() == 2);
+    }
+    // Two rounds are 1.6 s. With the clock, once a second, they would be 7 s at least.
+    assert!(start.elapsed() < Duration::from_secs(5));
+    fs::write(project.cwd().join("go"), "").unwrap();
+    t.wait_for("an answer");
+    let screen = t.wait_for("idle");
+    assert!(!screen.contains(marks), "{screen}");
 }

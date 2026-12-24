@@ -1,6 +1,7 @@
 //! One row of the screen.
 
 use std::fmt::Write;
+use std::time::Duration;
 
 use super::text;
 
@@ -72,6 +73,9 @@ impl Style {
     }
 }
 
+/// How long the mark of something active stays the same. Slow, so that it does not distract.
+pub const STEP: Duration = Duration::from_millis(200);
+
 /// What the terminal can show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Look {
@@ -84,6 +88,16 @@ impl Look {
     /// A symbol, or its ASCII form.
     pub fn symbol(self, symbol: &'static str, ascii: &'static str) -> &'static str {
         if self.unicode { symbol } else { ascii }
+    }
+
+    /// The mark of something that is active for so long. It turns, one step at a time.
+    pub fn turning(self, time: Duration) -> &'static str {
+        match time.as_millis() / STEP.as_millis() % 4 {
+            0 => self.symbol("◐", "|"),
+            1 => self.symbol("◓", "/"),
+            2 => self.symbol("◑", "-"),
+            _ => self.symbol("◒", "\\"),
+        }
     }
 }
 

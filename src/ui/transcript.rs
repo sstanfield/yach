@@ -345,6 +345,10 @@ pub type Chosen = Option<usize>;
 /// The part of the screen that shows the transcript.
 #[derive(Debug)]
 pub struct Transcript {
+    /// Since when the agent works on what this shows.
+    works: Option<Instant>,
+    /// The last drawing has a mark that turns.
+    moves: bool,
     width: usize,
     height: usize,
     look: Look,
@@ -369,6 +373,8 @@ pub struct Transcript {
 impl Transcript {
     pub fn new(look: Look) -> Self {
         Self {
+            works: None,
+            moves: false,
             width: 0,
             height: 0,
             look,
@@ -650,6 +656,30 @@ impl Transcript {
 
     // ----- drawing -----
 
+    /// Since when what this shows is worked on. `None` when all of it is history.
+    pub fn set_work(&mut self, since: Option<Instant>) {
+        self.works = since;
+    }
+
+    /// Whether a mark that turns was drawn.
+    pub fn is_moving(&self) -> bool {
+        self.moves
+    }
+
+    /// The mark of a block that the agent works on now.
+    fn turning(&mut self, state: &State, block: usize, now: Instant) -> Option<&'static str> {
+        let since = self.works?;
+        let is_active = match &state.blocks.get(block)?.kind {
+            Kind::Tool(tool) => tool.state == ToolState::Running,
+            // It is done when something comes after it.
+            Kind::Thought | Kind::Answer => block + 1 == state.blocks.len(),
+            Kind::Plan(_) => state.plan_block() == Some(block),
+            Kind::Prompt | Kind::Notice(_) | Kind::Ended(_) => false,
+        };
+        // All of them have the same start, so they turn together.
+        is_active.then(|| self.look.turning(now.saturating_duration_since(since)))
+    }
+
     /// The rows to show.
     pub fn draw(&mut self, state: &State, now: Instant, chosen: Chosen) -> Vec<String> {
         self.drop_stale_selection(state);
@@ -665,6 +695,7 @@ impl Transcript {
             }
         }
         self.visible.clear();
+        self.moves = false;
         let mut lines = Vec::with_capacity(self.height);
         let (mut block, mut row) = top;
         while lines.len() < self.height && block < state.blocks.len() {
@@ -724,6 +755,7 @@ impl Transcript {
         }
         let folded = self.is_folded(state, block);
         let is_first = matches!(part, Part::Header | Part::Body(0));
+        let turning = self.turning(state, block, now);
         let mark = match (&content.kind, part) {
             _ if chosen && !is_first => look.symbol("▎", "|"),
             (Kind::Tool(_) | Kind::Thought, Part::Header) if folded => look.symbol("▸", "+"),
@@ -731,11 +763,21 @@ impl Transcript {
             (Kind::Prompt, Part::Body(0)) => look.symbol("❯", ">"),
             (Kind::Notice(_), Part::Body(0)) => "!",
             _ if chosen => look.symbol("▎", "|"),
+            (Kind::Answer, Part::Body(0)) => turning.unwrap_or(" "),
             _ => " ",
         };
-        line.text(mark, Style::BOLD.reversed(chosen && is_first));
+        // The others have it on the right, or in the text.
+        let is_turning =
+            turning.is_some() && !chosen && part == Part::Body(0) && content.kind == Kind::Answer;
+        self.moves |= is_turning;
+        let style = match is_turning {
+            true => ACTIVE,
+            false => Style::BOLD.reversed(chosen && is_first),
+        };
+        line.text(mark, style);
         line.text(" ", Style::PLAIN);
         let selected = self.selection.map(|s| (s.start, s.end));
+        let is_plan = matches!(content.kind, Kind::Plan(_));
         let is_selected = |body: bool, at: usize| {
             let point = Point { block, body, at };
             selected.is_some_and(|(start, end)| start <= point && point < end)
@@ -744,7 +786,7 @@ impl Transcript {
             Part::Space => {}
             Part::Header => {
                 let title = header(content).unwrap_or_default();
-                let info = self.info(state, block, folded, now);
+                let info = self.info(state, block, folded, now, turning);
                 let info_width: usize = text::clusters(&info).map(|c| c.width).sum();
                 // The title is cut first, but some of it always stays.
                 let keep = line.left().saturating_sub(info_width + 1);
@@ -765,7 +807,9 @@ impl Transcript {
                 }
                 if has_info {
                     line.spaces(room + 1 - used, Style::PLAIN);
+                    self.moves |= turning.is_some();
                     let color = match &content.kind {
+                        _ if turning.is_some() => ACTIVE,
                         Kind::Tool(tool) => state_style(tool.state),
                         _ => Style::DIM,
                     };
@@ -795,7 +839,14 @@ impl Transcript {
                         body.marks.style_at(at)
                     };
                     let style = style.reversed(is_selected(true, at));
-                    if !line.cluster(cluster.text, cluster.width, style) {
+                    // The step of the plan at work. What is selected and copied stays the same.
+                    let step = turning.filter(|_| {
+                        let before = body.text.get(..at).unwrap_or_default();
+                        let is_mark = before == "[" || before.ends_with("\n[");
+                        is_plan && cluster.text == ">" && is_mark
+                    });
+                    self.moves |= step.is_some();
+                    if !line.cluster(step.unwrap_or(cluster.text), cluster.width, style) {
                         break;
                     }
                 }
@@ -809,11 +860,20 @@ impl Transcript {
     }
 
     /// State, time and hidden lines of a block.
-    fn info(&mut self, state: &State, block: usize, folded: bool, now: Instant) -> String {
+    fn info(
+        &mut self,
+        state: &State,
+        block: usize,
+        folded: bool,
+        now: Instant,
+        turning: Option<&'static str>,
+    ) -> String {
         let look = self.look;
-        let mut parts = Vec::new();
+        let mut parts: Vec<String> = turning.map(Into::into).into_iter().collect();
         if let Some(Kind::Tool(tool)) = state.blocks.get(block).map(|b| &b.kind) {
-            parts.push(state_mark(tool, look).to_string());
+            if turning.is_none() || !look.unicode {
+                parts.push(state_mark(tool, look).to_string());
+            }
             let end = tool.ended.unwrap_or(now);
             let time = tool.started.map(|t| end.saturating_duration_since(t));
             let time = time.filter(|t| t.as_millis() >= 100);
@@ -1074,6 +1134,9 @@ impl Transcript {
         }
     }
 }
+
+/// The style of a mark that turns.
+const ACTIVE: Style = Style::color(Color::Cyan);
 
 fn state_mark(tool: &Tool, look: Look) -> &'static str {
     match tool.state {

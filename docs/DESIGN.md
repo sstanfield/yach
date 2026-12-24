@@ -360,6 +360,14 @@ sent only if it changed. A resize or Ctrl-L redraws everything, also a resize th
 ends at the old size: the terminal may have cut rows off in between. Autowrap is
 off, except for the editor's bytes.
 
+**What is active has a mark that turns**, `◐ ◓ ◑ ◒`, or `| / - \` without Unicode, one step in
+200 ms. These are: a tool that runs, the thought or the answer that the model writes, the step of
+the plan it is at, the bar over something watched, and the status line. All count from the start of
+the turn, so they turn together. When it is over the mark is that of the result, or goes away. What
+waits for the user stands still, `○`, and so does everything outside of a turn: a call without an
+end in an old session is no work. There are no frames for it when nothing works, and one has only
+the rows with a mark.
+
 ### Embedding sl-liner
 
 `Context::read_line` blocks, reads the keyboard itself and holds the output lock,

@@ -427,6 +427,11 @@ impl State {
         self.apart.insert(block, state);
     }
 
+    /// The block of the plan that the agent follows now.
+    pub fn plan_block(&self) -> Option<usize> {
+        self.plan
+    }
+
     /// Finished and all steps of the plan.
     pub fn plan(&self) -> Option<(usize, usize)> {
         let Kind::Plan(entries) = &self.blocks.get(self.plan?)?.kind else {

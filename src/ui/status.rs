@@ -47,11 +47,15 @@ pub fn draw(
 ) -> (String, Places) {
     let mut places = Vec::new();
     let mut line = Line::new(width, look);
+    let turning = || {
+        let start = state.turn.as_ref().map_or(now, |turn| turn.started);
+        look.turning(now.saturating_duration_since(start))
+    };
     let (name, mark, style) = match state.activity() {
         Activity::Starting => ("starting", look.symbol("◌", "."), Style::DIM),
         Activity::NoSession => ("no session", "!", Style::color(Color::Red)),
         Activity::Idle => ("idle", look.symbol("●", "*"), Style::color(Color::Green)),
-        Activity::Working => ("working", look.symbol("◐", "~"), Style::color(Color::Cyan)),
+        Activity::Working => ("working", turning(), Style::color(Color::Cyan)),
         Activity::NeedsApproval => {
             let first = state.asks.front();
             let is_question = first.is_some_and(|ask| ask.ask.question.is_some());
@@ -62,11 +66,7 @@ pub fn draw(
             };
             (name, "?", Style::color(Color::Yellow))
         }
-        Activity::Cancelling => (
-            "cancelling",
-            look.symbol("◐", "~"),
-            Style::color(Color::Yellow),
-        ),
+        Activity::Cancelling => ("cancelling", turning(), Style::color(Color::Yellow)),
         Activity::Disconnected => ("disconnected", "!", Style::color(Color::Red)),
     };
     line.text(
