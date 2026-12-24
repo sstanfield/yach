@@ -193,5 +193,6 @@ There is no tool for the web: the model can use `curl` in the shell, and an MCP 
 In a question on the side (`/btw`) only `read`, `grep` and `find` work, and nothing asks.
 
 Small models get calls wrong. yach repairs the form where only one meaning is left, such as `"20"`
-for a number or `bash` for `shell`, before you are asked. It never changes a command or a path.
+for a number, `bash` for `shell` or `new_text` for `new`, before you are asked. It never changes the
+text of a command or a path.
 [HARNESS.md](HARNESS.md) says why the tools are as they are.

@@ -230,7 +230,11 @@ pub fn execute(
             break;
         }
         if Instant::now() >= deadline {
-            why = Some(format!("stopped after {seconds} s, the limit"));
+            // Models looked for a lock or took a higher limit, and it was an endless loop.
+            why = Some(format!(
+                "stopped after {seconds} s, the limit, with all it started. If it should be quick, \
+                 it hangs: look for an endless loop, or something it waits for"
+            ));
             break;
         }
     }
@@ -634,7 +638,12 @@ mod tests {
         let start = Instant::now();
         let args = json!({"command": "echo a; sleep 60", "timeout": 1});
         let output = run("shell", args, &p.place).unwrap();
-        assert_eq!(output.text, "a\n[stopped after 1 s, the limit]");
+        assert!(
+            output
+                .text
+                .starts_with("a\n[stopped after 1 s, the limit, with all it started. If"),
+            "{output:?}"
+        );
         assert!(output.is_stopped && start.elapsed() < Duration::from_secs(4));
     }
 

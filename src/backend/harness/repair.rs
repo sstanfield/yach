@@ -4,7 +4,7 @@
 //! form is repaired, where there is one way to read it. A text is never changed: half a
 //! command or half a path is an error.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// Names that models know from other programs.
 const ALIASES: &[(&str, &[&str])] = &[
@@ -71,6 +71,38 @@ const ALIASES: &[(&str, &[&str])] = &[
         ],
     ),
 ];
+
+/// The same for arguments. Models learned these from the edit tools of other harnesses, and
+/// do not see the difference when the error tells them.
+const FIELDS: &[(&str, &[&str])] = &[
+    (
+        "old",
+        &["old_text", "old_string", "old_str", "oldText", "oldString"],
+    ),
+    (
+        "new",
+        &["new_text", "new_string", "new_str", "newText", "newString"],
+    ),
+    ("path", &["file_path", "filePath"]),
+    ("command", &["cmd"]),
+];
+
+/// Give arguments the names of the schema: only for one that must be there and is not, and
+/// only if a single other name for it is given. What the schema knows keeps its name.
+fn rename(fields: &mut Map<String, Value>, known: &Map<String, Value>, required: &[&str]) {
+    for (name, others) in FIELDS {
+        if !required.contains(name) || !known.contains_key(*name) || fields.contains_key(*name) {
+            continue;
+        }
+        let is_given = |other: &&&str| fields.contains_key(**other) && !known.contains_key(**other);
+        let mut given = others.iter().filter(is_given);
+        if let (Some(other), None) = (given.next(), given.next())
+            && let Some(value) = fields.remove(*other)
+        {
+            fields.insert((*name).into(), value);
+        }
+    }
+}
 
 /// The tool that a name means.
 pub fn tool_name<'a>(name: &str, tools: &[&'a str]) -> Option<&'a str> {
@@ -224,14 +256,23 @@ fn fit(value: &mut Value, schema: &Value, path: &str) -> Result<(), String> {
             let Some(known) = schema.get("properties").and_then(Value::as_object) else {
                 return Ok(());
             };
-            let required = |name: &str| {
-                let list = schema.get("required").and_then(Value::as_array);
-                list.is_some_and(|list| list.iter().any(|field| field == name))
-            };
+            let list = schema.get("required").and_then(Value::as_array);
+            let must: Vec<&str> = list
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let required = |name: &str| must.contains(&name);
             // Some models send all fields. Where a `null` can be right it stays: for some servers
             // it means to clear something.
             let is_right = |name: &str| known.get(name).is_some_and(takes_null);
             fields.retain(|name, value| !value.is_null() || required(name) || is_right(name));
+            let more = schema.get("additionalProperties");
+            // Tools of others can say that they take more.
+            let takes_more = more.is_some_and(|more| *more != Value::Bool(false));
+            if !takes_more {
+                rename(fields, known, &must);
+            }
             let within = |name: &str| match path {
                 "" => name.to_string(),
                 path => format!("{path}.{name}"),
@@ -243,9 +284,6 @@ fn fit(value: &mut Value, schema: &Value, path: &str) -> Result<(), String> {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            // Tools of others can say that they take more.
-            let more = schema.get("additionalProperties");
-            let takes_more = more.is_some_and(|more| *more != Value::Bool(false));
             for (name, value) in fields.iter_mut() {
                 let Some(schema) = known.get(name) else {
                     if takes_more {
@@ -379,6 +417,52 @@ mod tests {
             (r#"{"path": " 20 "}"#, json!({"path": " 20 "})),
         ] {
             assert_eq!(arguments(text, &schema()), Ok(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn names_from_other_harnesses() {
+        let edit = json!({"type": "object", "required": ["path", "edits"],
+            "additionalProperties": false, "properties": {
+            "path": {"type": "string"},
+            "edits": {"type": "array", "items": {"type": "object", "required": ["old", "new"],
+                "additionalProperties": false,
+                "properties": {"old": {"type": "string"}, "new": {"type": "string"}}}}}});
+        let right = json!({"path": "a", "edits": [{"old": "x", "new": "y"}]});
+        for text in [
+            // As Qwen4 sent it, six times in a session.
+            r#"{"edits": [{"new_text": "y", "old": "x"}], "path": "a"}"#,
+            r#"{"edits": [{"new_string": "y", "old_string": "x"}], "file_path": "a"}"#,
+        ] {
+            assert_eq!(arguments(text, &edit), Ok(right.clone()), "{text}");
+        }
+        for (text, part) in [
+            // Which one is meant?
+            (
+                r#"{"path": "a", "edits": [{"old": "x", "new": "y", "new_text": "z"}]}"#,
+                "no argument edits[0].new_text",
+            ),
+            (
+                r#"{"path": "a", "edits": [{"old": "x", "new_str": "y", "new_text": "z"}]}"#,
+                "no argument edits[0].new_",
+            ),
+            (
+                r#"{"path": "a", "edits": [{"old": "x", "new_text": 7}]}"#,
+                "edits[0].new must be of type string",
+            ),
+        ] {
+            let error = arguments(text, &edit).unwrap_err();
+            assert!(error.contains(part), "{text}: {error}");
+        }
+        // A tool of others that has both, does not need it, or takes anything.
+        let text = r#"{"file_path": "a"}"#;
+        let both = json!({"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}, "file_path": {"type": "string"}}});
+        let optional = json!({"type": "object", "properties": {"path": {"type": "string"}}});
+        let open = json!({"type": "object", "required": ["path"], "additionalProperties": true,
+            "properties": {"path": {"type": "string"}}});
+        for schema in [both, optional, open] {
+            assert!(arguments(text, &schema).is_err(), "{schema}");
         }
     }
 

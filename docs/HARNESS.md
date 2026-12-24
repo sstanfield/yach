@@ -412,14 +412,17 @@ model this is the difference between an instant and many seconds for each step.
 Local models make more of these mistakes, so yach repairs some of them:
 
 1. Text that is not JSON: close what is open, remove a comma at the end. Nothing else.
-2. A wrong name: other case, or a known name from another harness.
+2. A wrong name of a tool: other case, or a known name from another harness. The same for a
+   few arguments, such as `new_text` or `new_string` for `new`: only if the right one must be
+   there and is not, and only one other name is given. Without this Qwen4 sent `new_text` again
+   after each error, was sure that it had not, and went on with `perl`.
 3. A wrong type, only where the schema leaves one reading: `"20"` for a number, a list as a
    string, one thing for a list, null for something optional.
 4. Still wrong: an error for the model that says which field and what was expected.
 5. An answer that is only a call in the text: say that nothing ran. Once in a turn.
 
-A repair is **before** the permission question, and the user sees what will run. **A
-command or a path is never repaired.**
+A repair is **before** the permission question, and the user sees what will run. **The
+text of a command or a path is never changed.**
 
 ### 4.4 Context
 
