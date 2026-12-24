@@ -319,40 +319,46 @@ fn silent_at_the_start() {
 /// Servers that go wrong in a call: the model learns it, and the next call starts them again.
 #[test]
 fn bad_in_a_call() {
-    let project = Project::new();
-    let bad = [
+    // So much takes a slow machine some time, it must not end by that.
+    let ending = [
         ("die", "Its last errors: it was too much"),
         ("flood", "over 64 MiB"),
         ("line", "over 16 MiB"),
+    ];
+    let hanging = [
         ("slow", "no answer within 2 s"),
         ("deaf", "no answer within 2 s"),
     ];
-    let calls = bad
-        .iter()
-        .flat_map(|(tool, _)| [call(tool, ""), call("echo", "again")]);
-    let server = steps(vec![calls.collect()]);
-    let mut settings = server.settings();
-    let mut entry = project.entry("old");
-    entry.timeout = Duration::from_secs(2);
-    settings.servers = vec![entry];
-    let mut agent = project.agent(settings);
-    set(&mut agent, "mode", "auto");
-    work(&mut agent, "go", "no");
-    let got = results(&server);
-    for (pair, (tool, part)) in got.chunks(2).zip(bad) {
-        assert!(
-            pair[0].contains(part) && pair[0].contains("Nobody knows"),
-            "{tool}: {pair:?}"
-        );
-        // The last one reads nothing any more, but it has not ended.
-        let is_back = pair[1].starts_with("again");
-        assert_eq!(is_back, tool != "deaf", "{tool}: {pair:?}");
+    // How often one starts: at first, and after each that ended.
+    for (bad, timeout, starts, cancelled) in [(&ending[..], 18, 4, 0), (&hanging, 2, 1, 1)] {
+        let project = Project::new();
+        let calls = bad
+            .iter()
+            .flat_map(|(tool, _)| [call(tool, ""), call("echo", "again")]);
+        let server = steps(vec![calls.collect()]);
+        let mut settings = server.settings();
+        let mut entry = project.entry("old");
+        entry.timeout = Duration::from_secs(timeout);
+        settings.servers = vec![entry];
+        let mut agent = project.agent(settings);
+        set(&mut agent, "mode", "auto");
+        work(&mut agent, "go", "no");
+        let got = results(&server);
+        assert_eq!(got.len(), 2 * bad.len());
+        for (pair, (tool, part)) in got.chunks(2).zip(bad) {
+            assert!(
+                pair[0].contains(part) && pair[0].contains("Nobody knows"),
+                "{tool}: {pair:?}"
+            );
+            // The last one reads nothing any more, but it has not ended.
+            let is_back = pair[1].starts_with("again");
+            assert_eq!(is_back, *tool != "deaf", "{tool}: {pair:?}");
+        }
+        let log = project.log();
+        let count = |method: &str| log.iter().filter(|m| m["method"] == method).count();
+        assert_eq!(count("initialize"), starts);
+        assert_eq!(count("notifications/cancelled"), cancelled);
     }
-    let log = project.log();
-    let count = |method: &str| log.iter().filter(|m| m["method"] == method).count();
-    // At first, and after the three that ended.
-    assert_eq!(count("initialize"), 4);
-    assert_eq!(count("notifications/cancelled"), 1);
 }
 
 /// H3, and nothing is left when yach ends.

@@ -780,6 +780,11 @@ impl Random {
 fn searches_without_a_question() {
     let project = Project::new();
     fs::write(project.cwd().join("a.rs"), "needle\n").unwrap();
+    // Not a directory of the system: on some machines a search there takes very long.
+    let library = project.0.join("library");
+    fs::create_dir(&library).unwrap();
+    fs::write(library.join("b.rs"), "a needle\n").unwrap();
+    let library = library.to_str().unwrap();
     let search = |path: &str| {
         let args = json!({"pattern": "needle", "path": path});
         Say::call("grep", &args.to_string())
@@ -787,13 +792,14 @@ fn searches_without_a_question() {
     let server = steps(vec![vec![
         search("."),
         Say::call("glob", r#"{"pattern": "*.rs"}"#),
-        search("/usr/share"),
+        search(library),
         search(".."),
     ]]);
     let log = project.0.join("log");
     let program = format!("echo \"$@\" >> {}; exec \"$@\"", log.display());
     let words = ["sh", "-c", &program, "box"].map(|word| Word::One(word.into()));
     let mut settings = server.settings();
+    settings.read = vec![library.into()];
     settings.sandbox = Setting::Own(words.into());
     let mut agent = project.agent(settings);
     agent.prompt("go").unwrap();
@@ -809,6 +815,7 @@ fn searches_without_a_question() {
     agent.wait_for(is_idle);
     let results = results(&server);
     assert_eq!(results[..2], ["a.rs\n1\tneedle", "a.rs"]);
+    assert!(results[2].contains("a needle"), "{}", results[2]);
 }
 
 /// Without the shell the model has only what yach checks.
