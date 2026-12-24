@@ -215,10 +215,6 @@ impl Context {
         !self.prompts.is_empty()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.messages.is_empty()
-    }
-
     /// Calls that wait for their result.
     pub fn open(&self) -> &[String] {
         &self.open

@@ -4634,6 +4634,43 @@ fn a_session_with_only_commands() {
     assert!(!offered(&server.bodies()[0]).contains(&"shell".into()));
 }
 
+/// Notes before the first prompt are no conversation: nothing to make shorter, and the first
+/// command still gives the title.
+#[test]
+fn notes_before_anything_was_said() {
+    let project = Project::new();
+    fs::create_dir(project.0.join("other")).unwrap();
+    let long = "Be kind. ".repeat(6500);
+    fs::write(project.0.join("other/AGENTS.md"), long).unwrap();
+    let server = steps(Vec::new());
+    let start = || {
+        let mut settings = server.settings();
+        settings.sessions = Some(project.0.join("sessions"));
+        settings.models[0].context = Some(50_000);
+        project.agent(settings)
+    };
+    let mut agent = start();
+    let id = agent.session.clone();
+    agent.prompt("/project add ../other").unwrap();
+    agent.wait_for(is_idle);
+    agent.prompt("/compact").unwrap();
+    let said = shown(&agent.wait_for(is_idle)).concat();
+    assert!(said.contains("Nothing was left out"), "{said}");
+    assert!(server.bodies().is_empty());
+    agent.submit(Command::Run {
+        session: id.clone(),
+        command: "echo hi".into(),
+    });
+    let has_title = |events: &[AgentEvent]| {
+        events.iter().any(|event| {
+            matches!(event, AgentEvent::Title { title: Some(title), .. } if title == "!echo hi")
+        })
+    };
+    assert!(has_title(&agent.wait_for(is_idle)));
+    agent.shutdown();
+    assert!(has_title(&load(&mut start(), &id, project.cwd())));
+}
+
 /// A helper has ended, then the user stops the other one and leaves.
 #[test]
 fn an_answer_of_a_helper_is_kept() {

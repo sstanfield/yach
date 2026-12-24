@@ -113,6 +113,8 @@ pub struct Turns {
     pub next_tool: u64,
     /// The model knows that nothing may be changed.
     pub told_to_plan: bool,
+    /// The user has said something or run a command.
+    pub has_title: bool,
     /// Files with instructions that the model does not get.
     pub skipped: HashSet<PathBuf>,
     /// A model, and the size that its server did not take.
@@ -243,7 +245,8 @@ impl Turns {
         self.record(&Entry::Note(text.into()), true);
     }
 
-    fn title(&self, prompt: &str) {
+    fn title(&mut self, prompt: &str) {
+        self.has_title = true;
         self.send(AgentEvent::Title {
             session: self.id.clone(),
             title: Some(session::title(prompt)),
@@ -266,7 +269,7 @@ impl Turns {
         for entry in entries {
             match &entry {
                 Entry::Prompt(text) if !self.context.has_prompt() => self.title(text),
-                Entry::Ran { command, .. } if self.context.is_empty() => {
+                Entry::Ran { command, .. } if !self.has_title => {
                     self.title(&format!("!{command}"));
                 }
                 _ => {}
@@ -600,7 +603,7 @@ impl Turns {
             self.text(Role::Agent, text.into());
             return StopReason::Done;
         }
-        if self.context.is_empty() {
+        if !self.has_title {
             self.title(&format!("!{command}"));
         }
         let id = self.show_run(command);
@@ -707,7 +710,12 @@ impl Turns {
             Ok(model) => model,
             Err(why) => return (String::new(), why.into()),
         };
-        match self.compact(&model, Reason::User(focus), cancel, tokens) {
+        // Without a title there are only notes, and nothing was said.
+        let compacted = match self.has_title {
+            true => self.compact(&model, Reason::User(focus), cancel, tokens),
+            false => Ok(false),
+        };
+        match compacted {
             Ok(true) => (String::new(), StopReason::Done),
             Ok(false) => {
                 let size = self.context.size();

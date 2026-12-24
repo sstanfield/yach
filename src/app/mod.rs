@@ -435,14 +435,12 @@ impl App {
                         }
                     }
                 }
+                // The older ones first.
+                self.take_left();
                 if std::mem::take(&mut self.give_back) {
                     // They were meant to follow something that did not happen.
                     let texts = self.state.give_back();
                     self.back.extend(texts);
-                }
-                self.back.append(&mut self.state.left_prompts);
-                if let Some(side) = &mut self.state.side {
-                    self.back.append(&mut side.left_prompts);
                 }
                 // Not into an answer, that goes to the agent.
                 if !self.ui.has_answer() {
@@ -460,6 +458,14 @@ impl App {
                     None
                 };
             }
+        }
+    }
+
+    /// Prompts that the agent did not take, for the editor.
+    fn take_left(&mut self) {
+        self.back.append(&mut self.state.left_prompts);
+        if let Some(side) = &mut self.state.side {
+            self.back.append(&mut side.left_prompts);
         }
     }
 
@@ -498,6 +504,8 @@ impl App {
             }
         );
         let before = self.state.session.clone();
+        // The event may close the side conversation.
+        self.take_left();
         self.state.apply(event, now);
         if before != self.state.session
             && let Some(session) = before.filter(|_| self.state.session.is_some())
