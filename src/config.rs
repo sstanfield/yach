@@ -9,25 +9,44 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use self::yaml::{Key, Kind, Node};
+
+mod yaml;
+
 /// The agent that yach knows without a configuration.
 const GOOSE: (&str, &[&str]) = ("goose", &["goose", "acp"]);
 
 /// The name of the agent that is built in.
 pub const OWN_AGENT: &str = "yach";
 
+/// The effort for which nothing is sent.
+pub const DEFAULT_EFFORT: &str = "default";
+
+/// The modes of the agent that is built in.
+pub const MODES: [&str; 4] = ["plan", "ask", "edit", "auto"];
+
+/// The files that can be the configuration. Only one of them may be there.
+const FILES: [&str; 3] = ["config.yaml", "config.yml", "config.json"];
+
+/// Names, and what each adds to a request.
+pub type Efforts = Vec<(String, Map<String, Value>)>;
+
 /// A model for the agent that is built in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
     /// Of an OpenAI chat API, the part before `/chat/completions`.
     pub url: String,
-    /// The server's name for it.
-    pub model: String,
-    /// The environment variable with the key. The key itself is not in this file.
+    /// The server's name for it. Without one the user takes one from the server's list.
+    pub model: Option<String>,
+    pub key: Option<String>,
+    /// The environment variable with the key, if the key is not in this file.
     pub key_env: Option<String>,
     /// Tokens that fit in its context.
     pub context: Option<u64>,
     /// Added to each request.
     pub request: Map<String, Value>,
+    /// How much it can think. `None` if the file says nothing about it.
+    pub efforts: Option<Efforts>,
     /// Send its thoughts back to it.
     pub thoughts: bool,
 }
@@ -57,8 +76,12 @@ pub struct Config {
     /// Names, and the commands with their arguments. Never empty ones.
     pub agents: BTreeMap<String, Vec<String>>,
     pub models: BTreeMap<String, Model>,
-    /// The one to use, there is one if there are models.
+    /// The one to use, there is one if there are models. It can be `NAME/MODEL`, a model
+    /// of the server of that name.
     pub model: Option<String>,
+    /// What a session of the agent that is built in starts with.
+    pub mode: Option<String>,
+    pub effort: Option<String>,
     /// `None` if the file says nothing about it.
     pub sandbox: Option<Sandbox>,
     /// Directories that the agent that is built in may read, and those it works in too.
@@ -82,6 +105,8 @@ impl Default for Config {
             agents: BTreeMap::from([(name.into(), command)]),
             models: BTreeMap::new(),
             model: None,
+            mode: None,
+            effort: None,
             sandbox: None,
             read: Vec::new(),
             write: Vec::new(),
@@ -118,90 +143,78 @@ impl Config {
         }
     }
 
+    /// Read YAML, or JSON, which is a part of it.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let value: Value = serde_json::from_str(text).map_err(|err| {
-            // Its message ends with the place.
-            let message = err.to_string();
-            let what = message.split(" at line ").next().unwrap_or_default();
-            ConfigError {
-                line: err.line().max(1),
-                message: format!("this is not JSON: {what}"),
-            }
-        })?;
-        let keys = keys(text);
-        let error = |path: &[&str], message: String| {
-            let key = keys.iter().find(|key| key.path == path);
-            ConfigError {
-                line: key.map_or(1, |key| key.line),
-                message,
-            }
+        let root = yaml::parse(text)?;
+        let fields = match &root.kind {
+            // Nothing but comments.
+            Kind::Null => &[],
+            _ => root
+                .map()
+                .ok_or_else(|| error(root.line, "the file must have keys: \"agent: NAME\""))?,
         };
-        let Value::Object(fields) = &value else {
-            return Err(error(&[], "the file must be an object, {…}".into()));
-        };
-        // JSON lets the last one win, without a word.
-        for (at, key) in keys.iter().enumerate() {
-            if keys.iter().take(at).any(|k| k.path == key.path) {
-                let name = key.path.last().map_or("", String::as_str);
-                return Err(ConfigError {
-                    line: key.line,
-                    message: format!("{name:?} is there twice"),
-                });
-            }
-        }
-
         let mut config = Self::default();
+        // Names of other things in the file are looked up when all of it is known.
+        let line_of = |name: &str| {
+            let key = fields.iter().find(|(key, _)| key.name == name);
+            key.map_or(1, |(key, _)| key.line)
+        };
         for (key, value) in fields {
-            let wrong = |what: &str| error(&[key], format!("{key:?} must be {what}"));
-            match key.as_str() {
+            let wrong = |what: &str| wrong(key, what);
+            match key.name.as_str() {
                 "agent" => {
-                    let name = value
-                        .as_str()
-                        .ok_or_else(|| wrong("the name of an agent"))?;
-                    config.agent = name.into();
+                    let name = value.text();
+                    config.agent = name.ok_or_else(|| wrong("the name of an agent"))?.into();
                 }
                 "agents" => {
-                    let agents = value.as_object();
-                    let agents = agents.ok_or_else(|| wrong("an object with names of agents"))?;
-                    for (name, command) in agents {
-                        if name == OWN_AGENT {
-                            let text = format!("{name:?} is built in, take another name");
-                            return Err(error(&[key, name], text));
+                    let agents = value.map();
+                    for (name, command) in
+                        agents.ok_or_else(|| wrong("names of agents and their commands"))?
+                    {
+                        if name.name == OWN_AGENT {
+                            let text = format!("{OWN_AGENT:?} is built in, take another name");
+                            return Err(error(name.line, text));
                         }
                         let command = words(command).ok_or_else(|| {
-                            let text = "must be a program and its arguments, for example";
-                            let text = format!("{name:?} {text} [\"goose\", \"acp\"]");
-                            error(&[key, name], text)
+                            let what = "a program and its arguments, for example [goose, acp]";
+                            self::wrong(name, what)
                         })?;
-                        config.agents.insert(name.clone(), command);
+                        config.agents.insert(name.name.clone(), command);
                     }
                 }
                 "models" => {
-                    let models = value.as_object();
-                    let models = models.ok_or_else(|| wrong("an object with names of models"))?;
-                    for (name, model) in models {
-                        let model = parse_model(model).map_err(|(field, text)| match field {
-                            Some(field) => error(&[key, name, &field], text),
-                            None => error(&[key, name], format!("{name:?} {text}")),
-                        })?;
-                        config.models.insert(name.clone(), model);
+                    let models = value.map();
+                    for (name, model) in
+                        models.ok_or_else(|| wrong("names of models and what they are"))?
+                    {
+                        let model = parse_model(name, model)?;
+                        config.models.insert(name.name.clone(), model);
                     }
                 }
                 "model" => {
-                    let name = value.as_str();
-                    config.model = Some(name.ok_or_else(|| wrong("the name of a model"))?.into());
+                    let name = value.text().ok_or_else(|| wrong("the name of a model"))?;
+                    config.model = Some(name.into());
+                }
+                "mode" => {
+                    let mode = value.text().filter(|mode| MODES.contains(mode));
+                    let mode = mode.ok_or_else(|| wrong("plan, ask, edit or auto"))?;
+                    config.mode = Some(mode.into());
+                }
+                "effort" => {
+                    let name = value.text().ok_or_else(|| wrong("the name of an effort"))?;
+                    config.effort = Some(name.into());
                 }
                 "editor" => {
-                    config.vi = match value.as_str() {
+                    config.vi = match value.text() {
                         Some("vi") => true,
                         Some("emacs") => false,
-                        _ => return Err(wrong("\"emacs\" or \"vi\"")),
+                        _ => return Err(wrong("emacs or vi")),
                     }
                 }
                 "sandbox" => {
-                    config.sandbox = Some(parse_sandbox(value).ok_or_else(|| {
-                        wrong("\"on\", \"offline\", \"off\" or a program and its arguments")
-                    })?);
+                    let sandbox = parse_sandbox(value);
+                    let what = "on, offline, off or a list with a program and its arguments";
+                    config.sandbox = Some(sandbox.ok_or_else(|| wrong(what))?);
                 }
                 "read" | "write" => {
                     // One from here would be another one for each project.
@@ -211,56 +224,55 @@ impl Config {
                     let list = list.ok_or_else(|| {
                         wrong("a list of directories, each with / or ~/ at its start")
                     })?;
-                    match key.as_str() {
+                    match key.name.as_str() {
                         "read" => config.read = list,
                         _ => config.write = list,
                     }
                 }
                 "auto" => {
-                    let example = "an object such as {\"steps\": 500, \"minutes\": 480}";
-                    for (name, value) in value.as_object().ok_or_else(|| wrong(example))? {
-                        let number = value.as_u64().and_then(|n| u32::try_from(n).ok());
-                        let number = number.filter(|n| *n > 0);
-                        let text = match name.as_str() {
-                            "steps" | "minutes" if number.is_none() => "must be a number above 0",
-                            "steps" => {
-                                config.auto_steps = number;
-                                continue;
-                            }
-                            "minutes" => {
-                                config.auto_minutes = number;
-                                continue;
-                            }
-                            _ => "is not known, there are \"minutes\" and \"steps\"",
-                        };
-                        return Err(error(&[key, name], format!("{name:?} {text}")));
+                    let example = "limits, for example {steps: 500, minutes: 480}";
+                    for (name, value) in value.map().ok_or_else(|| wrong(example))? {
+                        let number = value.count().and_then(|n| u32::try_from(n).ok());
+                        match name.name.as_str() {
+                            "steps" => config.auto_steps = number,
+                            "minutes" => config.auto_minutes = number,
+                            _ => return Err(unknown(name, &["minutes", "steps"])),
+                        }
+                        if number.is_none() {
+                            return Err(self::wrong(name, "a number above 0"));
+                        }
                     }
                 }
                 "thinking" => {
-                    config.thinking = value.as_bool().ok_or_else(|| wrong("true or false"))?;
+                    config.thinking = value.bool().ok_or_else(|| wrong("true or false"))?;
                 }
-                _ => {
-                    let text = "is not known, there are \"agent\", \"agents\", \"auto\", \"editor\", \
-                                \"model\", \"models\", \"read\", \"sandbox\", \"thinking\" \
-                                and \"write\"";
-                    return Err(error(&[key], format!("{key:?} {text}")));
-                }
+                _ => return Err(unknown(key, &KEYS)),
             }
         }
         if config.agent != OWN_AGENT
             && let Err(message) = config.command(&config.agent)
         {
-            return Err(error(&["agent"], message));
+            return Err(error(line_of("agent"), message));
         }
         match &config.model {
-            Some(name) if !config.models.contains_key(name) => {
+            Some(name) if config.server_of(name).is_none() => {
                 let text = format!("there is no model {name:?} in \"models\"");
-                return Err(error(&["model"], text));
+                return Err(error(line_of("model"), text));
             }
             Some(_) => {}
             None => config.model = config.models.keys().next().cloned(),
         }
         Ok(config)
+    }
+
+    /// The entry in `models` that a name means: its own, or the one of its server.
+    pub fn server_of(&self, name: &str) -> Option<&str> {
+        let is_it = |entry: &&String| {
+            let rest = name.strip_prefix(entry.as_str());
+            rest.is_some_and(|rest| rest.is_empty() || (rest.len() > 1 && rest.starts_with('/')))
+        };
+        let names = self.models.keys().filter(is_it);
+        names.max_by_key(|name| name.len()).map(String::as_str)
     }
 
     /// The command of an agent. The error says which ones there are.
@@ -274,90 +286,133 @@ impl Config {
     }
 }
 
-/// A model. The error has the field, if it is one, and what is wrong.
-fn parse_model(value: &Value) -> Result<Model, (Option<String>, String)> {
-    let example = "must have \"url\" and \"model\", for example {\"url\": \
-                   \"http://localhost:8000/v1\", \"model\": \"name\"}";
-    let fields = value.as_object().ok_or((None, example.to_string()))?;
+/// All keys of the file, and those of a model.
+const KEYS: [&str; 12] = [
+    "agent", "agents", "auto", "editor", "effort", "mode", "model", "models", "read", "sandbox",
+    "thinking", "write",
+];
+const MODEL_KEYS: [&str; 8] = [
+    "context", "efforts", "key", "key_env", "model", "request", "thoughts", "url",
+];
+
+fn error(line: usize, message: impl Into<String>) -> ConfigError {
+    let message = message.into();
+    ConfigError { line, message }
+}
+
+fn wrong(key: &Key, what: &str) -> ConfigError {
+    error(key.line, format!("{:?} must be {what}", key.name))
+}
+
+fn unknown(key: &Key, all: &[&str]) -> ConfigError {
+    let text = format!("{:?} is not known, there are: {}", key.name, all.join(", "));
+    error(key.line, text)
+}
+
+fn parse_model(name: &Key, value: &Node) -> Result<Model, ConfigError> {
+    let example = "must have a \"url\", for example http://localhost:8000/v1";
+    let no_url = || error(name.line, format!("{:?} {example}", name.name));
     let mut model = Model {
         url: String::new(),
-        model: String::new(),
+        model: None,
+        key: None,
         key_env: None,
         context: None,
         request: Map::new(),
+        efforts: None,
         thoughts: true,
     };
-    for (key, value) in fields {
-        let wrong = |what: &str| (Some(key.clone()), format!("{key:?} must be {what}"));
-        let text = || {
-            value
-                .as_str()
-                .filter(|text| !text.is_empty())
-                .map(str::to_string)
-        };
-        match key.as_str() {
-            "url" => model.url = text().ok_or_else(|| wrong("an address"))?,
-            "model" => model.model = text().ok_or_else(|| wrong("the server's name for it"))?,
-            "key_env" => {
-                let name = text().ok_or_else(|| wrong("the name of an environment variable"))?;
-                model.key_env = Some(name);
-            }
+    for (key, value) in value.map().ok_or_else(no_url)? {
+        let wrong = |what: &str| wrong(key, what);
+        let text = |what: &str| value.text().map(str::to_string).ok_or_else(|| wrong(what));
+        match key.name.as_str() {
+            "url" => model.url = text("an address")?,
+            "model" => model.model = Some(text("the server's name for it")?),
+            "key" => model.key = Some(text("the key of the server")?),
+            "key_env" => model.key_env = Some(text("the name of an environment variable")?),
             "context" => {
-                let size = value.as_u64().filter(|size| *size > 0);
+                let size = value.count();
                 model.context = Some(size.ok_or_else(|| wrong("a number of tokens"))?);
             }
             "request" => {
-                let fields = value.as_object();
-                model.request = fields.ok_or_else(|| wrong("an object, {…}"))?.clone();
+                let fields = value.map();
+                let fields = fields.ok_or_else(|| wrong("fields and their values"))?;
+                model.request = yaml::object(fields);
             }
+            "efforts" => model.efforts = Some(parse_efforts(key, value)?),
             "thoughts" => {
-                model.thoughts = value.as_bool().ok_or_else(|| wrong("true or false"))?;
+                model.thoughts = value.bool().ok_or_else(|| wrong("true or false"))?;
             }
-            _ => {
-                let text = "is not known, there are \"context\", \"key_env\", \"model\", \
-                            \"request\", \"thoughts\" and \"url\"";
-                return Err((Some(key.clone()), format!("{key:?} {text}")));
-            }
+            _ => return Err(unknown(key, &MODEL_KEYS)),
+        }
+        if model.key.is_some() && model.key_env.is_some() {
+            let text = "there can be \"key\" or \"key_env\", not both";
+            return Err(error(key.line, text));
         }
     }
-    if model.url.is_empty() || model.model.is_empty() {
-        return Err((None, example.into()));
+    if model.url.is_empty() {
+        return Err(no_url());
     }
     Ok(model)
 }
 
-fn parse_sandbox(value: &Value) -> Option<Sandbox> {
-    let words = match value {
-        Value::Bool(true) => return Some(Sandbox::On),
-        Value::Bool(false) => return Some(Sandbox::Off),
-        Value::String(text) => {
-            return match text.as_str() {
-                "on" => Some(Sandbox::On),
-                "offline" => Some(Sandbox::Offline),
-                "off" => Some(Sandbox::Off),
-                _ => None,
-            };
-        }
-        value => value.as_array()?,
+/// Names that the server knows, or names with what they add to a request.
+fn parse_efforts(key: &Key, value: &Node) -> Result<Efforts, ConfigError> {
+    let what = "a list such as [low, high], or names with the fields of a request";
+    let efforts: Option<Efforts> = match value.map() {
+        Some(map) => map
+            .iter()
+            .map(|(name, fields)| Some((name.name.clone(), yaml::object(fields.map()?))))
+            .collect(),
+        None => words_of(value).map(|names| names.iter().map(|name| effort(name)).collect()),
     };
-    let word = |word: &Value| match word {
-        Value::String(word) => Some(Word::One(word.clone())),
-        word => words_of(word).map(Word::Each),
+    let efforts = efforts.ok_or_else(|| wrong(key, what))?;
+    if efforts.iter().any(|(name, _)| name == DEFAULT_EFFORT) {
+        let text = format!("{DEFAULT_EFFORT:?} is always there, it adds nothing");
+        return Err(error(key.line, text));
+    }
+    Ok(efforts)
+}
+
+/// An effort in the way that most servers know.
+pub fn effort(name: &str) -> (String, Map<String, Value>) {
+    let value = Value::String(name.into());
+    (
+        name.into(),
+        Map::from_iter([("reasoning_effort".into(), value)]),
+    )
+}
+
+fn parse_sandbox(value: &Node) -> Option<Sandbox> {
+    match value.bool() {
+        Some(true) => return Some(Sandbox::On),
+        Some(false) => return Some(Sandbox::Off),
+        None if value.text() == Some("offline") => return Some(Sandbox::Offline),
+        None => {}
+    }
+    let word = |word: &Node| match &word.kind {
+        Kind::List(_) => words_of(word).map(Word::Each),
+        Kind::Text(word) => Some(Word::One(word.clone())),
+        _ => word.text().map(|word| Word::One(word.into())),
     };
-    let words: Vec<Word> = words.iter().map(word).collect::<Option<_>>()?;
+    let words: Vec<Word> = value.list()?.iter().map(word).collect::<Option<_>>()?;
     let is_program = matches!(words.first(), Some(Word::One(name)) if !name.is_empty());
     is_program.then_some(Sandbox::Own(words))
 }
 
-fn words_of(value: &Value) -> Option<Vec<String>> {
-    let words = value.as_array()?.iter();
+fn words_of(value: &Node) -> Option<Vec<String>> {
+    let words = value.list()?.iter();
     words
-        .map(|word| word.as_str().map(str::to_string))
+        .map(|word| match &word.kind {
+            // An argument can be empty.
+            Kind::Text(word) => Some(word.clone()),
+            _ => word.text().map(str::to_string),
+        })
         .collect()
 }
 
-/// A list of strings that is not empty, and names a program.
-fn words(value: &Value) -> Option<Vec<String>> {
+/// A list of texts that is not empty, and names a program.
+fn words(value: &Node) -> Option<Vec<String>> {
     let words = words_of(value)?;
     words
         .first()
@@ -365,68 +420,23 @@ fn words(value: &Value) -> Option<Vec<String>> {
         .then_some(words)
 }
 
-/// A key and the line it is in.
-#[derive(Debug, PartialEq, Eq)]
-struct Key {
-    /// The keys around it, and the key itself.
-    path: Vec<String>,
-    line: usize,
+/// The configuration file. `None` if there is none.
+pub fn config_file() -> Result<Option<PathBuf>, String> {
+    dir_for("XDG_CONFIG_HOME", ".config").map_or(Ok(None), |dir| file_in(&dir))
 }
 
-/// All keys of a text that is JSON, in order. `serde_json` does not tell where they
-/// are. Those in arrays are left out.
-fn keys(text: &str) -> Vec<Key> {
-    let mut out = Vec::new();
-    // The key that each open object or array is the value of.
-    let mut open: Vec<Option<String>> = Vec::new();
-    let mut last: Option<String> = None;
-    let mut line = 1;
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        let mut len = c.len_utf8();
-        match c {
-            '\n' => line += 1,
-            '{' => open.push(last.take()),
-            '[' => {
-                last = None;
-                open.push(None);
-            }
-            '}' | ']' => {
-                open.pop();
-                last = None;
-            }
-            ',' => last = None,
-            '"' => {
-                let mut escaped = false;
-                let end = rest.char_indices().skip(1).find(|(_, c)| {
-                    let is_end = *c == '"' && !escaped;
-                    escaped = *c == '\\' && !escaped;
-                    is_end
-                });
-                len = end.map_or(rest.len(), |(at, _)| at + 1);
-                let (string, after) = rest.split_at_checked(len).unwrap_or((rest, ""));
-                if after.trim_start().starts_with(':') {
-                    let key: String = serde_json::from_str(string).unwrap_or_default();
-                    // The first one has no key.
-                    let around = open.iter().skip(1).cloned().collect::<Option<Vec<_>>>();
-                    if let Some(mut path) = around {
-                        path.push(key.clone());
-                        out.push(Key { path, line });
-                    }
-                    last = Some(key);
-                }
-            }
-            _ => {}
-        }
-        rest = rest.get(len..).unwrap_or_default();
+fn file_in(dir: &Path) -> Result<Option<PathBuf>, String> {
+    let files = FILES.iter().map(|name| dir.join(name));
+    // Also a link to nowhere: then the error says so.
+    let mut files = files.filter(|path| path.symlink_metadata().is_ok());
+    match (files.next(), files.next()) {
+        (Some(one), Some(other)) => Err(format!(
+            "there are two configuration files, remove one: {} and {}",
+            one.display(),
+            other.display()
+        )),
+        (file, _) => Ok(file),
     }
-    out
-}
-
-/// The configuration file. `None` without a home directory.
-pub fn config_file() -> Option<PathBuf> {
-    let dir = dir_for("XDG_CONFIG_HOME", ".config")?;
-    Some(dir.join("config.json"))
 }
 
 /// The directory for the history, logs and rescued transcripts. `None` without a
@@ -471,7 +481,9 @@ mod tests {
 
     #[test]
     fn a_configuration() {
-        assert_eq!(Config::parse("{}"), Ok(Config::default()));
+        for nothing in ["{}", "", "# nothing\n"] {
+            assert_eq!(Config::parse(nothing), Ok(Config::default()));
+        }
         let text = r#"{
             "agent": "other", "editor": "vi", "thinking": false,
             "agents": { "other": ["env", "A={\"b\": 1}", "x"] }
@@ -504,6 +516,140 @@ mod tests {
         assert_eq!(Config::parse(r#"{"agent": "yach"}"#).unwrap().model, None);
     }
 
+    /// The same in YAML, with what is new there.
+    #[test]
+    fn a_configuration_in_yaml() {
+        let config = Config::parse(
+            r#"
+agent: yach
+model: local/Some/Model:high   # one of the server's list
+mode: auto
+effort: high
+thinking: off
+agents:
+  other: [other-agent, --level, 5, ""]
+models:
+  local:
+    url: http://127.0.0.1:8000/v1
+    key: 1234
+  cloud:
+    url: https://y/v1
+    model: z
+    key_env: K
+    efforts:
+      off: {chat_template_kwargs: {enable_thinking: false}}
+      deep: {budget: 5}
+  plain: {url: "http://x", efforts: [low, high]}
+sandbox: offline
+read:
+- ~/notes
+write: [/a]
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.model.as_deref(), Some("local/Some/Model:high"));
+        assert_eq!(config.server_of("local/Some/Model:high"), Some("local"));
+        assert_eq!(config.server_of("cloud"), Some("cloud"));
+        for wrong in ["localx", "local/", "x/local", ""] {
+            assert_eq!(config.server_of(wrong), None, "{wrong}");
+        }
+        assert_eq!(config.command("other").unwrap()[2..], ["5", ""]);
+        assert_eq!(
+            (config.mode.as_deref(), config.effort.as_deref()),
+            (Some("auto"), Some("high"))
+        );
+        assert!(!config.thinking && config.sandbox == Some(Sandbox::Offline));
+        assert_eq!(
+            (config.read[0].as_str(), config.write.len()),
+            ("~/notes", 1)
+        );
+        let local = &config.models["local"];
+        assert_eq!((local.key.as_deref(), &local.model), (Some("1234"), &None));
+        assert_eq!(local.efforts, None);
+        let efforts = config.models["cloud"].efforts.as_ref().unwrap();
+        assert_eq!((efforts[0].0.as_str(), efforts.len()), ("off", 2));
+        assert_eq!(
+            Value::Object(efforts[0].1.clone()),
+            serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}})
+        );
+        let efforts = config.models["plain"].efforts.as_ref().unwrap();
+        assert_eq!(efforts[1].1["reasoning_effort"], "high");
+
+        for (text, line, part) in [
+            (
+                "models:\n  a:\n    url: x\n    key: k\n    key_env: K",
+                5,
+                "not both",
+            ),
+            (
+                "models:\n  a:\n    url: x\n    efforts: 5",
+                4,
+                "\"efforts\" must be",
+            ),
+            (
+                "models:\n  a:\n    url: x\n    efforts: [default]",
+                4,
+                "always there",
+            ),
+            (
+                "models:\n  a:\n    url: x\n    efforts: {a: 1}",
+                4,
+                "\"efforts\" must be",
+            ),
+            ("models: {a: {url: x}}\nmodel: b/c", 2, "no model"),
+            ("mode: night", 1, "\"mode\" must be"),
+            ("effort: []", 1, "\"effort\" must be"),
+        ] {
+            let error = Config::parse(text).expect_err(text);
+            assert_eq!(error.line, line, "{text}: {error}");
+            assert!(error.message.contains(part), "{text}: {error}");
+        }
+    }
+
+    /// The example has every key, and the documentation says something about each.
+    #[test]
+    fn the_documentation() {
+        let example = include_str!("../docs/config.yaml");
+        let config = Config::parse(example).unwrap();
+        assert_eq!(config.model.as_deref(), Some("local"));
+        let docs = include_str!("../docs/CONFIG.md");
+        for key in KEYS.iter().chain(&MODEL_KEYS) {
+            assert!(
+                docs.contains(&format!("\n| `{key}` |")),
+                "{key} in CONFIG.md"
+            );
+            let is_it = |line: &str| line.trim_start().starts_with(&format!("{key}:"));
+            assert!(example.lines().any(is_it), "{key} in config.yaml");
+        }
+        // Every piece of YAML in it can be used.
+        let pieces = docs.split("```yaml\n").skip(1);
+        for piece in pieces.map(|piece| piece.split("```").next().unwrap()) {
+            yaml::parse(piece).unwrap_or_else(|e| panic!("{piece}: {e}"));
+        }
+    }
+
+    #[test]
+    fn one_file_only() {
+        let dir = std::env::temp_dir().join(format!("yach-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let found = || file_in(&dir).map(|file| file.map(|f| f.strip_prefix(&dir).unwrap().into()));
+        assert_eq!(found(), Ok(None));
+        for name in FILES {
+            std::fs::write(dir.join(name), "").unwrap();
+            assert_eq!(found(), Ok(Some(PathBuf::from(name))));
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        for name in ["config.json", "config.yaml"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let both = found().unwrap_err();
+        assert!(
+            both.contains("config.yaml and ") && both.contains("config.json"),
+            "{both}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn limits_of_auto() {
         let config = Config::parse(r#"{"auto": {"steps": 5, "minutes": 60}}"#).unwrap();
@@ -512,7 +658,7 @@ mod tests {
             (Some(5), Some(60))
         );
         for (wrong, part) in [
-            ("1", "\"auto\" must be an object"),
+            ("1", "\"auto\" must be limits"),
             ("{\"steps\": 0}", "\"steps\" must be"),
             ("{\"minutes\": \"1\"}", "\"minutes\" must be"),
             ("{\"hours\": 1}", "\"hours\" is not known"),
@@ -553,8 +699,8 @@ mod tests {
             "[]",
             "[\"\"]",
             "[[\"a\"]]",
-            "[\"a\", 1]",
-            "[\"a\", [1]]",
+            "[\"a\", null]",
+            "[\"a\", [{}]]",
         ] {
             assert!(sandbox(wrong).is_err(), "{wrong}");
         }
@@ -564,18 +710,18 @@ mod tests {
     #[test]
     fn errors_name_the_line_and_the_key() {
         for (text, line, part) in [
-            ("", 1, "not JSON"),
-            ("{\n\"agent\": \"goose\",\n}", 3, "not JSON"),
-            ("[]", 1, "object"),
+            ("[]", 1, "must have keys"),
+            ("nonsense", 1, "must have keys"),
+            ("agent: goose\nagent: yach", 2, "twice"),
             ("{\n\n\"edtor\": 1}", 3, "\"edtor\" is not known"),
-            ("{\"a\\u0067ent\":\n 1}", 1, "\"agent\" must be"),
+            ("{\"a\\u0067ent\":\n []}", 1, "\"agent\" must be"),
             ("{\n\"agent\": \"x\"}", 2, "no agent \"x\""),
             (
                 "{\"agents\": {},\n\"editor\": \"nano\"}",
                 2,
                 "\"editor\" must be",
             ),
-            ("{\n\"thinking\": \"off\"}", 2, "\"thinking\" must be"),
+            ("{\n\"thinking\": \"no\"}", 2, "\"thinking\" must be"),
             ("{\n\"agents\": []}", 2, "\"agents\" must be"),
             (
                 "{\"agents\": {\n\"a\": [\"x\"],\n\"b\": []}}",
@@ -583,7 +729,7 @@ mod tests {
                 "\"b\" must be",
             ),
             ("{\"agents\": {\n\"a\": [\"\"]}}", 2, "\"a\" must be"),
-            ("{\"agents\": {\n\"a\": [\"x\", 1]}}", 2, "\"a\" must be"),
+            ("{\"agents\": {\n\"a\": [\"x\", null]}}", 2, "\"a\" must be"),
             ("{\"agents\": {\n\"a\": \"x y\"}}", 2, "\"a\" must be"),
             // The same key in two places is found in the right one.
             (
@@ -600,19 +746,19 @@ mod tests {
             ("{\n\"models\": 1}", 2, "\"models\" must be"),
             ("{\"models\": {\n\"a\": 1}}", 2, "\"a\" must have"),
             (
-                "{\"models\": {\n\"a\": {\"url\": \"http://x\"}}}",
+                "{\"models\": {\n\"a\": {\"model\": \"x\"}}}",
                 2,
                 "\"a\" must have",
             ),
             (
-                "{\"models\": {\"a\": {\n\"url\": 1}}}",
+                "{\"models\": {\"a\": {\n\"url\": []}}}",
                 2,
                 "\"url\" must be",
             ),
             (
-                "{\"models\": {\"a\": {\n\"key\": \"x\"}}}",
+                "{\"models\": {\"a\": {\n\"kye\": \"x\"}}}",
                 2,
-                "\"key\" is not known",
+                "\"kye\" is not known",
             ),
             (
                 "{\"models\": {\"a\": {\n\"context\": 0}}}",

@@ -67,9 +67,9 @@ open ones: that is accepted.
 **In the configuration (decided).** `write` includes reading. Both only in the user's own file,
 never in one that comes with a project:
 
-```json
-"read": ["~/notes"],
-"write": ["~/work/sl-liner"]
+```yaml
+read: [~/notes]
+write: [~/work/sl-liner]
 ```
 
 A directory in `write` is a project as the first one is. It cannot be the home directory or above
@@ -230,7 +230,7 @@ configuration gets no command without it.
 
 - `/sandbox` shows and changes it, for this session and from the next command on. The status line
   has it too, and a click there does the same.
-- `"sandbox": "on"`, `"offline"` or `"off"` in the configuration is what a session starts with.
+- `sandbox: on`, `offline` or `off` in the configuration is what a session starts with.
 - **Caches** are what tools have downloaded or built: `registry` and `git` in `$CARGO_HOME`,
   `$XDG_CACHE_HOME` (`~/.cache`), `$GOMODCACHE` (`~/go/pkg`), `~/.npm` and `~/Library/Caches`. Not
   `~/.cargo/bin`: what is in there runs later. So `cargo install` fails.
@@ -263,9 +263,9 @@ A list is a command that is put in front instead. A list inside of the list is r
 directory that the work is in. In it `{project}` is the directory and `{n}` its number, from 1.
 `{tmp}` is the directory for temporary files.
 
-```json
-"sandbox": ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-            "--bind", "{tmp}", "{tmp}", ["--bind", "{project}", "{project}"], "--"]
+```yaml
+sandbox: [bwrap, --ro-bind, /, /, --dev, /dev, --proc, /proc,
+          --bind, "{tmp}", "{tmp}", [--bind, "{project}", "{project}"], --]
 ```
 
 `sh -c COMMAND` follows. yach knows nothing about the program, so there is no `offline` then. If

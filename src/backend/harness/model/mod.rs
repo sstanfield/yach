@@ -9,17 +9,22 @@ use self::http::Target;
 
 /// A model on a server. Nothing in the code knows a model or a server by its name: what
 /// one needs is in these fields.
+#[derive(Clone)]
 pub struct Model {
-    /// The user's name for it.
+    /// The user's name for it, or `SERVER/ID` for one that is only in the server's list.
     pub name: String,
+    /// The name of the entry that says how to reach the server.
+    pub server: String,
     pub target: Target,
-    /// The server's name for it.
+    /// The server's name for it. Empty as long as the user has to take one.
     pub id: String,
     pub key: Option<String>,
     /// Tokens that fit in the context.
     pub context: Option<u64>,
     /// Added to each request, `null` removes a field.
     pub request: Map<String, Value>,
+    /// How much it can think: names, and what each adds to a request.
+    pub efforts: Vec<(String, Map<String, Value>)>,
     /// Send its thoughts back to it.
     pub thoughts: bool,
 }
@@ -38,12 +43,57 @@ impl Model {
         }
         Ok(Self {
             name: name.into(),
+            server: name.into(),
             target: Target::parse(url)?,
             id: id.into(),
             key,
             context: None,
             request: Map::new(),
+            efforts: Vec::new(),
             thoughts: true,
         })
+    }
+
+    /// Whether the user wrote it down, and not only its server.
+    pub fn is_entry(&self) -> bool {
+        self.name == self.server
+    }
+
+    pub fn has_server_of(&self, other: &Self) -> bool {
+        self.target == other.target && self.key == other.key
+    }
+
+    /// Another model of the same server. The size of the context is that of this one only,
+    /// unless this is no certain model.
+    pub fn other(&self, id: &str, context: Option<u64>) -> Self {
+        let own = self.context.filter(|_| self.id.is_empty());
+        Self {
+            name: format!("{}/{id}", self.server),
+            id: id.into(),
+            context: own.or(context),
+            ..self.clone()
+        }
+    }
+
+    pub fn effort(&self, name: &str) -> Option<&Map<String, Value>> {
+        let found = self.efforts.iter().find(|(effort, _)| effort == name);
+        found.map(|(_, fields)| fields)
+    }
+
+    /// The same model, with what this effort adds to a request.
+    pub fn with_effort(&self, name: Option<&str>) -> Self {
+        let mut model = self.clone();
+        for (name, value) in name
+            .and_then(|name| self.effort(name))
+            .into_iter()
+            .flatten()
+        {
+            match (model.request.get_mut(name), value) {
+                // One switch of several, as in `chat_template_kwargs`.
+                (Some(Value::Object(old)), Value::Object(new)) => old.extend(new.clone()),
+                _ => drop(model.request.insert(name.clone(), value.clone())),
+            }
+        }
+        model
     }
 }

@@ -15,6 +15,7 @@ use super::context::{self, Context, LOST};
 use super::model::Model;
 use super::model::chat::{self, Delta, Parser, RawCall, Reply};
 use super::model::http::{self, Piece};
+use super::models;
 use super::permission::{self, Decision, Mode, Rules};
 use super::places;
 use super::repair;
@@ -344,11 +345,11 @@ impl Turns {
         cancel: &Cancel,
         tokens: &mut Tokens,
     ) -> (String, StopReason) {
-        let common = Arc::clone(&self.common);
-        let Some(model) = common.models.get(self.session.settings().model) else {
-            return (String::new(), StopReason::Error("there is no model".into()));
+        let model = match self.model(cancel) {
+            Ok(model) => model,
+            Err(why) => return (String::new(), why.into()),
         };
-        match self.compact(model, Reason::User(focus), cancel, tokens) {
+        match self.compact(&model, Reason::User(focus), cancel, tokens) {
             Ok(true) => (String::new(), StopReason::Done),
             Ok(false) => {
                 let size = self.context.size();
@@ -506,10 +507,11 @@ impl Turns {
                 return StopReason::MaxRequests;
             }
             steps += 1;
-            let common = Arc::clone(&self.common);
-            let Some(model) = common.models.get(settings.model) else {
-                return StopReason::Error("there is no model".into());
+            let model = match self.model(cancel) {
+                Ok(model) => model,
+                Err(why) => return why.into(),
             };
+            let model = &model;
             let reply = match self.next_answer(model, cancel, tokens) {
                 Ok(reply) => reply,
                 Err(why) => return why.into(),
@@ -564,6 +566,35 @@ impl Turns {
     }
 
     // ----- the model -----
+
+    /// The one that the user has chosen, and as much as it should think.
+    fn model(&self, cancel: &Cancel) -> Result<Model, Failure> {
+        let chosen = self.session.settings();
+        let models = &self.common.models;
+        let known = || models.get(chosen.model);
+        let mut model = known().ok_or_else(|| Failure::Final("there is no model".into()))?;
+        if model.id.is_empty() {
+            // The server may be there now, or have only one.
+            let list = models::list(&model, || cancel.is_cancelled());
+            let list = list.ok_or(Failure::Cancelled)?;
+            let list = list.map_err(|why| {
+                let hint = "Or write \"model\" into the configuration";
+                Failure::Final(format!("no model is chosen, and {why}. {hint}"))
+            })?;
+            models.learn(&model, &list);
+            let options = super::options(&self.common, &self.id, &chosen);
+            self.send(options);
+            model = known().ok_or(Failure::Cancelled)?;
+            if model.id.is_empty() {
+                let (server, count) = (model.target.authority(), list.len());
+                return Err(Failure::Final(match count {
+                    0 => format!("{server} has no models"),
+                    _ => format!("{server} has {count} models, take one with /model"),
+                }));
+            }
+        }
+        Ok(model.with_effort(chosen.effort.as_deref()))
+    }
 
     /// The next answer to all that was said, with room for it.
     fn next_answer(
@@ -927,7 +958,7 @@ fn refused(model: &Model, status: u16, later: Option<Duration>, body: &[u8]) -> 
             Failure::Later(format!("{server} cannot answer now: {said}"), later)
         }
         401 | 403 => Failure::Final(format!(
-            "{server} does not accept the key: {said}. Check \"key_env\" of the model {:?}",
+            "{server} does not accept the key: {said}. Check \"key\" or \"key_env\" of the model {:?}",
             model.name
         )),
         404 => Failure::Final(format!(

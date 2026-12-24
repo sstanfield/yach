@@ -8,13 +8,17 @@ use std::time::Duration;
 
 use yach::app;
 use yach::backend::acp::AcpBackend;
-use yach::backend::harness::{HarnessBackend, Settings, model, sandbox};
+use yach::backend::harness::{HarnessBackend, Mode, Settings, model, sandbox};
 use yach::backend::{Backend, Tap, Way};
 use yach::cli::{self, Action, Agent};
 use yach::config::{self, Config, Sandbox, Word};
 use yach::log::ProtocolLog;
 use yach::model::SessionId;
 use yach::ui::sanitize::SafeText;
+
+/// How much a model can think if the configuration does not say it. Most servers know
+/// these, and one that does not says so.
+const EFFORTS: [&str; 5] = ["none", "low", "medium", "high", "xhigh"];
 
 /// Exit code for wrong arguments, as most programs use.
 const USAGE_ERROR: u8 = 2;
@@ -69,7 +73,7 @@ struct Setup {
 
 fn setup(agent: Agent) -> Result<Setup, String> {
     let cwd = std::env::current_dir().map_err(|err| format!("no current directory: {err}"))?;
-    let config = match config::config_file() {
+    let config = match config::config_file()? {
         Some(path) => Config::load(&path)?,
         None => Config::default(),
     };
@@ -96,12 +100,15 @@ fn setup(agent: Agent) -> Result<Setup, String> {
 /// What the agent that is built in needs, from the configuration.
 fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
     let mut models = Vec::new();
+    let first = config.model.as_deref().unwrap_or_default();
+    let used = config.server_of(first);
     for (name, model) in &config.models {
+        let is_used = Some(name.as_str()) == used;
         let key = match &model.key_env {
             // Only the one that is used has to be there.
             Some(variable) => match std::env::var(variable) {
                 Ok(key) => Some(key.trim().to_string()),
-                Err(_) if Some(name) != config.model.as_ref() => continue,
+                Err(_) if !is_used => continue,
                 Err(_) => {
                     return Err(format!(
                         "the model {name:?} needs a key, but the environment variable \
@@ -109,28 +116,38 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
                     ));
                 }
             },
-            None => None,
+            None => model.key.clone(),
         };
-        let mut made = model::Model::new(name, &model.url, &model.model, key)?;
+        let id = model.model.as_deref().unwrap_or_default();
+        let mut made = model::Model::new(name, &model.url, id, key)?;
         made.context = model.context;
         made.request = model.request.clone();
+        made.efforts = match &model.efforts {
+            Some(efforts) => efforts.clone(),
+            None => EFFORTS.map(config::effort).into(),
+        };
         made.thoughts = model.thoughts;
         // The first one is used.
-        let at = if Some(name) == config.model.as_ref() {
-            0
+        if is_used {
+            let id = first.strip_prefix(&format!("{name}/"));
+            let other = id.map(|id| made.other(id, None));
+            models.insert(0, made);
+            other.into_iter().for_each(|other| models.insert(0, other));
         } else {
-            models.len()
-        };
-        models.insert(at, made);
+            models.push(made);
+        }
     }
     if models.is_empty() {
         return Err(
-            "the agent \"yach\" needs a model in the configuration file, \
-                    yach --help has an example"
+            "the agent \"yach\" needs an entry in \"models\" in the configuration \
+                    file, yach --help has an example"
                 .into(),
         );
     }
     let mut settings = Settings::new(models);
+    let mode = config.mode.as_deref().map(Mode::from_value);
+    settings.mode = mode.flatten().unwrap_or_default();
+    settings.effort.clone_from(&config.effort);
     settings.outputs = config::state_dir().map(|dir| dir.join("outputs"));
     settings.sessions = config::state_dir().map(|dir| dir.join("sessions"));
     settings.hidden = config

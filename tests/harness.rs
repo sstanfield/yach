@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use yach::backend::BackendError;
 use yach::backend::harness::model::Model;
 use yach::backend::harness::sandbox::{Setting, Word};
-use yach::backend::harness::{HarnessBackend, Settings};
+use yach::backend::harness::{HarnessBackend, Mode, Settings};
 use yach::model::*;
 
 /// A project directory that goes away.
@@ -994,7 +994,11 @@ fn a_server_with_problems() {
 
     // Errors that another try does not change. The session goes on after them.
     for (status, body, part) in [
-        (401, r#"{"error": "no key"}"#, "no key. Check \"key_env\""),
+        (
+            401,
+            r#"{"error": "no key"}"#,
+            "no key. Check \"key\" or \"key_env\"",
+        ),
         (
             404,
             r#"{"error": {"message": "no such model"}}"#,
@@ -1171,6 +1175,172 @@ fn the_key_is_secret() {
     assert_eq!((logs, sessions), (1, 1), "the protocol log and the session");
 }
 
+/// The whole program with a file in YAML: the key, the model and the effort arrive.
+#[test]
+fn a_configuration_in_yaml() {
+    let project = Project::new();
+    let server = steps(vec![]);
+    let config = project.0.join("config/yach");
+    fs::create_dir_all(&config).unwrap();
+    let yaml = format!(
+        "agent: yach\nmodel: m/y   # not the one of the entry\neffort: high\nmodels:\n  m:\n    \
+         url: {}\n    model: x\n    key: file-key\n",
+        server.url()
+    );
+    fs::write(config.join("config.yaml"), yaml).unwrap();
+    let run = || {
+        let mut yach = Process::new(env!("CARGO_BIN_EXE_yach"));
+        yach.args(["-p", "go"]);
+        yach.env("XDG_CONFIG_HOME", project.0.join("config"));
+        yach.env("XDG_STATE_HOME", project.0.join("state"));
+        let out = yach.current_dir(project.cwd()).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (code, err) = run();
+    assert_eq!(code, Some(0), "{err}");
+    assert!(server.heads()[0].contains("Bearer file-key"));
+    let body: Value = serde_json::from_str(&server.bodies()[0]).unwrap();
+    let sent = (&body["model"], &body["reasoning_effort"]);
+    assert_eq!(sent, (&json!("y"), &json!("high")));
+
+    fs::write(config.join("config.json"), "{}").unwrap();
+    let (code, err) = run();
+    assert!(
+        code == Some(1) && err.contains("two configuration files"),
+        "{err}"
+    );
+}
+
+fn list_of(server: &ModelServer, ids: &[&str]) {
+    let list: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({"id": id, "max_model_len": 50_000}))
+        .collect();
+    *server.models.lock().unwrap() = (200, json!({"data": list}).to_string());
+}
+
+fn choose(agent: &mut Agent, option: &str, value: &str) {
+    let session = agent.session.clone();
+    agent.submit(Command::SetOption {
+        session,
+        option: option.into(),
+        value: value.into(),
+    });
+}
+
+/// Wait until an option has this value. Returns what else it could be.
+fn wait_for_option(agent: &mut Agent, id: &str, value: &str) -> Vec<String> {
+    loop {
+        let AgentEvent::Options { options, .. } = agent.next() else {
+            continue;
+        };
+        let option = options.into_iter().find(|o| o.id == id);
+        if let Some(option) = option.filter(|o| o.current == value) {
+            return option.choices.into_iter().map(|c| c.value).collect();
+        }
+    }
+}
+
+/// The configuration names only the server.
+#[test]
+fn models_of_a_server() {
+    let project = Project::new();
+    let server = steps(vec![]);
+    let settings = || {
+        let mut settings = server.settings();
+        settings.models[0].id = String::new();
+        settings.sessions = Some(project.0.join("sessions"));
+        settings
+    };
+    let reason = |agent: &mut Agent| match work(agent, "").1 {
+        StopReason::Error(why) => why,
+        other => format!("{other:?}"),
+    };
+    // It has no list, then it has several, and the user takes one.
+    let mut agent = project.agent(settings());
+    let why = reason(&mut agent);
+    assert!(
+        why.contains("does not list its models: status 404"),
+        "{why}"
+    );
+    list_of(&server, &["a", "b/c:high"]);
+    let why = reason(&mut agent);
+    assert!(why.contains("has 2 models, take one with /model"), "{why}");
+    assert!(server.bodies().is_empty());
+    choose(&mut agent, "model", "m/b/c:high");
+    let choices = wait_for_option(&mut agent, "model", "m/b/c:high");
+    assert_eq!(choices, ["m/a", "m/b/c:high"]);
+    assert_eq!(reason(&mut agent), "Done");
+    let body: Value = serde_json::from_str(&server.bodies()[0]).unwrap();
+    assert_eq!(body["model"], "b/c:high");
+    let id = agent.session.clone();
+    agent.shutdown();
+
+    // The session goes on with it, also when the server does not list it any more.
+    list_of(&server, &["a"]);
+    let mut agent = project.agent(settings());
+    agent.submit(Command::LoadSession {
+        id: id.clone(),
+        cwd: project.cwd(),
+    });
+    agent.session = id;
+    wait_for_option(&mut agent, "model", "m/b/c:high");
+    work(&mut agent, "");
+    assert!(server.bodies()[1].contains("\"model\":\"b/c:high\""));
+    agent.shutdown();
+
+    // With only one there is nothing to choose, and its context is known.
+    let mut agent = project.agent(settings());
+    let (events, _) = work(&mut agent, "");
+    assert!(server.bodies()[2].contains("\"model\":\"a\""));
+    let is_size =
+        |e: &AgentEvent| matches!(e, AgentEvent::Usage { usage, .. } if usage.size == Some(50_000));
+    assert!(events.iter().any(is_size), "{events:?}");
+}
+
+#[test]
+fn efforts_and_the_first_mode() {
+    let project = Project::new();
+    let server = steps(vec![]);
+    let mut settings = server.settings();
+    settings.mode = Mode::Auto;
+    settings.effort = Some("low".into());
+    settings.models[0].efforts = ["low", "high"].map(yach::config::effort).into();
+    let mut other = Model::new("other", &server.url(), "x", None).unwrap();
+    other.efforts = vec![yach::config::effort("high")];
+    settings.models.push(other);
+    let mut agent = project.agent(settings);
+    let session = agent.session.clone();
+    let sent = |agent: &mut Agent| {
+        work(agent, "");
+        let body: Value = serde_json::from_str(server.bodies().last().unwrap()).unwrap();
+        body["reasoning_effort"].clone()
+    };
+    assert_eq!(sent(&mut agent), "low");
+    choose(&mut agent, "effort", "high");
+    let choices = wait_for_option(&mut agent, "effort", "high");
+    assert_eq!(choices, ["default", "low", "high"]);
+    assert_eq!(sent(&mut agent), "high");
+    choose(&mut agent, "effort", "default");
+    assert_eq!(sent(&mut agent), Value::Null);
+    // One that the other model does not have is not sent to it.
+    choose(&mut agent, "effort", "low");
+    choose(&mut agent, "model", "other");
+    wait_for_option(&mut agent, "model", "other");
+    choose(&mut agent, "model", "other");
+    wait_for_option(&mut agent, "mode", "auto");
+    assert_eq!(sent(&mut agent), Value::Null);
+    let wrong = Command::SetOption {
+        session,
+        option: "effort".into(),
+        value: "low".into(),
+    };
+    assert_eq!(
+        agent.backend.submit(wrong),
+        Err(BackendError::UnknownOption)
+    );
+}
+
 #[test]
 fn settings_of_a_session() {
     let project = Project::new();
@@ -1203,6 +1373,11 @@ fn settings_of_a_session() {
     agent.wait_for(is_new);
     work(&mut agent, "");
     assert!(server.bodies()[0].contains("\"model\":\"other-id\""));
+
+    // As the configuration names them.
+    for mode in yach::config::MODES {
+        assert!(Mode::from_value(mode).is_some(), "{mode}");
+    }
 
     // A directory that is not there.
     agent.submit(Command::NewSession {

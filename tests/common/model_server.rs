@@ -58,6 +58,9 @@ pub struct ModelServer {
     pub port: u16,
     /// The head and the body of every request.
     requests: Arc<Mutex<Vec<(String, String)>>>,
+    /// The answer to `GET /models`, a status and a body. None of these requests is in
+    /// `requests`.
+    pub models: Arc<Mutex<(u16, String)>>,
     /// Connections that ended while the answer hung.
     pub left: Arc<AtomicUsize>,
 }
@@ -68,6 +71,7 @@ impl ModelServer {
         let server = Self {
             port: listener.local_addr().unwrap().port(),
             requests: Arc::default(),
+            models: Arc::new(Mutex::new((404, String::new()))),
             left: Arc::default(),
         };
         let script: Arc<Script> = Arc::new(script);
@@ -119,6 +123,13 @@ impl ModelServer {
             if reader.read_line(&mut head).unwrap_or(0) == 0 {
                 return;
             }
+        }
+        if head.starts_with("GET /v1/models ") {
+            let (status, body) = self.models.lock().unwrap().clone();
+            let length = body.len();
+            let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {length}\r\n\r\n");
+            let _ = { &stream }.write_all((head + &body).as_bytes());
+            return;
         }
         let lower = head.to_lowercase();
         let length = lower.split("content-length: ").nth(1).unwrap();

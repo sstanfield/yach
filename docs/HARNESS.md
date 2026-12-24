@@ -267,13 +267,22 @@ tried with first. So that others are easy to add:
 - What has to be sent in another way is a field in the configuration of that server. The
   field `request` is JSON that is added to each request, so a new switch needs no new code:
 
-```json
-"models": {
-  "local": { "url": "http://127.0.0.1:8000/v1", "model": "some-model:low",
-             "key_env": "LOCAL_KEY", "context": 262144,
-             "request": { "chat_template_kwargs": { "enable_thinking": true } } }
-}
+```yaml
+models:
+  local:
+    url: http://127.0.0.1:8000/v1
+    model: some-model
+    key_env: LOCAL_KEY
+    request: {chat_template_kwargs: {enable_thinking: true}}
 ```
+
+- **The server says which models it has.** `GET /models` is sent to every server of the
+  configuration when a session starts, on a thread of its own, and nothing waits for it. Its models
+  can be chosen as `ENTRY/ID`, and it often says how many tokens fit. Without `model` in the entry
+  the user takes one. If the server has only one, that is used. yach never picks one of several: on
+  a local server that could load another model and push out the one in use.
+- **Effort** is a setting of the session with a name, and each name adds fields to a request.
+  `reasoning_effort` is what most servers know, `efforts` can say something else.
 
 - `thoughts` says whether thoughts are sent back, in the field they came in. Yes by default:
   some servers need them between calls, and the others ignore them.
@@ -442,7 +451,7 @@ and the model reads the file with `read`. No YAML crate: only `name` and `descri
 needed, and the guide asks for forgiving parsers anyway. Lines `key: value`, with quotes and
 `>` or `|` blocks. A skill that cannot be read is skipped with a warning.
 
-**B. Commands.** In `config.json`, or `.agents/yach.json` of a trusted project:
+**B. Commands.** In the configuration, or `.agents/yach.json` of a trusted project:
 
 ```json
 "tools": {
@@ -522,6 +531,7 @@ backend/
     turn.rs       the loop
     context.rs    messages, their size, what is left out, prompt
     compact.rs    when room is made, and the summary
+    models.rs     the models of the configuration and of their servers, effort
     session.rs    the file of a session
     permission.rs modes, rules, what "always" covers
     repair.rs     bad calls

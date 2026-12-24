@@ -1,0 +1,58 @@
+# An example for yach, with every key that there is. Copy what you need to
+# ~/.config/yach/config.yaml. docs/CONFIG.md says more.
+
+# The agent to start. "yach" is built in, others are in "agents".
+agent: yach
+
+# Programs that speak the Agent Client Protocol. goose is known without this.
+agents:
+  goose: [goose, acp]
+  opencode: [opencode, acp]
+
+# The interface.
+editor: emacs             # or vi
+thinking: true            # show what the model thinks
+
+# ----- the rest is for the agent "yach" -----
+
+# What a session starts with. /model, /mode, /effort and /sandbox change it.
+model: local
+mode: ask                 # plan, ask, edit or auto
+effort: default
+
+models:
+  # A server on this machine. Without "model", /model shows what it has.
+  local:
+    url: http://127.0.0.1:8000/v1
+    key: not-a-big-secret
+
+  # A certain model, with everything that can be said about it.
+  cloud:
+    url: https://api.example.com/v1
+    model: some-model
+    key_env: EXAMPLE_KEY  # the variable with the key
+    context: 262144       # tokens
+    efforts: [low, high]
+    thoughts: true        # send its thoughts back to it
+    request:              # added to every request
+      temperature: 0.7
+
+  # Efforts of a server that wants them in another way.
+  other:
+    url: http://192.168.1.5:8080/v1
+    efforts:
+      off: {chat_template_kwargs: {enable_thinking: false}}
+      on: {chat_template_kwargs: {enable_thinking: true}}
+
+# Commands run in a sandbox: on, offline (no network), off, or a program.
+sandbox: on
+
+# Directories that may be read without a question, and those to work in.
+read: [~/notes]
+write:
+  - ~/work/a-library
+
+# Limits of a turn in the mode auto. Without them there are none.
+auto:
+  steps: 500
+  minutes: 480

@@ -10,6 +10,7 @@
 mod compact;
 mod context;
 pub mod model;
+mod models;
 mod permission;
 mod places;
 mod repair;
@@ -31,16 +32,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 use self::context::Context;
 use self::model::Model;
-use self::permission::{Mode, Rules};
+use self::models::Models;
+pub use self::permission::Mode;
+use self::permission::Rules;
 use self::sandbox::Sandbox;
 use self::session::{Entry, Journal, Loaded};
 use self::tools::{Cancel, Place, Seen, TICK};
 use self::turn::Turns;
 use super::{Backend, BackendError, EventSink, Tap};
 use crate::model::{
-    AgentCommand, AgentEvent, AgentInfo, Choice, CloseReason, Command, Fate, Features,
-    PermissionAnswer, PermissionId, Request, SessionId, SessionOption, SteerId, StopReason,
-    TurnState,
+    AgentCommand, AgentEvent, AgentInfo, CloseReason, Command, Fate, Features, PermissionAnswer,
+    PermissionId, Request, SessionId, SteerId, StopReason, TurnState,
 };
 
 /// How long files with long output are kept.
@@ -53,6 +55,9 @@ const DROP_GRACE: Duration = Duration::from_secs(2);
 pub struct Settings {
     /// The first one is used until the user takes another. Never empty.
     pub models: Vec<Model>,
+    /// What a session starts with, and how much the model thinks then.
+    pub mode: Mode,
+    pub effort: Option<String>,
     /// For long output. `None` keeps nothing.
     pub outputs: Option<PathBuf>,
     /// For the files of sessions. `None` keeps nothing.
@@ -85,6 +90,8 @@ impl Settings {
     pub fn new(models: Vec<Model>) -> Self {
         Self {
             models,
+            mode: Mode::default(),
+            effort: None,
             outputs: None,
             sessions: None,
             temp: std::env::temp_dir(),
@@ -105,7 +112,9 @@ impl Settings {
 
 /// What all sessions share.
 struct Common {
-    models: Vec<Model>,
+    models: Models,
+    mode: Mode,
+    effort: Option<String>,
     outputs: Option<PathBuf>,
     journals: Option<PathBuf>,
     temp: Option<PathBuf>,
@@ -138,12 +147,14 @@ struct Prompt {
 }
 
 /// What the user has chosen.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct Chosen {
     mode: Mode,
     sandbox: sandbox::State,
     /// Index of the model.
     model: usize,
+    /// Used if the model has it, `None` is the default.
+    effort: Option<String>,
 }
 
 #[derive(Default)]
@@ -183,7 +194,7 @@ impl Session {
     }
 
     fn settings(&self) -> Chosen {
-        self.lock().chosen
+        self.lock().chosen.clone()
     }
 
     /// Wait for a prompt. `None` when the session is closed.
@@ -279,6 +290,8 @@ impl HarnessBackend {
         let (alive, ended) = mpsc::channel();
         let Settings {
             models,
+            mode,
+            effort,
             outputs,
             sessions: journals,
             temp,
@@ -330,7 +343,9 @@ impl HarnessBackend {
         });
         Self {
             common: Arc::new(Common {
-                models,
+                models: Models::new(models),
+                mode,
+                effort,
                 outputs,
                 journals,
                 temp,
@@ -404,16 +419,21 @@ impl HarnessBackend {
                 Entry::Answer { model, .. } => Some(model),
                 _ => None,
             });
-            let model = common.models.iter().position(|m| Some(&m.name) == last);
+            let model = last.and_then(|name| common.models.find(name)).unwrap_or(0);
             let (sandbox, warning) = common.sandbox.start();
             warnings.extend(warning);
             let chosen = Chosen {
-                model: model.unwrap_or_default(),
+                mode: common.mode,
                 sandbox,
-                ..Chosen::default()
+                model,
+                effort: common.effort.clone(),
             };
-            session.lock().chosen = chosen;
-            let keep_thoughts = common.models.get(chosen.model).is_none_or(|m| m.thoughts);
+            session.lock().chosen = chosen.clone();
+            let model = common.models.get(model);
+            let keep_thoughts = model.as_ref().is_none_or(|m| m.thoughts);
+            if let (Some(model), Some(effort)) = (&model, &common.effort) {
+                warnings.extend(models::known_effort(model, effort).err());
+            }
             let is_home = places::has_home(&cwd);
             if is_home {
                 warnings.push(format!(
@@ -454,7 +474,7 @@ impl HarnessBackend {
             turns.send(AgentEvent::SessionStarted {
                 session: id.clone(),
             });
-            turns.send(options(&turns.common, &id, chosen));
+            turns.send(options(&turns.common, &id, &chosen));
             turns.send(AgentEvent::Commands {
                 session: id.clone(),
                 commands: vec![
@@ -473,6 +493,7 @@ impl HarnessBackend {
             warnings
                 .into_iter()
                 .for_each(|text| turns.send(AgentEvent::Warning(text)));
+            ask_servers(&turns.common, &id, &session, &events);
             turns.run();
             drop(guard);
         });
@@ -591,27 +612,41 @@ impl Drop for Guard {
 }
 
 /// The settings of a session, as the user can change them.
-fn options(common: &Common, session: &SessionId, chosen: Chosen) -> AgentEvent {
-    let names = common.models.iter().map(|model| Choice {
-        value: model.name.clone(),
-        name: model.name.clone(),
-        description: Some(format!("{} at {}", model.id, model.target.authority())),
-    });
-    let current = common.models.get(chosen.model);
-    let model = SessionOption {
-        id: "model".into(),
-        name: "Model".into(),
-        category: Some("model".into()),
-        current: current.map(|model| model.name.clone()).unwrap_or_default(),
-        choices: names.collect(),
-    };
+fn options(common: &Common, session: &SessionId, chosen: &Chosen) -> AgentEvent {
+    let mut options = vec![
+        permission::option(chosen.mode),
+        common.sandbox.option(chosen.sandbox),
+        common.models.option(chosen.model),
+    ];
+    let model = common.models.get(chosen.model);
+    options.extend(model.and_then(|m| models::effort_option(&m, chosen.effort.as_deref())));
     AgentEvent::Options {
         session: session.clone(),
-        options: vec![
-            permission::option(chosen.mode),
-            common.sandbox.option(chosen.sandbox),
-            model,
-        ],
+        options,
+    }
+}
+
+/// Learn from every server which models it has, while the session already works. One that
+/// does not answer is no news: only a prompt needs it, and that says what is wrong.
+fn ask_servers(
+    common: &Arc<Common>,
+    id: &SessionId,
+    session: &Arc<Session>,
+    events: &Sender<AgentEvent>,
+) {
+    for server in common.models.servers() {
+        let (common, id) = (Arc::clone(common), id.clone());
+        let (session, events) = (Arc::clone(session), events.clone());
+        thread::spawn(move || {
+            let list = models::list(&server, || session.lock().is_closed);
+            if let Some(Ok(list)) = list
+                && common.models.learn(&server, &list)
+            {
+                // With the lock, or an older state could come after a newer one.
+                let state = session.lock();
+                let _ = events.send(options(&common, &id, &state.chosen));
+            }
+        });
     }
 }
 
@@ -740,14 +775,18 @@ impl Backend for HarnessBackend {
                         state.chosen.sandbox = sandbox.ok_or(BackendError::UnknownOption)?;
                     }
                     "model" => {
-                        let mut models = self.common.models.iter();
-                        let model = models.position(|model| model.name == value);
+                        let model = self.common.models.find(&value);
                         state.chosen.model = model.ok_or(BackendError::UnknownOption)?;
+                    }
+                    "effort" => {
+                        let model = self.common.models.get(state.chosen.model);
+                        let effort = model.and_then(|m| models::known_effort(&m, &value).ok());
+                        state.chosen.effort = effort.ok_or(BackendError::UnknownOption)?;
                     }
                     _ => return Err(BackendError::UnknownOption),
                 }
                 state.is_away = false;
-                let _ = events.send(options(&self.common, &id, state.chosen));
+                let _ = events.send(options(&self.common, &id, &state.chosen));
             }
         }
         Ok(())

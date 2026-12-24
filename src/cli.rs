@@ -23,40 +23,30 @@ Options:
   -h, --help          Print this help
   -V, --version       Print the version
 
-The configuration file is $XDG_CONFIG_HOME/yach/config.json, by default
-~/.config/yach/config.json. All of it can be left out:
+The configuration file is $XDG_CONFIG_HOME/yach/config.yaml, by default
+~/.config/yach/config.yaml, or config.json there. All of it can be left out:
 
-  {
-    \"agent\": \"goose\",
-    \"agents\": { \"goose\": [\"goose\", \"acp\"], \"other\": [\"other-agent\"] },
-    \"editor\": \"emacs\",
-    \"thinking\": true
-  }
+  agent: goose                  # the one to start, \"yach\" is built in
+  agents:
+    goose: [goose, acp]
+    other: [other-agent, --its-argument]
+  editor: emacs                 # or vi
+  thinking: true                # show what the model thinks
 
-The editor can be \"vi\" too, and \"thinking\": false hides thoughts.
+The agent \"yach\" reads and changes files and runs commands. It needs a model on a
+server with an OpenAI chat API:
 
-The agent \"yach\" is built in, and new. It reads and changes files and runs commands.
-It needs a model on a server with an OpenAI chat API:
+  agent: yach
+  model: local                  # the one to start with
+  mode: ask                     # or plan, edit, auto
+  models:
+    local:
+      url: http://localhost:8000/v1
+      model: NAME               # without it, /model shows what the server has
+      key: KEY                  # or key_env: VARIABLE, if it needs one
 
-    \"agent\": \"yach\",
-    \"models\": {
-      \"local\": { \"url\": \"http://localhost:8000/v1\", \"model\": \"NAME\",
-                 \"key_env\": \"LOCAL_KEY\", \"context\": 131072 }
-    }
-
-key_env is the environment variable with the key, if one is needed. context is what
-fits in the model, in tokens. \"request\": {...} is added to each request. With more
-than one, \"model\": \"local\" is the one to start with, and /model changes it.
-
-Its commands run in a sandbox of the system: they change files only in the project,
-$TMPDIR and caches. Linux needs bubblewrap for it. \"sandbox\" can be \"on\", \"offline\"
-(no network), \"off\", or a command of your own. /sandbox changes it for a session.
-
-\"read\": [\"~/notes\"] are directories that it may read without a question, those in
-\"write\" are projects as the first one. /project add DIR adds one for a session.
-
-/mode is plan (changes no files), ask, edit (asks only before commands) or auto. A limit
-for a turn in auto: \"auto\": { \"steps\": 500, \"minutes\": 480 }
+Its commands run in a sandbox of the system if there is one. All keys, with
+examples: https://github.com/sstanfield/yach/blob/main/docs/CONFIG.md
 
 Files: the history of prompts and a log are in $XDG_STATE_HOME/yach, by default
 ~/.local/state/yach. Only you can read them.

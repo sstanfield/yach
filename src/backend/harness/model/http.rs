@@ -24,6 +24,9 @@ const MAX_HEAD: u64 = 64 * 1024;
 /// Pieces that may wait to be read.
 const QUEUE: usize = 64;
 
+const JSON: &str = "application/json";
+const STREAM: &str = "text/event-stream";
+
 /// How long curl has to end after `SIGTERM`.
 const TERM: Duration = Duration::from_millis(200);
 
@@ -163,6 +166,16 @@ impl Drop for Answer {
 
 /// Send JSON. Returns at once.
 pub fn post(target: &Target, path: &str, key: Option<&str>, body: Vec<u8>) -> Answer {
+    start(target, path, key, Some(body))
+}
+
+/// Ask for something. Returns at once.
+pub fn get(target: &Target, path: &str, key: Option<&str>) -> Answer {
+    start(target, path, key, None)
+}
+
+/// With a body it is a `POST`, else a `GET`.
+fn start(target: &Target, path: &str, key: Option<&str>, body: Option<Vec<u8>>) -> Answer {
     let (sender, pieces) = mpsc::sync_channel(QUEUE);
     let line = Arc::new(Mutex::new(Line::Connecting));
     let answer = Answer {
@@ -173,9 +186,23 @@ pub fn post(target: &Target, path: &str, key: Option<&str>, body: Vec<u8>) -> An
     let key = key.map(str::to_string);
     thread::spawn(move || {
         let done = if target.tls && cfg!(not(feature = "tls")) {
-            by_curl(&target, &path, key.as_deref(), &body, &line, &sender)
+            by_curl(
+                &target,
+                &path,
+                key.as_deref(),
+                body.as_deref(),
+                &line,
+                &sender,
+            )
         } else {
-            by_socket(&target, &path, key.as_deref(), &body, &line, &sender)
+            by_socket(
+                &target,
+                &path,
+                key.as_deref(),
+                body.as_deref(),
+                &line,
+                &sender,
+            )
         };
         let _ = sender.send(done.map(|()| Piece::End));
     });
@@ -201,7 +228,7 @@ fn by_socket(
     target: &Target,
     path: &str,
     key: Option<&str>,
-    body: &[u8],
+    body: Option<&[u8]>,
     line: &SharedLine,
     sender: &SyncSender<Result<Piece, String>>,
 ) -> Result<(), String> {
@@ -211,19 +238,28 @@ fn by_socket(
         return Ok(());
     }
     let _ = socket.set_nodelay(true);
+    let (method, accept) = match body {
+        Some(_) => ("POST", STREAM),
+        None => ("GET", JSON),
+    };
     let mut request = format!(
-        "POST {}{path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: yach\r\nConnection: close\r\n\
-         Accept: text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        "{method} {}{path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: yach\r\nConnection: close\r\n\
+         Accept: {accept}\r\n",
         target.path,
         target.authority(),
-        body.len()
     );
+    if let Some(body) = body {
+        let length = body.len();
+        request.push_str(&format!(
+            "Content-Type: {JSON}\r\nContent-Length: {length}\r\n"
+        ));
+    }
     if let Some(key) = key {
         request.push_str(&format!("Authorization: Bearer {key}\r\n"));
     }
     request.push_str("\r\n");
     let mut request = request.into_bytes();
-    request.extend_from_slice(body);
+    request.extend_from_slice(body.unwrap_or_default());
     if target.tls {
         exchange(secure(target, socket)?, target, &request, sender)
     } else {
@@ -304,7 +340,7 @@ fn by_curl(
     target: &Target,
     path: &str,
     key: Option<&str>,
-    body: &[u8],
+    body: Option<&[u8]>,
     line: &SharedLine,
     sender: &SyncSender<Result<Piece, String>>,
 ) -> Result<(), String> {
@@ -325,17 +361,22 @@ fn by_curl(
     } = pipes;
     let mut config = format!(
         "url = {}\nconnect-timeout = {}\nheader = \"Expect:\"\nheader = \"User-Agent: yach\"\n\
-         header = \"Accept: text/event-stream\"\nheader = \"Content-Type: application/json\"\n",
+         header = \"Accept: {}\"\n",
         quoted(&target.url(path)),
         CONNECT_TIMEOUT.as_secs(),
+        if body.is_some() { STREAM } else { JSON },
     );
     if let Some(key) = key {
         let header = quoted(&format!("Authorization: Bearer {key}"));
         config.push_str(&format!("header = {header}\n"));
     }
-    // JSON is always UTF-8.
-    let body = quoted(&String::from_utf8_lossy(body));
-    config.push_str(&format!("data-binary = {body}\n"));
+    if let Some(body) = body {
+        // JSON is always UTF-8.
+        let body = quoted(&String::from_utf8_lossy(body));
+        config.push_str(&format!(
+            "header = \"Content-Type: {JSON}\"\ndata-binary = {body}\n"
+        ));
+    }
     // It reads all of this before it does anything.
     let _ = stdin.write_all(config.as_bytes());
     drop(stdin);
@@ -673,7 +714,7 @@ mod tests {
             &target,
             "/x",
             Some("k\"\\"),
-            body.as_bytes(),
+            Some(body.as_bytes()),
             &line,
             &sender,
         )
@@ -693,8 +734,39 @@ mod tests {
         .1;
         assert_eq!(data.collect::<Vec<_>>(), expected);
         // Its own words when it does not work.
-        let error = by_curl(&target, "/x", None, b"{}", &line, &sender_of()).unwrap_err();
+        let error = by_curl(&target, "/x", None, Some(b"{}"), &line, &sender_of()).unwrap_err();
         assert!(error.contains("curl"), "{error}");
+    }
+
+    /// Both ways ask in the same words, and send no body.
+    #[test]
+    fn asking_for_something() {
+        for by_program in [false, true] {
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1", server.local_addr().unwrap());
+            let target = Target::parse(&url).unwrap();
+            let serve = thread::spawn(move || {
+                let mut reader = BufReader::new(server.accept().unwrap().0);
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut head).unwrap() > 0);
+                }
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]";
+                reader.get_mut().write_all(answer).unwrap();
+                head.to_lowercase()
+            });
+            let (sender, pieces) = mpsc::sync_channel(10);
+            let line = Arc::new(Mutex::new(Line::Connecting));
+            let way = if by_program { by_curl } else { by_socket };
+            way(&target, "/models", Some("k"), None, &line, &sender).unwrap();
+            let head = serve.join().unwrap();
+            assert!(head.starts_with("get /v1/models http/1.1\r\n"), "{head}");
+            assert!(head.contains("\r\naccept: application/json\r\n"), "{head}");
+            assert!(head.contains("\r\nauthorization: bearer k\r\n"), "{head}");
+            assert!(!head.contains("content-"), "{head}");
+            assert_eq!(pieces.recv().unwrap(), Ok(Piece::Status(200, None)));
+            assert_eq!(pieces.recv().unwrap(), Ok(Piece::Data(b"[]".into())));
+        }
     }
 
     fn sender_of() -> SyncSender<Result<Piece, String>> {

@@ -81,6 +81,7 @@ src/
                    editor, status, permission, picker, sanitize, clipboard, terminal
                    (modes, features, keys), markdown, diff, transcript/find
   config.rs        the configuration file, and where files go
+  config/yaml.rs   the part of YAML that it is written in
   log.rs           log and protocol log
   clock.rs         the time as text
   sys.rs           the only module with unsafe code
@@ -269,7 +270,7 @@ shown: folded or not, and its wrapped lines for the current width.
 
 - Tool calls and thoughts start folded to one line with a count of hidden lines.
   Failed tools and everything else start open.
-- `/thinking off`, or `"thinking": false` in the configuration, hides thoughts: on the
+- `/thinking off`, or `thinking: false` in the configuration, hides thoughts: on the
   screen, for `/find`, for the keys and in what is copied. `/save` still writes them.
   This is only about what yach shows; how much the model thinks is `/effort`.
 - Prompts that the agent has not read are dim rows below the transcript, at most three,
@@ -516,30 +517,20 @@ Updates for a session that is not the current one are ignored.
 
 ### Configuration
 
-`$XDG_CONFIG_HOME/yach/config.json`, by default `~/.config/yach/config.json`. It is
-optional, and so is each key:
+`$XDG_CONFIG_HOME/yach/config.yaml`, by default `~/.config/yach/config.yaml`, or `config.yml` or
+`config.json`; two of them are an error. The file is optional, and so is each key.
+[CONFIG.md](CONFIG.md) has all of them for users, and a test compares it with the code.
 
-```json
-{
-  "agent": "goose",
-  "agents": { "goose": ["goose", "acp"], "opencode": ["opencode", "acp"] },
-  "editor": "emacs",
-  "thinking": true
-}
-```
+**YAML, and our own parser for it.** People write this file by hand, so it has comments and few
+quotes. JSON is a part of YAML, so one parser reads both, and it knows the line of every key,
+which `serde_json` does not tell. `config/yaml.rs` has what such files need. All the rest of YAML
+(anchors, tags, texts over several lines) is an error with its line: a file never means something
+else to yach than to another program. On 40,000 random texts it was compared with libyaml: where
+both read one, they gave the same. TOML was the other candidate. It is not
+less work, and `request`, which is JSON at heart, is harder to read in it.
 
-`agent` is the one to run without `--agent NAME` or `-- COMMAND`. `editor` can be
-`vi`. `thinking` is whether thoughts are shown at the start. goose is known without a file.
-
-The agent `yach` is built in, and needs `models`: an object of names, each with `url` (of an
-OpenAI chat API), `model`, and if needed `key_env` (the variable with the key, never the key
-itself), `context` (tokens), `request` (added to each request, `null` removes a field) and
-`thoughts` (whether they are sent back). `model` is the name of the first one to use.
-
-A key that is not known, there twice or of the
-wrong type is an error with the file, line and key, and yach does not start: a typo
-that is ignored is hard to find. `serde_json` does not say where a key is, so
-`config.rs` looks for the lines itself.
+A key that is not known, there twice or of the wrong type is an error with the file, line and key,
+and yach does not start: a typo that is ignored is hard to find.
 
 ### Files
 
