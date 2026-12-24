@@ -106,7 +106,7 @@ impl Body {
             self.taken = 0;
             self.lines = 0;
             self.revision = block.revision();
-            compose(block, &mut self.text, &mut self.marks);
+            compose(block, &mut self.text, &mut self.marks, look);
             self.lines = newlines(&self.text);
             wrapped = 0;
             is_current = false;
@@ -248,7 +248,7 @@ pub fn diff_style(mark: Mark) -> Style {
 }
 
 /// Write the part of a block that does not grow.
-fn compose(block: &Block, text: &mut String, marks: &mut Marks) {
+fn compose(block: &Block, text: &mut String, marks: &mut Marks, look: Look) {
     if let Kind::Tool(tool) = &block.kind {
         compose_tool(tool, text, marks);
         return;
@@ -273,7 +273,7 @@ fn compose(block: &Block, text: &mut String, marks: &mut Marks) {
             }
         }
         Kind::Ended(ended) => {
-            let text = summary(ended);
+            let text = summary(ended, look.symbol("·", "-"));
             line(SafeText::one_line(&text).as_str(), Style::DIM);
         }
         Kind::Prompt => marks.style(0, Style::BOLD),
@@ -309,16 +309,16 @@ fn compose_tool(tool: &Tool, text: &mut String, marks: &mut Marks) {
 }
 
 /// The text of the header, for the kinds that have one.
-fn header(block: &Block) -> Option<String> {
+fn header(block: &Block, look: Look) -> Option<String> {
     match &block.kind {
-        Kind::Tool(tool) => Some(SafeText::one_line(&tool_title(tool)).as_str().into()),
+        Kind::Tool(tool) => Some(SafeText::one_line(&tool_title(tool, look)).as_str().into()),
         Kind::Thought => Some("thought".into()),
         _ => None,
     }
 }
 
 /// Some agents only send the name of the tool. Then the file says more.
-fn tool_title(tool: &Tool) -> String {
+fn tool_title(tool: &Tool, look: Look) -> String {
     let title = if tool.title.is_empty() {
         "tool"
     } else {
@@ -327,7 +327,7 @@ fn tool_title(tool: &Tool) -> String {
     let file = tool.locations.first().map(|l| l.path.trim_end_matches('/'));
     let name = file.and_then(|path| path.rsplit('/').next());
     match name.filter(|name| !name.is_empty() && !title.contains(name)) {
-        Some(name) => format!("{title} · {name}"),
+        Some(name) => format!("{title} {} {name}", look.symbol("·", "-")),
         None => title.into(),
     }
 }
@@ -453,7 +453,7 @@ impl Transcript {
             let together = is_tool(content) && state.blocks.get(above).is_some_and(is_tool);
             !together || !self.is_folded(state, block) || !self.is_folded(state, above)
         });
-        let header = header(content).is_some();
+        let header = header(content, self.look).is_some();
         let body = if self.is_folded(state, block) {
             0
         } else {
@@ -643,7 +643,11 @@ impl Transcript {
 
     /// Fold or unfold a block. Its first line stays where it is.
     pub fn toggle(&mut self, state: &State, block: usize) {
-        if state.blocks.get(block).is_none_or(|b| header(b).is_none()) {
+        if state
+            .blocks
+            .get(block)
+            .is_none_or(|b| header(b, self.look).is_none())
+        {
             return;
         }
         let is_header = |v: &(usize, Part)| *v == (block, Part::Header);
@@ -788,7 +792,7 @@ impl Transcript {
         match part {
             Part::Space => {}
             Part::Header => {
-                let title = header(content).unwrap_or_default();
+                let title = header(content, self.look).unwrap_or_default();
                 let info = self.info(state, block, folded, now, turning);
                 let info_width: usize = text::clusters(&info).map(|c| c.width).sum();
                 // The title is cut first, but some of it always stays.
@@ -938,11 +942,14 @@ impl Transcript {
             };
         let (body, (from, to)) = match part {
             Part::Space => {
-                let body = state.blocks.get(block).is_some_and(|b| header(b).is_none());
+                let body = state
+                    .blocks
+                    .get(block)
+                    .is_some_and(|b| header(b, self.look).is_none());
                 return Some(same(Point { block, body, at: 0 }));
             }
             Part::Header => {
-                let title = header(state.blocks.get(block)?).unwrap_or_default();
+                let title = header(state.blocks.get(block)?, self.look).unwrap_or_default();
                 (false, find(&mut text::clusters(&title), 0, title.len()))
             }
             Part::Body(index) => {
@@ -962,7 +969,10 @@ impl Transcript {
         let text = if point.body {
             self.bodies.get(&point.block).map_or("", |b| &b.text)
         } else {
-            title = state.blocks.get(point.block).and_then(header);
+            title = state
+                .blocks
+                .get(point.block)
+                .and_then(|b| header(b, self.look));
             title.as_deref().unwrap_or_default()
         };
         let (Some(before), Some(rest)) = (text.get(..point.at), text.get(point.at..)) else {
@@ -1069,7 +1079,7 @@ impl Transcript {
             }
             let (space, _, _) = self.parts(state, block);
             let folded = self.is_folded(state, block);
-            let title = state.blocks.get(block).and_then(header);
+            let title = state.blocks.get(block).and_then(|b| header(b, self.look));
             if block > start.block && space && !out.is_empty() {
                 if !out.ends_with('\n') {
                     out.push('\n');

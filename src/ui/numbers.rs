@@ -36,8 +36,8 @@ pub fn percent(part: u64, all: u64) -> u128 {
         .unwrap_or(0)
 }
 
-/// What a turn took, on one line. The currency comes from the agent.
-pub fn summary(ended: &Ended) -> String {
+/// What a turn took, on one line, with this between the parts. The currency comes from the agent.
+pub fn summary(ended: &Ended, dot: &str) -> String {
     let mut parts = vec![duration(ended.time, true)];
     match ended.tools {
         0 => {}
@@ -68,7 +68,7 @@ pub fn summary(ended: &Ended) -> String {
         }
         parts.push(context);
     }
-    parts.join(" · ")
+    parts.join(&format!(" {dot} "))
 }
 
 #[cfg(test)]
@@ -105,7 +105,7 @@ mod tests {
             used: None,
             size: None,
         };
-        assert_eq!(summary(&ended), "2.1s");
+        assert_eq!(summary(&ended, "·"), "2.1s");
         ended.tools = 2;
         ended.tokens = Some(Tokens {
             total: 9972,
@@ -116,9 +116,10 @@ mod tests {
         ended.size = Some(200_000);
         let all =
             "2.1s · 2 tools · 9.9k tokens (9.7k in, 180 out) · context 5.1k of 200k (2%), +300";
-        assert_eq!(summary(&ended), all);
+        assert_eq!(summary(&ended, "·"), all);
+        assert!(summary(&ended, "-").is_ascii());
         // It was made smaller.
         ended.before = Some(6000);
-        assert!(summary(&ended).ends_with("(2%)"));
+        assert!(summary(&ended, "·").ends_with("(2%)"));
     }
 }

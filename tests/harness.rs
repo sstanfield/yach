@@ -1454,6 +1454,27 @@ fn prompts_while_it_works() {
     let body = serde_json::from_str(&server.bodies()[1]).unwrap();
     assert_eq!(last(&body), ("user", "kept\n\nnext"));
 
+    // Also with a command that asks no model.
+    for command in ["/jobs", "echo x"] {
+        let server = steps(vec![vec![Say::Text("a"), Say::Hang]]);
+        let mut agent = project.agent(server.settings());
+        agent.prompt("go").unwrap();
+        agent.wait_for(|e| matches!(e, AgentEvent::Text { .. }));
+        steer(&mut agent, 5, "kept").unwrap();
+        agent.cancel();
+        agent.wait_for(is_idle);
+        match command {
+            "/jobs" => agent.prompt(command).unwrap(),
+            _ => agent.submit(Command::Run {
+                session: agent.session.clone(),
+                command: command.into(),
+            }),
+        }
+        let events = agent.wait_for(is_idle);
+        assert_eq!(server.bodies().len(), 2, "{command}: {events:?}");
+        assert!(server.bodies()[1].contains("kept"));
+    }
+
     // During the last answer: the turn goes on with it, or it is given back to be the
     // next prompt.
     for (parts, fate, requests) in [
@@ -1463,7 +1484,9 @@ fn prompts_while_it_works() {
         let gate = Arc::new(AtomicUsize::new(0));
         let opened = Arc::clone(&gate);
         let server = ModelServer::start(move |request| {
+            // It also learns what is new since the turn began.
             if last(request).1 != "go" {
+                assert!(request.to_string().contains("wants a plan first"));
                 return vec![Say::Text("b")];
             }
             while opened.load(Ordering::Relaxed) == 0 {
@@ -1474,6 +1497,11 @@ fn prompts_while_it_works() {
         let mut agent = project.agent(server.settings());
         agent.prompt("go").unwrap();
         steer(&mut agent, 3, "new").unwrap();
+        // The first request goes without that.
+        while server.bodies().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        set_mode(&mut agent, "plan");
         gate.store(1, Ordering::Relaxed);
         let events = agent.turn().0;
         let is_it = |e: &AgentEvent| matches!(e, AgentEvent::Steered { fate: f, .. } if *f == fate);
@@ -1767,7 +1795,10 @@ fn models_of_a_server() {
     );
     list_of(&server, &["a", "b/c:high"]);
     let why = reason(&mut agent);
-    assert!(why.contains("has 2 models, take one with /model"), "{why}");
+    assert!(
+        why.contains("has 2 models, take one with /model or name"),
+        "{why}"
+    );
     assert!(server.bodies().is_empty());
     choose(&mut agent, "model", "m/b/c:high");
     let choices = wait_for_option(&mut agent, "model", "m/b/c:high");
@@ -2571,7 +2602,7 @@ fn commands_in_the_background() {
         unreachable!()
     };
     assert!(started.contains("as job 3.") && gone.contains("no job 1, only: 3"));
-    assert!(server.bodies()[0].contains("All jobs in the background have ended"));
+    assert!(server.bodies()[0].contains("The jobs that ran in the background are not known"));
     assert!(shown(&mut agent, "/shell off").contains("/jobs can stop it"));
     assert!(shown(&mut agent, "/jobs stop 3").contains("Stopped job 3: exec sleep 300"));
     work(&mut agent, "no");
@@ -2684,6 +2715,9 @@ fn questions_of_the_model() {
             unreachable!()
         };
         assert_eq!(ask.question.as_deref(), Some("Which one?"));
+        // The mark of it stands still: the user works now.
+        let runs = |e: &AgentEvent| matches!(e, AgentEvent::Tool { patch, .. } if patch.status == Some(ToolStatus::Running));
+        assert!(!events.iter().any(runs));
         assert_eq!(
             agent.answer(*request, "7"),
             Err(BackendError::UnknownOption)

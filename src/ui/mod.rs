@@ -239,6 +239,11 @@ impl Ui {
         self.message = Some((message.into(), now));
     }
 
+    /// What was said last is not true any more.
+    pub fn unsay(&mut self) {
+        self.message = None;
+    }
+
     /// Let the user choose from a list, or change the list that is shown.
     pub fn pick(&mut self, picker: Picker) {
         self.picker = Some(picker);

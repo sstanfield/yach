@@ -499,6 +499,8 @@ The sandbox is what protects. The modes only say how often yach asks. They are o
 - **`AGENTS.md` below the project** comes as a note after the results, when `read`, `write` or `edit`
   has used a file there. Whether the model has it is asked of the context itself, so it is right after
   a restart, on the side, and when room was made. Git says whether it is ignored, in the sandbox.
+- **A prompt that was kept** when a turn was cancelled is read with the next prompt. If that is a
+  command that asks no model, such as `/jobs` or `!command`, the model answers after it.
 - **`!command` is a command of its own (`Run`)** and not a prompt with a mark, since `--print` can have
   a text from anywhere. The interface makes one only of what was typed.
 

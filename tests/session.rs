@@ -327,7 +327,11 @@ fn sessions() {
     t.wait_for("hello there");
     t.prompt("/sessions");
     let screen = t.wait_for("an old one");
-    assert!(screen.contains("2026-12-01 10:20"), "{screen}");
+    // As the clock of the user has it, and that is not known here.
+    assert!(
+        screen.contains("2026-1") && screen.contains(":20"),
+        "{screen}"
+    );
     assert!(screen.contains("a lost one  "), "{screen}");
     // Esc leaves it as it was.
     t.keys(&["Escape"]);

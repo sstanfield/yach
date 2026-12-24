@@ -96,8 +96,9 @@ const ONLY_LOOKS: &str = "Not run: in this side conversation only read, grep and
 const FILES: [&str; 3] = ["read", "write", "edit"];
 const NOT_ASIDE: &str = "Not here: this command is for the main conversation.";
 
-const JOBS_GONE: &str = "[yach: the program was started again. All jobs in the background have \
-                         ended with it.]";
+const JOBS_GONE: &str = "[yach: the program was started again. The jobs that ran in the background \
+                         are not known any more. They have ended, unless the program crashed: \
+                         then some may still run.]";
 
 pub struct Turns {
     pub id: SessionId,
@@ -437,6 +438,7 @@ impl Turns {
                 state: TurnState::Running,
             });
             let mut tokens = Tokens::default();
+            let has_kept = !before.is_empty();
             self.take(before);
             let command = own_command(&text).filter(|_| !is_run);
             // A skill is a prompt with more behind it, unless there is no such skill.
@@ -452,10 +454,8 @@ impl Turns {
             {
                 self.wait_for_servers(&cancel);
             }
-            let reason = if is_run {
-                let reason = self.run_for_user(&text, &cancel);
-                self.session.end_turn(false);
-                reason
+            let done = if is_run {
+                Some(self.run_for_user(&text, &cancel))
             } else if let Some(command) = command.filter(|_| !matches!(skill, Some(Ok(_)))) {
                 let (said, reason) = match command {
                     _ if self.is_side => (NOT_ASIDE.into(), StopReason::Done),
@@ -471,30 +471,41 @@ impl Turns {
                     Own::Compact(focus) => self.compact_now(focus, &cancel, &mut tokens),
                 };
                 self.text(Role::Agent, said);
-                self.session.end_turn(false);
-                reason
+                Some(reason)
             } else {
                 self.user(text);
                 if let Some(Ok(skill)) = skill {
                     self.note(&skill);
                 }
-                self.tell_mode();
-                self.flush();
-                loop {
-                    let reason = self.turn(&cancel, &mut tokens);
-                    // After a good end none runs. But the next turn has another cancel.
-                    self.stop_helpers();
-                    let more = std::mem::take(&mut self.helpers.tokens);
-                    tokens.total += more.total;
-                    tokens.written += more.written;
-                    // Prompts that came with the last answer go on in the same turn.
-                    let goes_on = reason == StopReason::Done && !cancel.is_cancelled();
-                    if self.session.end_turn(goes_on) {
-                        break reason;
-                    }
-                    self.take_steers();
-                }
+                None
             };
+            // A command needs no model, but prompts that were kept wait for an answer.
+            let is_all = !has_kept || cancel.is_cancelled();
+            let reason =
+                if let Some(reason) = done.filter(|reason| is_all || *reason != StopReason::Done) {
+                    self.session.end_turn(false);
+                    reason
+                } else {
+                    self.wait_for_servers(&cancel);
+                    self.tell_mode();
+                    self.flush();
+                    loop {
+                        let reason = self.turn(&cancel, &mut tokens);
+                        // After a good end none runs. But the next turn has another cancel.
+                        self.stop_helpers();
+                        let more = std::mem::take(&mut self.helpers.tokens);
+                        tokens.total += more.total;
+                        tokens.written += more.written;
+                        // Prompts that came with the last answer go on in the same turn.
+                        let goes_on = reason == StopReason::Done && !cancel.is_cancelled();
+                        if self.session.end_turn(goes_on) {
+                            break reason;
+                        }
+                        self.take_steers();
+                        self.tell_mode();
+                        self.flush();
+                    }
+                };
             self.publish();
             if reason != StopReason::Cancelled {
                 // Nothing goes on by itself: they are the next prompt.
@@ -1145,7 +1156,9 @@ impl Turns {
                 let (server, count) = (model.target.authority(), list.len());
                 return Err(Failure::Final(match count {
                     0 => format!("{server} has no models"),
-                    _ => format!("{server} has {count} models, take one with /model"),
+                    _ => format!(
+                        "{server} has {count} models, take one with /model or name it with \"model\" in the configuration"
+                    ),
                 }));
             }
         }
@@ -1460,6 +1473,10 @@ impl Turns {
                 }
             }
         }
+        if tool.spec().name == ask::NAME {
+            // The user works now, not the tool.
+            return self.question(id, &args, &intent, cancel);
+        }
         self.tool_event(
             id,
             ToolPatch {
@@ -1467,9 +1484,6 @@ impl Turns {
                 ..ToolPatch::default()
             },
         );
-        if tool.spec().name == ask::NAME {
-            return self.question(id, &args, &intent, cancel);
-        }
         if tool.spec().name == agent::NAME {
             let known = Ok((tool, args));
             let task = agent::of(&known).map(|task| agent::Task {

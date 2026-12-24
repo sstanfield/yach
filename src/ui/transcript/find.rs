@@ -114,7 +114,9 @@ impl Transcript {
                 .blocks
                 .get(block)
                 .is_some_and(|b| matches!(b.kind, Kind::Tool(_)));
-            if is_tool && let Some(title) = state.blocks.get(block).and_then(header) {
+            if is_tool
+                && let Some(title) = state.blocks.get(block).and_then(|b| header(b, self.look))
+            {
                 in_text(&title, &[], &query, exact, &mut line, |start, end| {
                     let point = |at| Point {
                         block,

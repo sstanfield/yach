@@ -56,7 +56,7 @@ fn write_block(out: &mut String, block: &Block) {
             entries.iter().for_each(|entry| write_entry(out, entry));
         }
         Kind::Ended(ended) => {
-            let text = summary(ended);
+            let text = summary(ended, "·");
             let _ = writeln!(out, "*{}*", SafeText::one_line(&text));
         }
         Kind::Notice(_) => {

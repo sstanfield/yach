@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::backend::{Backend, BackendError, EventSink};
+use crate::clock;
 use crate::config;
 use crate::log::{self, Log};
 use crate::model::state::{Kind, Level, Open, Phase, State, ToolState};
@@ -573,6 +574,10 @@ impl App {
     /// The user went through the old prompts. One that still waits is not sent while
     /// it is in the editor, and goes back if the user goes on without a change.
     fn recall(&mut self, from: &str, to: &str, now: Instant) {
+        // It is about the one before.
+        if self.recalled.is_some() {
+            self.ui.unsay();
+        }
         if let Some((at, text)) = self.recalled.take()
             && text == from
             && self.state.turn.is_some()
@@ -891,7 +896,7 @@ impl App {
         let items = sessions.iter().map(|session| {
             // To the minute, the rest is noise.
             let updated = session.updated.as_deref().unwrap_or_default();
-            let time = updated.get(..16).unwrap_or(updated).replace('T', " ");
+            let time = clock::local(updated).unwrap_or_else(|| updated.into());
             let mut detail = time;
             if session.cwd != *ours {
                 detail.push_str(&format!("  {}", session.cwd.display()));
@@ -985,8 +990,9 @@ impl App {
                 self.ui.say(SafeText::one_line(&text).as_str(), now);
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                let title = exists(&path);
-                let items = vec![item("Keep it", ""), item("Overwrite it", "")];
+                let short = path.strip_prefix(&self.state.cwd).unwrap_or(&path);
+                let title = format!("{} exists", short.display());
+                let items = vec![item("Keep it", ""), item("Overwrite it", &leads_to(&path))];
                 self.show(&title, items, 0, List::Overwrite(path));
             }
             Err(err) => {
@@ -1079,17 +1085,12 @@ fn item(name: &str, detail: &str) -> Item {
     }
 }
 
-/// The question before a file is replaced. A link to it could have been made by the agent.
-fn exists(path: &Path) -> String {
-    let real = path.canonicalize().ok();
-    match real.filter(|_| path.is_symlink()) {
-        Some(real) => format!(
-            "{} is a link to {}, which exists",
-            path.display(),
-            real.display()
-        ),
-        None => format!("{} exists", path.display()),
-    }
+/// What is replaced, if that is another file. The agent could have made the link.
+fn leads_to(path: &Path) -> String {
+    let real = path.canonicalize().ok().filter(|_| path.is_symlink());
+    real.map_or_else(String::new, |real| {
+        format!("it is a link to {}", real.display())
+    })
 }
 
 /// Write a file that only the user can read. The old one stays until the new one is
@@ -1314,8 +1315,11 @@ mod tests {
         std::os::unix::fs::symlink(&file, &link).unwrap();
         let err = write_private(&link, "two", false).unwrap_err();
         let real = file.canonicalize().unwrap();
-        assert!(exists(&link).contains(&format!("a link to {}", real.display())));
-        assert!(!exists(&file).contains("link to"));
+        assert_eq!(
+            leads_to(&link),
+            format!("it is a link to {}", real.display())
+        );
+        assert_eq!(leads_to(&file), "");
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
         write_private(&link, "two", true).unwrap();

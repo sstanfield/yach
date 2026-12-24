@@ -1089,7 +1089,9 @@ impl State {
                     started: (!self.replay).then_some(now),
                     ended: None,
                 };
-                if let Some(turn) = &mut self.turn {
+                // A plan, or that room was made, is no work with a tool.
+                let is_tool = patch.kind != Some(ToolKind::Think);
+                if let Some(turn) = self.turn.as_mut().filter(|_| is_tool) {
                     turn.tools += 1;
                 }
                 let at = self.push(Kind::Tool(tool), "");
@@ -1638,6 +1640,20 @@ mod tests {
             state.apply(event(ToolPatch::default()), now);
             state.apply(event(ToolPatch::default()), now);
         }
+        // That room was made is shown like a tool, and is none.
+        let patch = ToolPatch {
+            kind: Some(ToolKind::Think),
+            ..ToolPatch::default()
+        };
+        let id = ToolId(format!("{}-room", state.turns));
+        state.apply(
+            AgentEvent::Tool {
+                session: session.clone(),
+                id,
+                patch,
+            },
+            now,
+        );
         usage(state, used, None, now);
         let tokens = Tokens { total, written: 5 };
         state.apply(

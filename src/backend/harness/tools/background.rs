@@ -445,9 +445,17 @@ mod tests {
         // As when the session ends.
         drop(std::mem::take(&mut p.place.jobs));
         let pids = std::fs::read_to_string(p.place.cwd.join("two")).unwrap();
-        let mut ps = std::process::Command::new("ps");
-        let ps = ps.args(["-p", &pids.trim().replace(' ', ",")]).output();
-        assert!(!ps.unwrap().status.success());
+        // The system may still have to take note of it.
+        let is_there = || {
+            let mut ps = std::process::Command::new("ps");
+            let ps = ps.args(["-p", &pids.trim().replace(' ', ",")]).output();
+            ps.unwrap().status.success()
+        };
+        let start = Instant::now();
+        while is_there() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{pids}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
