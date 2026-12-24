@@ -28,6 +28,7 @@ pub use self::background::Jobs;
 pub use self::command::Entry;
 pub use self::files::Seen;
 pub use self::shell::environment;
+pub use self::write::need as need_to_write;
 use super::image::Image;
 use super::repair;
 use super::sandbox::{Sandbox, State};
@@ -77,6 +78,9 @@ impl Cancel {
 pub struct Place {
     /// The project, without links in its path.
     pub cwd: PathBuf,
+    /// It is a copy for a helper. The files of git belong to the project, so commands may not
+    /// change them.
+    pub is_copy: bool,
     /// It is the home directory, or above it: then nothing in it is free.
     pub is_home: bool,
     /// Projects that the user added. As the first one, but commands do not start there.
@@ -87,6 +91,8 @@ pub struct Place {
     pub readable: Vec<PathBuf>,
     /// For output that is too long for the model. `None` keeps nothing.
     pub outputs: Option<PathBuf>,
+    /// For copies of it, in which helpers write.
+    pub copies: Option<PathBuf>,
     /// For temporary files of the model, without links in its path. Its own, so nothing in
     /// there needs a question. Commands have it as `TMPDIR`.
     pub temp: Option<PathBuf>,
@@ -115,11 +121,13 @@ impl Place {
     pub fn apart(&self) -> Self {
         Self {
             cwd: self.cwd.clone(),
+            is_copy: self.is_copy,
             is_home: self.is_home,
             others: self.others.clone(),
             configured: self.configured.clone(),
             readable: self.readable.clone(),
             outputs: self.outputs.clone(),
+            copies: self.copies.clone(),
             temp: self.temp.clone(),
             hidden: self.hidden.clone(),
             model: self.model.clone(),
@@ -252,6 +260,8 @@ pub struct Tools {
     all: Vec<Arc<dyn Tool>>,
     /// How many of them are built in. They are the first.
     built_in: usize,
+    /// How many of the others are of MCP servers. They are the last.
+    remote: usize,
     /// Without it the model can only do what the other tools allow, and yach checks the
     /// paths of those.
     pub has_shell: bool,
@@ -277,6 +287,7 @@ impl Tools {
                 Arc::new(background::JobTool::new()),
             ],
             built_in: 0,
+            remote: 0,
             has_shell,
         };
         tools.built_in = tools.all.len();
@@ -300,6 +311,7 @@ impl Tools {
         let is_new = self.all.iter().all(|other| other.spec().name != *name);
         if is_new {
             self.all.push(Arc::new(tool));
+            self.remote += 1;
         }
         is_new
     }
@@ -310,7 +322,21 @@ impl Tools {
         Self {
             all: self.all.iter().filter(is_one).cloned().collect(),
             built_in: self.built_in,
+            remote: 0,
             has_shell: false,
+        }
+    }
+
+    /// For a helper that writes: not what is between the model and the user, no helpers of its
+    /// own, and no MCP servers, which know only the project itself.
+    pub fn for_writer(&self) -> Self {
+        let not = [agent::NAME, ask::NAME, handover::NAME, plan::NAME];
+        let own = self.all.len() - self.remote;
+        let is_one = |tool: &&Arc<dyn Tool>| !not.contains(&tool.spec().name.as_str());
+        Self {
+            all: self.all.iter().take(own).filter(is_one).cloned().collect(),
+            remote: 0,
+            ..*self
         }
     }
 
@@ -319,6 +345,7 @@ impl Tools {
         Self {
             all: self.all.clone(),
             built_in: self.built_in,
+            remote: self.remote,
             has_shell: true,
         }
     }
@@ -420,11 +447,13 @@ pub mod tests {
             Self {
                 place: Place {
                     cwd: base.join("project"),
+                    is_copy: false,
                     is_home: false,
                     others: Vec::new(),
                     configured: Vec::new(),
                     readable: Vec::new(),
                     outputs: Some(base.join("outputs")),
+                    copies: Some(base.join("copies")),
                     temp: Some(base.join("temp")),
                     hidden: vec!["YACH_TEST_KEY".into()],
                     model: "tiny".into(),

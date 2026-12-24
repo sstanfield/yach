@@ -4,7 +4,7 @@ yach is a coding agent for the terminal, in Rust, with a harness of its own that
 with any model. That is the main feature. It can also drive other agents such as goose
 over ACP. Read `docs/DESIGN.md` before
 changing structure or behavior; it has the requirements and their ids.
-`docs/HARNESS.md`, `docs/SANDBOX.md` and `docs/WRITERS.md` (partly a proposal) are about the harness, `docs/CONFIG.md`,
+`docs/HARNESS.md`, `docs/SANDBOX.md` and `docs/WRITERS.md` are about the harness, `docs/CONFIG.md`,
 `docs/config.yaml` and `docs/TOOLS.md` are for users.
 
 ## Preferences

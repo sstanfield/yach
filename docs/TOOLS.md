@@ -141,12 +141,17 @@ only in the mode `plan`. You see the plan and say whether it is built. Then the 
 
 | Argument | |
 |---|---|
-| `task` | What to find out. The helper knows nothing else. |
+| `task` | What to find out or to do. The helper knows nothing else. |
 | `background` | The model goes on meanwhile |
 | `helper` | Which one, only there if the configuration has some. Without it the one of `helper` in the configuration, else one with the model of the session |
 
-- A helper has a context of its own and only `read`, `grep` and `find`. It asks nothing: what would
-  need a yes is refused. Only its answer comes back.
+- A helper has a context of its own, and only its answer comes back. It has `read`, `grep` and `find`,
+  and `write` and `edit` only for files in `$TMPDIR`: a long report goes there, and the main model reads it. It
+  asks nothing: what would need a yes is refused.
+- One with [`write: true`](CONFIG.md#helpers-that-write) has also `shell`, `job` and your own tools, and changes files in a
+  copy of the project. What it wants to run asks as usual, with its name. Its changes come into the project
+  when it is done: in `ask` there is one question with all of them, in `edit` and `auto` none, and in
+  `plan` it does not start.
 - Several work at the same time. How many, and with which models, is in
   [CONFIG.md](CONFIG.md#helpers).
 - With `background` it gets a number, and [`job`](#job) waits for it, says what it does, or stops it. The answer

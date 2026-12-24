@@ -65,6 +65,7 @@ fn ask(tool: &str, command: &str) -> PermissionAsk {
     };
     PermissionAsk {
         question: None,
+        from: None,
         tool: ToolId(tool.into()),
         details: ToolPatch {
             title: Some("shell".into()),
@@ -402,6 +403,7 @@ fn script(prompt: &str) -> Vec<Step> {
             };
             let ask = PermissionAsk {
                 question: None,
+                from: None,
                 details,
                 ..ask("d", "")
             };

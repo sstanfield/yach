@@ -4,6 +4,8 @@
 //! when the user is asked.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::tools::{Intent, Need, files};
 use crate::model::{Choice, PermissionKind, PermissionOption, SessionOption};
@@ -99,12 +101,18 @@ pub const DIR: &str = "dir";
 pub const PROJECT: &str = "project";
 const NO: &str = "no";
 
-/// What the user has allowed in this session.
+/// What the user has allowed in this session. Its helpers have the same one: an "always" that
+/// one of them got holds for all.
 #[derive(Debug, Clone, Default)]
-pub struct Rules {
+pub struct Rules(Arc<Mutex<Allowed>>);
+
+#[derive(Debug, Default)]
+struct Allowed {
     all: BTreeSet<&'static str>,
     /// Exactly this command, or this file.
     same: BTreeSet<(&'static str, String)>,
+    /// To read all of them.
+    dirs: Vec<PathBuf>,
 }
 
 /// What an "always" is about. `write` and `edit` do the same to a file. Everything outside
@@ -121,12 +129,23 @@ fn group(need: &Need) -> Option<&'static str> {
 }
 
 impl Rules {
+    fn lock(&self) -> MutexGuard<'_, Allowed> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn decide(&self, mode: Mode, intent: &Intent) -> Decision {
         let Some(group) = group(&intent.need) else {
             return Decision::Run;
         };
-        let allowed =
-            || self.all.contains(group) || self.same.contains(&(group, intent.exact.clone()));
+        let allowed = || {
+            let known = self.lock();
+            let is_open = matches!(intent.need, Need::ReadOutside(_))
+                && files::why_secret(&intent.title, &intent.path).is_none()
+                && known.dirs.iter().any(|dir| intent.path.starts_with(dir));
+            is_open
+                || known.all.contains(group)
+                || known.same.contains(&(group, intent.exact.clone()))
+        };
         match (&intent.need, mode) {
             (Need::Write | Need::WriteOutside(_), Mode::Plan) => Decision::Refuse(
                 "Not allowed: the user wants a plan first, so no file is changed. Say what you \
@@ -141,18 +160,22 @@ impl Rules {
 
     /// Take an answer, one of [`options`]. Whether it may run. What it opens is up to the
     /// session.
-    pub fn answer(&mut self, option: Option<&str>, intent: &Intent) -> bool {
+    pub fn answer(&self, option: Option<&str>, intent: &Intent) -> bool {
         let Some(group) = group(&intent.need) else {
             return true;
         };
         match option {
-            Some(ONCE | DIR | PROJECT) => true,
+            Some(DIR) => {
+                self.lock().dirs.extend(intent.dir.clone());
+                true
+            }
+            Some(ONCE | PROJECT) => true,
             Some(SAME) => {
-                self.same.insert((group, intent.exact.clone()));
+                self.lock().same.insert((group, intent.exact.clone()));
                 true
             }
             Some(ALL) => {
-                self.all.insert(group);
+                self.lock().all.insert(group);
                 true
             }
             _ => false,
@@ -197,6 +220,20 @@ pub fn options(intent: &Intent) -> Vec<PermissionOption> {
     }
     options.extend(all.map(|all| (ALL, until(all), always)));
     options.push((NO, "Reject".into(), PermissionKind::RejectOnce));
+    made(options)
+}
+
+/// The same when a helper brings all its changes at once.
+pub fn options_for_changes() -> Vec<PermissionOption> {
+    let all = "Allow changes to all files of the project in this session";
+    made(vec![
+        (ONCE, "Allow once".into(), PermissionKind::AllowOnce),
+        (ALL, all.into(), PermissionKind::AllowAlways),
+        (NO, "Reject".into(), PermissionKind::RejectOnce),
+    ])
+}
+
+fn made(options: Vec<(&str, String, PermissionKind)>) -> Vec<PermissionOption> {
     let option = |(id, name, kind): (&str, String, _)| PermissionOption {
         id: id.into(),
         name,
@@ -242,7 +279,7 @@ mod tests {
 
     #[test]
     fn what_always_covers() {
-        let mut rules = Rules::default();
+        let rules = Rules::default();
         let ls = intent(Need::Run, "ls");
         for no in [None, Some("no"), Some("other")] {
             assert!(!rules.answer(no, &ls));

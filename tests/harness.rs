@@ -2901,7 +2901,7 @@ fn a_question_in_a_terminal() {
 
 /// Whether a request is one of a helper.
 fn is_helper(body: &str) -> bool {
-    offered(body) == ["read", "grep", "find"]
+    offered(body) == ["read", "write", "edit", "grep", "find"]
 }
 
 fn helper(task: &str) -> Say {
@@ -2959,7 +2959,10 @@ fn a_helper_for_searches() {
     let told = |at: usize| told[at]["content"].as_str().unwrap();
     assert_eq!(told(0), "1\tneedle\n");
     assert!(told(1).starts_with("Not allowed for you"));
-    (2..5).for_each(|at| assert!(told(at).contains("There is no tool"), "{}", told(at)));
+    [2, 4]
+        .into_iter()
+        .for_each(|at| assert!(told(at).contains("There is no tool"), "{}", told(at)));
+    assert!(told(3).contains("only to $TMPDIR"), "{}", told(3));
     // The user sees what it does, and all tokens are counted: 110 for each answer.
     let is_agent = |event: &AgentEvent| matches!(event, AgentEvent::Tool { patch, .. } if patch.kind == Some(ToolKind::Agent));
     assert!(events.iter().any(is_agent), "the status line counts it");
@@ -5465,3 +5468,6 @@ fn a_plan_is_built_without_a_question() {
     work(&mut project.agent(server.settings()), "yes");
     assert!(!offered(&server.bodies()[0]).contains(&"hand_over".into()));
 }
+
+#[path = "harness/writers.rs"]
+mod writers;

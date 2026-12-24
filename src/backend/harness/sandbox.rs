@@ -253,13 +253,19 @@ struct Access {
 impl Access {
     fn of(place: &Place) -> Self {
         let mut work: Vec<PathBuf> = place.projects().map(Path::to_path_buf).collect();
-        let git: Vec<_> = work.iter().flat_map(|dir| git_directories(dir)).collect();
+        let git: Vec<_> = match place.is_copy {
+            true => Vec::new(),
+            false => work.iter().flat_map(|dir| git_directories(dir)).collect(),
+        };
+        // It says where the repository is.
+        let link = place.is_copy.then(|| place.cwd.join(".git"));
+        let link = link.filter(|link| link.exists());
         let names = ["hooks", "config", "config.worktree"];
         let fixed = git.iter().flat_map(|dir| names.map(|name| dir.join(name)));
         // Where a project tells agents what to do.
         let fixed = fixed.chain(work.iter().map(|dir| dir.join(".agents")));
         let elsewhere = work.iter().flat_map(|dir| files::agents_elsewhere(dir));
-        let fixed = fixed.flat_map(with_target).chain(elsewhere);
+        let fixed = fixed.chain(link).flat_map(with_target).chain(elsewhere);
         let mut fixed: Vec<_> = fixed.collect();
         fixed.sort();
         fixed.dedup();

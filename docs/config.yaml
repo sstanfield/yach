@@ -57,6 +57,10 @@ helpers:
     pick: free             # the one with the least to do; or turns, or order
     effort: low
     description: Broad searches for names, files and uses
+  builder:
+    model: local
+    write: true            # changes files, in a copy of the project
+    description: Implements one step that is described well
 # The one for a task that names none. Without this it is the main model.
 helper: scout
 # The most requests of a helper for one task.

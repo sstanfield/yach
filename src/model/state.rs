@@ -915,9 +915,12 @@ impl State {
                 // The same number for the same thing, whatever the agent puts first.
                 ask.options.sort_by_key(|option| option.kind);
                 // The same details go to the tool in the transcript.
-                self.tool(ask.tool.clone(), ask.details.clone(), now);
+                if ask.from.is_none() {
+                    self.tool(ask.tool.clone(), ask.details.clone(), now);
+                }
                 // What the question does not say is as it was said before.
-                if let Some(at) = self.tools.get(&ask.tool)
+                if ask.from.is_none()
+                    && let Some(at) = self.tools.get(&ask.tool)
                     && let Some(Kind::Tool(tool)) = self.blocks.get(*at).map(|b| &b.kind)
                 {
                     complete(&mut ask.details, tool);
@@ -942,6 +945,15 @@ impl State {
             }
             AgentEvent::Steered { id, fate, .. } => self.steered(id, fate),
             AgentEvent::Helper { tool, event, .. } => {
+                if let AgentEvent::Tool { id, patch, .. } = &*event
+                    && let Some(ToolStatus::Completed | ToolStatus::Failed) = patch.status
+                {
+                    let is_it = |ask: &PermissionAsk| {
+                        let from = ask.from.as_ref();
+                        ask.tool == tool && from.is_some_and(|from| from.call == *id)
+                    };
+                    self.asks.retain(|ask| !is_it(&ask.ask));
+                }
                 if let Some(at) = self.tools.get(&tool).copied() {
                     // Somebody may have watched the tool before the helper started.
                     let is_tool = |state: &Self| state.tools.get(&tool) == Some(&0);
@@ -1510,6 +1522,7 @@ mod tests {
         let options = [Unknown, RejectAlways, AllowAlways, RejectOnce, AllowOnce];
         let ask = PermissionAsk {
             question: None,
+            from: None,
             tool: ToolId("t".into()),
             details: ToolPatch::default(),
             options: options.map(option).into(),
@@ -1530,6 +1543,7 @@ mod tests {
         for (n, id) in ["a", "b"].iter().enumerate() {
             let ask = PermissionAsk {
                 question: None,
+                from: None,
                 tool: ToolId((*id).into()),
                 details: ToolPatch::default(),
                 options: Vec::new(),
@@ -2067,6 +2081,7 @@ mod tests {
         };
         let ask = PermissionAsk {
             question: None,
+            from: None,
             tool: ToolId(id.into()),
             details: ToolPatch::default(),
             options: (0..options).map(option).collect(),
@@ -2076,6 +2091,64 @@ mod tests {
             request: PermissionId(request),
             ask: Box::new(ask),
         }
+    }
+
+    /// A helper asks: its tool keeps its name, and the question goes when nobody waits for it.
+    #[test]
+    fn a_question_of_a_helper() {
+        let now = Instant::now();
+        let mut state = state();
+        let tool = |id: &str, patch: ToolPatch| AgentEvent::Tool {
+            session: sid(),
+            id: ToolId(id.into()),
+            patch,
+        };
+        let title = |text: &str| ToolPatch {
+            title: Some(text.into()),
+            ..ToolPatch::default()
+        };
+        let ended = || ToolPatch {
+            status: Some(ToolStatus::Completed),
+            ..ToolPatch::default()
+        };
+        state.apply(tool("h", title("Helper")), now);
+        for request in 1..=2 {
+            let AgentEvent::Permission { mut ask, .. } = question("h", request, 1) else {
+                unreachable!()
+            };
+            ask.details = title("rm x");
+            ask.from = Some(crate::model::Asker {
+                name: "builder".into(),
+                call: ToolId(format!("c{request}")),
+            });
+            let (session, request) = (sid(), PermissionId(request));
+            state.apply(
+                AgentEvent::Permission {
+                    session,
+                    request,
+                    ask,
+                },
+                now,
+            );
+        }
+        let Kind::Tool(shown) = &state.blocks[0].kind else {
+            panic!("no tool")
+        };
+        assert_eq!(shown.title, "Helper");
+        assert_eq!(state.asks.len(), 2);
+        let in_helper = AgentEvent::Helper {
+            session: sid(),
+            tool: ToolId("h".into()),
+            event: Box::new(tool("c1", ended())),
+        };
+        // A call of the main model with the same id is another one.
+        state.apply(tool("c1", ended()), now);
+        assert_eq!(state.asks.len(), 2);
+        state.apply(in_helper, now);
+        assert_eq!(state.asks.len(), 1);
+        assert_eq!(state.asks[0].request, PermissionId(2));
+        state.apply(tool("h", ended()), now);
+        assert!(state.asks.is_empty());
     }
 
     /// The panel has the keyboard, so there has to be a way out.

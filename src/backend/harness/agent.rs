@@ -2,6 +2,7 @@
 //! back. What it has read does not fill the conversation.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,18 +15,28 @@ use super::compact::room;
 use super::context::Context;
 use super::model::Model;
 use super::model::chat::Reply;
-use super::permission::{Decision, Rules};
+use super::permission::{self, Decision, Mode, Rules};
 use super::session::{Call, Entry};
 use super::tools::agent::{self as tool, Pick, Task, short};
 use super::tools::work::Work;
-use super::tools::{self, Cancel, Job, Known, Output, Place, TICK, ToolError, Tools};
+use super::tools::{
+    self, Cancel, Intent, Job, Jobs, Known, Need, Output, Place, TICK, ToolError, Tools,
+};
 use super::turn::{self, Turns};
-use crate::model::{AgentEvent, Role, Tokens, ToolContent, ToolId, ToolPatch, ToolStatus};
+use super::writer::{Next, Writer};
+use crate::model::{
+    AgentEvent, Asker, PermissionAsk, Role, Tokens, ToolContent, ToolId, ToolKind, ToolPatch,
+    ToolStatus,
+};
 
 const INSTRUCTIONS: &str = include_str!("agent.md");
 
-/// It can only look: nobody sees each of its steps.
-pub const TOOLS: [&str; 3] = ["read", "grep", "find"];
+/// What one has that does not write. It can only look, and make files in `$TMPDIR`: what it
+/// has to say can be too long for an answer.
+pub const TOOLS: [&str; 5] = ["read", "write", "edit", "grep", "find"];
+
+const ONLY_TEMP: &str = "Not allowed for you: you can write only to $TMPDIR. Say in your answer what \
+                         should be changed.";
 
 const LAST_STEP: &str = "[yach: this is your last step. Call no tool, answer with what you know, \
                          and say what is missing.]";
@@ -286,6 +297,16 @@ impl Turns {
             .iter()
             .find(|one| Some(&one.name) == name.as_ref());
         let pick = entry.map(|one| one.pick).unwrap_or_default();
+        let writes = entry.is_some_and(|one| one.writes);
+        if writes {
+            let no = |why: &str| Err(ToolError(format!("Not started: {why}")));
+            if self.session.settings().mode == Mode::Plan {
+                return no("the user wants a plan first, and this helper changes files.");
+            }
+            if self.place.is_home {
+                return no("this helper writes in a copy, and your home directory is no project.");
+            }
+        }
         let servers = models.into_iter().map(|model| {
             let server = self.helpers.server_of(&model);
             (model, server)
@@ -309,7 +330,14 @@ impl Turns {
         let helper = Helper {
             client: self.client.apart(tool.clone(), &work),
             place: self.place.apart(),
-            tools: self.tools.only(&TOOLS),
+            tools: match writes {
+                true => self.tools.for_writer(),
+                false => self.tools.only(&TOOLS),
+            },
+            project: writes.then(|| self.place.apart()),
+            writer: None,
+            day: self.journal.day().into(),
+            id: tool.clone(),
             rules: self.rules.clone(),
             session: Arc::clone(&self.session),
             name,
@@ -437,7 +465,7 @@ impl Drop for End {
     }
 }
 
-const STOPPED: &str = "Not done: the turn was stopped.";
+pub const STOPPED: &str = "Not done: the turn was stopped.";
 
 fn no_answer(why: &str) -> ToolError {
     ToolError(format!("The helper has no answer: {why}."))
@@ -458,21 +486,28 @@ fn with_status(status: ToolStatus) -> ToolPatch {
 }
 
 /// One at work, in a thread of its own.
-struct Helper {
-    client: Client,
+pub struct Helper {
+    pub client: Client,
     /// Its own: the model has not read what the helper reads, so it may not change that yet.
-    place: Place,
+    pub place: Place,
     tools: Tools,
-    /// What the user had allowed when it started.
-    rules: Rules,
-    session: Arc<Session>,
+    /// What the user has allowed in the session.
+    pub rules: Rules,
+    pub session: Arc<Session>,
+    /// It writes, but has no copy yet.
+    project: Option<Place>,
+    pub writer: Option<Writer>,
+    /// As the session says it.
+    day: String,
+    /// The tool that shows it.
+    pub id: ToolId,
     name: Option<String>,
     /// It has more than one model.
     has_choice: bool,
     /// The models that it has not taken yet.
     pool: Pool,
     until: Option<Instant>,
-    cancel: Cancel,
+    pub cancel: Cancel,
     /// What others see of it.
     work: Arc<Work>,
     tokens: Tokens,
@@ -492,6 +527,17 @@ impl Helper {
                 (true, text)
             }
         };
+        if let Some(mut writer) = self.writer.take() {
+            // Its commands in the background could still write.
+            self.place.jobs = Jobs::default();
+            if failed {
+                text = writer.for_others(&text);
+                if let Some(kept) = writer.give_up() {
+                    text.push_str(&format!("\n\n[yach: {kept}]"));
+                }
+            }
+            // The copy goes away here.
+        }
         tools::limit(&mut text, most);
         // The user sees it now, also if the model waits for others.
         self.client.ended(id, text.clone(), failed);
@@ -539,16 +585,21 @@ impl Helper {
     }
 
     fn search(&mut self, id: &ToolId, task: &str) -> Result<String, ToolError> {
+        // Before it waits for a model: it starts from the files as they are now.
+        let system = match self.project.take() {
+            Some(project) => {
+                let name = self.name.clone().unwrap_or_default();
+                let user = &self.client.common.user;
+                let (writer, place, system) = Writer::start(name, project, (user, &self.day))?;
+                (self.writer, self.place) = (Some(writer), place);
+                system
+            }
+            None => self.instructions(),
+        };
         let (mut model, mut slot) = self.next_model(id, task)?;
-        let mut system = format!(
-            "{INSTRUCTIONS}\nThe project is in {}.\n",
-            self.place.cwd.display()
-        );
-        for dir in &self.place.others {
-            system.push_str(&format!("Another one is in {}.\n", dir.display()));
-        }
         let mut context = Context::new(system, self.tools.declared());
-        context.add(&Entry::Prompt(task.into()), true);
+        let given = self.writer.as_ref().map(|writer| writer.for_helper(task));
+        context.add(&Entry::Prompt(given.unwrap_or_else(|| task.into())), true);
         self.client.tell(Role::User, task.into());
         let mut last = VecDeque::new();
         let most = self.client.common.helper_steps;
@@ -565,6 +616,8 @@ impl Helper {
                 let keep = context.clear_some(room);
                 let keep = keep.unwrap_or_else(|| context.clear_read());
                 context.add(&Entry::Cleared { keep }, true);
+                // To replace a file it has to be read again.
+                self.place.seen.forget();
                 let text = "it has forgotten old results, to make room";
                 self.client.apart_event(AgentEvent::Warning(text.into()));
                 if !context.fits(room) {
@@ -591,11 +644,20 @@ impl Helper {
             }
             if reply.calls.is_empty() {
                 let text = reply.text.trim();
-                return match (text.is_empty(), reply.is_cut()) {
-                    (true, _) => Err(no_answer("it said nothing")),
-                    (_, true) => Ok(format!("{text}\n[The end is cut off.]")),
-                    _ => Ok(text.into()),
+                let said = match (text.is_empty(), reply.is_cut()) {
+                    (true, _) => return Err(no_answer("it said nothing")),
+                    (_, true) => format!("{text}\n[The end is cut off.]"),
+                    _ => text.into(),
                 };
+                match self.deliver(&said)? {
+                    Next::Done(text) => return Ok(text),
+                    Next::Again(todo) => {
+                        context.add(&turn::entry(&reply, Vec::new(), &model), model.thoughts);
+                        self.client.tell(Role::User, todo.clone());
+                        context.add(&Entry::Prompt(todo), true);
+                        continue;
+                    }
+                }
             }
             let mut calls = Vec::new();
             for raw in &reply.calls {
@@ -622,7 +684,8 @@ impl Helper {
             }
             let list = calls.iter().map(|(call, _)| call.clone()).collect();
             context.add(&turn::entry(&reply, list, &model), model.thoughts);
-            let mut used = 0;
+            self.place.model.clone_from(&model.id);
+            let (mut used, mut notes) = (0, Vec::new());
             for (call, known) in calls {
                 let most = room.next_result(used);
                 self.place.room = most.unwrap_or(room.least());
@@ -632,8 +695,13 @@ impl Helper {
                     Some(_) => known,
                     None => Err(ToolError(turn::NO_ROOM.into())),
                 };
-                let (failed, mut text) = match self.look(id, known) {
-                    Ok(Output { text, .. }) => (false, text),
+                let (failed, mut text) = match self.call(&call.id, known) {
+                    Ok((output, path)) => {
+                        if let Some(path) = path {
+                            notes.extend(self.meet(&path, &context, &notes, room.result() / 2));
+                        }
+                        (output.is_stopped, output.text)
+                    }
                     Err(ToolError(text)) => (true, text),
                 };
                 tools::limit(&mut text, self.place.room);
@@ -654,6 +722,10 @@ impl Helper {
                 let id = call.id;
                 context.add(&Entry::Result { id, text, failed }, true);
             }
+            notes.extend(self.place.jobs.news());
+            for note in notes {
+                context.add(&Entry::Note(note), true);
+            }
             if turn::repeats(&last) {
                 return Err(no_answer("it repeats the same call"));
             }
@@ -672,77 +744,118 @@ impl Helper {
         });
     }
 
-    /// Do what needs no question.
-    fn look(&mut self, id: &ToolId, known: Result<Known, ToolError>) -> Result<Output, ToolError> {
-        let (tool, args) = known?;
-        let settings = self.session.settings();
-        self.place.sandboxed = settings.sandbox;
-        let intent = tool.plan(&args, &self.place)?;
-        if self.rules.decide(settings.mode, &intent) != Decision::Run {
-            let text = "Not allowed for you: the user would have to say yes. Go on without it, and \
-                        say in your answer that it is missing.";
-            return Err(ToolError(text.into()));
+    fn instructions(&self) -> String {
+        let mut system = format!(
+            "{INSTRUCTIONS}\nThe project is in {}.\n",
+            self.place.cwd.display()
+        );
+        for dir in &self.place.others {
+            system.push_str(&format!("Another one is in {}.\n", dir.display()));
         }
+        system
+    }
+
+    /// What it has to know in the directories of a file, if it changes something.
+    fn meet(
+        &mut self,
+        path: &Path,
+        context: &Context,
+        notes: &[String],
+        most: usize,
+    ) -> Vec<String> {
+        let Some(writer) = &mut self.writer else {
+            return Vec::new();
+        };
+        let is_known =
+            |heading: &str| context.has(heading) || notes.iter().any(|note| note.contains(heading));
+        let skipped = &mut writer.skipped;
+        turn::met(path, most, &self.place, skipped, &is_known, &self.cancel).0
+    }
+
+    /// Whether it may do this. One that writes can ask the user, but not for changes outside of
+    /// its copy: they would not be seen with the others.
+    fn may(&self, call: &str, intent: &Intent, kind: ToolKind) -> Result<(), ToolError> {
+        let mode = self.session.settings().mode;
+        let Some(writer) = &self.writer else {
+            return match (&intent.need, self.rules.decide(mode, intent)) {
+                (Need::Nothing | Need::ReadOutside(_), Decision::Run) => Ok(()),
+                (Need::Write | Need::WriteOutside(_), _) => Err(ToolError(ONLY_TEMP.into())),
+                _ => {
+                    let text = "Not allowed for you: the user would have to say yes. Go on without \
+                                it, and say in your answer that it is missing.";
+                    Err(ToolError(text.into()))
+                }
+            };
+        };
+        let decision = self.rules.decide(mode, intent);
+        match (&intent.need, decision) {
+            (_, Decision::Refuse(why)) => Err(ToolError(why.into())),
+            (Need::WriteOutside(why), _) => Err(ToolError(format!(
+                "Not allowed for you: {why}. You can change only files of the project. Say in your \
+                 answer what should be changed."
+            ))),
+            // The user is asked when it comes into the project.
+            (Need::Write, _) | (_, Decision::Run) => Ok(()),
+            (_, Decision::Ask) => {
+                let ask = PermissionAsk {
+                    tool: self.id.clone(),
+                    details: turn::details(kind, intent),
+                    options: permission::options(intent),
+                    question: None,
+                    from: Some(Asker {
+                        name: writer.name.clone(),
+                        call: ToolId(call.into()),
+                    }),
+                };
+                let (session, client) = (&self.session, &self.client);
+                turn::permit(session, client, &self.rules, intent, ask, &self.cancel).map(drop)
+            }
+        }
+    }
+
+    /// Do it if it is allowed. The path if it was about a file.
+    fn call(
+        &mut self,
+        call: &str,
+        known: Result<Known, ToolError>,
+    ) -> Result<(Output, Option<PathBuf>), ToolError> {
+        let (tool, args) = known?;
+        if self.cancel.is_cancelled() {
+            return Err(ToolError(STOPPED.into()));
+        }
+        let intent = tool.plan(&args, &self.place)?;
+        let spec = tool.spec();
         // The user sees what it does.
-        let call = format!("{} {}", tool.spec().name, intent.title);
-        let line = format!("{call}\n");
-        self.work.calls(call);
+        let title = format!("{} {}", spec.name, intent.title);
+        let shown = ToolPatch {
+            title: Some(title.clone()),
+            ..turn::details(spec.kind, &intent)
+        };
+        self.shown(call, shown);
+        self.may(call, &intent, spec.kind)?;
+        let line = format!("{title}\n");
+        self.work.calls(title);
         let patch = ToolPatch {
             live_output: Some(line),
             ..ToolPatch::default()
         };
-        self.client.tool_event(id, patch);
+        self.client.tool_event(&self.id, patch);
+        self.place.sandboxed = self.session.settings().sandbox;
+        let live = |text| {
+            let patch = ToolPatch {
+                live_output: Some(text),
+                ..ToolPatch::default()
+            };
+            self.shown(call, patch);
+        };
         let job = Job {
             cancel: &self.cancel,
             place: &self.place,
-            live: &|_| {},
+            live: &live,
             is_called: &|| false,
         };
-        tool.run(&args, &intent, &job)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn who_is_next() {
-        let entry = |url: &str, parallel| {
-            let mut model = Model::new("m", url, "x", None).unwrap();
-            model.parallel = parallel;
-            (model, Arc::<Server>::default())
-        };
-        let models = vec![
-            entry("http://a", 1),
-            entry("http://b", 4),
-            entry("http://c", 2),
-        ];
-        let mut pool = Pool {
-            models,
-            pick: Pick::Free,
-        };
-        let work = |pool: &Pool, now: [usize; 3]| {
-            for ((_, server), now) in pool.models.iter().zip(now) {
-                server.working.store(now, Ordering::Relaxed);
-            }
-        };
-        assert_eq!(pool.order(), [0, 1, 2]);
-        work(&pool, [1, 2, 0]);
-        assert_eq!(pool.order(), [2, 1, 0]);
-        pool.pick = Pick::Order;
-        assert_eq!(pool.order(), [0, 1, 2]);
-        // It waits for this one, though others are free.
-        pool.pick = Pick::Turns;
-        assert_eq!(pool.order(), [0]);
-        pool.models[0].1.set_away(true);
-        assert_eq!(pool.order(), [1]);
-        // If all are away there is nothing better.
-        pool.models[1].1.set_away(true);
-        pool.models[2].1.set_away(true);
-        assert_eq!(pool.order(), [0]);
-        let cancel = Cancel::default();
-        cancel.cancel();
-        assert!(pool.take(&cancel).is_none());
+        let output = tool.run(&args, &intent, &job)?;
+        let is_file = turn::FILES.contains(&spec.name.as_str());
+        Ok((output, is_file.then_some(intent.path)))
     }
 }

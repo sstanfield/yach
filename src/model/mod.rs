@@ -364,6 +364,17 @@ pub struct PermissionAsk {
     /// What the agent wants to know. The options are answers then, and the user can also
     /// write one. `None` for a permission, which takes nothing but its options.
     pub question: Option<String>,
+    /// If it is not the agent itself that asks. `tool` is the helper then, and not changed.
+    pub from: Option<Asker>,
+}
+
+/// A helper with a question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asker {
+    pub name: String,
+    /// The call that needs the answer, in the conversation of the helper. When it ends nobody
+    /// waits any more.
+    pub call: ToolId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

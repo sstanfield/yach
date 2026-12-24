@@ -692,6 +692,8 @@ numbered. The agent's title is marked as the agent's words. If it does not fit i
 all of it is in the details too: some agents say only there what they want to do. Options can be clicked or chosen by
 number. There is no default answer: Enter does nothing. Several requests queue. A
 request goes away when its tool call has ended: an agent can have a time limit for it.
+A helper can ask too. The title names it then, and the request goes away with the call in the helper's
+own conversation.
 
 Two rules keep typed text from approving anything. Keys and clicks before the
 request has been visible for 300 ms are ignored. And a number counts only 700 ms

@@ -87,6 +87,8 @@ pub struct Helper {
     pub pick: Option<String>,
     pub effort: Option<String>,
     pub description: String,
+    /// It changes files, in a copy of the project.
+    pub write: bool,
 }
 
 /// What a mode of the agent that is built in works with.
@@ -512,7 +514,7 @@ impl Config {
 }
 
 /// All keys of the file, and those of a model.
-const HELPER_KEYS: [&str; 4] = ["description", "effort", "model", "pick"];
+const HELPER_KEYS: [&str; 5] = ["description", "effort", "model", "pick", "write"];
 
 const MODE_KEYS: [&str; 3] = ["effort", "model", "then"];
 
@@ -665,6 +667,9 @@ fn parse_helpers(key: &Key, value: &Node) -> Result<BTreeMap<String, Helper>, Co
                 }
                 "effort" => helper.effort = Some(text("the name of an effort")?.into()),
                 "description" => helper.description = text("a text")?.into(),
+                "write" => {
+                    helper.write = value.bool().ok_or_else(|| wrong(key, "true or false"))?
+                }
                 _ => return Err(unknown(key, &HELPER_KEYS)),
             }
         }
@@ -1463,7 +1468,7 @@ write: [/a]
         let parse = |text: &str| Config::parse(&format!("{models}{text}"));
         let config = parse(
             "helper: h\nhelpers:\n  h: {model: [a, b/c], pick: turns, effort: deep, \
-             description: d}\n  own: {effort: low, description: d}\n\
+             description: d}\n  own: {effort: low, description: d, write: true}\n\
              handover: auto\nmodes:\n  plan: {model: a, effort: deep, then: edit}\n  auto: {effort: low}\n",
         );
         let config = config.unwrap();
@@ -1472,6 +1477,9 @@ write: [/a]
         assert_eq!(helper.models, ["a", "b/c"]);
         assert_eq!(helper.pick.as_deref(), Some("turns"));
         assert!(config.helpers["own"].models.is_empty());
+        assert!(config.helpers["own"].write && !helper.write);
+        let wrong = parse("helpers:\n  h: {description: d, write: maybe}\n").unwrap_err();
+        assert!(wrong.message.contains("true or false"), "{wrong}");
         assert_eq!(config.modes["plan"].model.as_deref(), Some("a"));
         assert_eq!(config.modes["plan"].then.as_deref(), Some("edit"));
         assert!(config.hands_over && !parse("").unwrap().hands_over);

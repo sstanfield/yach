@@ -1436,6 +1436,7 @@ mod tests {
             request: question,
             ask: PermissionAsk {
                 question: Some("Which?".into()),
+                from: None,
                 tool: ToolId("t".into()),
                 details: ToolPatch::default(),
                 options: Vec::new(),
@@ -1550,6 +1551,7 @@ mod tests {
                 request: PermissionId::new_one(),
                 ask: PermissionAsk {
                     question: None,
+                    from: None,
                     tool: ToolId("t".into()),
                     details: ToolPatch::default(),
                     options: vec![

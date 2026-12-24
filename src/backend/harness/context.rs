@@ -713,7 +713,17 @@ fn cleared(message: &Value) -> Option<Value> {
 
 /// The instructions for a project, and what the user should know about them.
 pub fn instructions(place: &Place, user: &User, day: &str) -> (String, Vec<String>) {
-    let mut out = INSTRUCTIONS.to_string();
+    instructions_with(INSTRUCTIONS, place, user, day)
+}
+
+/// The same with another start, for a helper that writes.
+pub fn instructions_with(
+    start: &str,
+    place: &Place,
+    user: &User,
+    day: &str,
+) -> (String, Vec<String>) {
+    let mut out = start.to_string();
     out.push_str(&format!(
         "\nThe project is in {}. The system is {}. Today is {day}.\n",
         place.cwd.display(),

@@ -1,17 +1,18 @@
 # Models that write code for another one
 
-Status, 2026-12-24: **step A is built, without the review. B and C are a proposal.** How to use what is there is
-in [CONFIG.md](CONFIG.md#models-for-modes). Helpers can only read.
+Status, 2026-12-24: **A, B and C are built**, A without the review. How to use it is in CONFIG.md:
+[a plan that another model builds](CONFIG.md#models-for-modes) and
+[helpers that write](CONFIG.md#helpers-that-write). B and C became one step: every writer has a copy, also a single
+one. They were tested with scripted servers, not with a real model yet.
 
 Two wishes: one model designs and another one implements without a hand in between, and several models
-write code at the same time. They need different things, so these are three steps. Each one is of use
-without the next.
+write code at the same time. They need different things, so these are two parts. Each one is of use
+without the other.
 
 | Step | What | Who writes | Size |
 |---|---|---|---|
 | A | Hand over: plan, build, review | One at a time, in one session | small |
-| B | A helper that writes | One helper, the main model waits | medium |
-| C | Several of them | Many, each in a copy of its own | large |
+| B and C | Helpers that write | Many, each in a copy of its own | large |
 
 ## What stays true
 
@@ -21,7 +22,7 @@ without the next.
   cannot give itself the right to write.
 - **A file that changed after it was read is not overwritten** (H7). This holds for each writer, since each
   knows only what it has read itself.
-- One writer never sees a file that another one has half written, except in the last variant of C.
+- One writer never sees a file that another one has half written.
 
 ## A. Hand over
 
@@ -43,70 +44,75 @@ There is never more than one writer and nothing to merge.
 would go back to the builder, a limited number of times. Until then: `/mode plan` and "review what was done", or a
 helper with the strong model that the builder asks.
 
-## B. A helper that writes
+## B and C. Helpers that write
 
 ```
 helpers:
   builder: {model: [desk, rack], write: true, description: Implements a step that is described well}
 ```
 
-- It gets all tools of the session except `agent` and `ask`, and works in the project itself.
-- **The main model waits**, `background` is refused, and a second writer waits for the first. So no two
-  write at the same time.
-- Its answer ends with a list of the files that changed. yach makes it, not the model. The main model has
-  not seen them, so it has to read a file before it changes it.
-- Questions name who asks: "builder wants to run cargo test". The answer "always" counts for the session.
-- If it fails or is stopped its changes stay, as those of the main model do, and the list says what they are.
-- It gets the `AGENTS.md` of the project, unlike a helper that only reads: rules for code are in there.
-
 This is how a strong main model can lead: it splits the work, gives each step to a local model, reads the
-result and corrects it. It pays for its own words and not for the code.
+result and corrects it. It pays for its own words and not for the code. People share a code base with a copy
+for each one and a merge, and models do the same.
 
-## C. Several writers
+**Its tools** are those of the session, without what talks to the user or starts others (`plan`, `ask`, `hand_over`, `agent`),
+and without MCP servers, which know only the project itself. It gets the `AGENTS.md` of the user, of the project, and of the
+directories that it works in.
 
-People share a code base with a copy for each one and a merge. Models can do the same:
+**The copy** is outside of the project. With git it is a worktree. yach makes a commit of the files as they are, with an
+index of its own and on no branch, so the user's index, branch, stash and files stay as they are. Without git, or in a directory that
+git ignores, there are two plain copies: one to work in, and one to compare with. Paths of the project in the task lead to the copy, and
+paths of the copy in the answer lead back.
 
-1. **A copy for each writer**, a git worktree outside of the project. It starts from the files as they are now,
-   also those that are not committed. yach makes a commit of them with an index of its own, without a
-   change to the user's index, branch or files.
-2. The writer works there as in B. Its sandbox can write only there, and git is read-only for it, because all
-   worktrees share one `.git`.
-3. **At the end yach merges**, one after another, in the order in which they end. `git merge-tree` does it
-   without touching files (git 2.38 or later). Without a conflict the changes come into the project, not
-   committed.
-4. **With a conflict** nothing is changed in the project. The writer gets the new state and its conflicts, and
-   tries once more. If that fails the main model gets both versions.
-5. A merge without a conflict can still be wrong. After all of them the main model has to build and test, and
-   the result of the tool tells it so.
+**The merge** happens when the helper says that it is done, one after another:
 
-What is hard about it:
+1. What changed is compared with the start and with the project as it is now, file by file, and with
+   `git merge-file` line by line if both sides changed. This was `git merge-tree` in the plan; that needs commits of the project at
+   every merge, and does not work without git.
+2. **Without a conflict** the user is asked if the mode asks for changes, once for all of them, with the diffs. Then
+   they come in, not committed. If somebody writes there at that moment it starts again, and if one file fails
+   those before it are put back.
+3. **With a conflict** nothing changes in the project. The copy gets the new state of the project and both sides of each conflict, and
+   the helper tries once more. If that fails its work is kept, and the main model hears where.
+4. yach writes the list of what changed, not the model. It says that the main model has not seen the files (H7 holds
+   for it), and has to build and test: a merge without a conflict can still be wrong.
+
+**In `ask` a change in the copy asks nothing**, only the merge does. In the plan each change asked. But nothing happens to
+the project before the merge, and one look at all changes together is better than twenty at pieces.
+
+**What does not come in:** changes of `.agents` and `.env`, links, and repositories in the project. Each of them can do more than its
+content shows. They are kept beside it.
+
+**Several questions** can be open in a session, one of the main model and one of each helper. The panel shows them in turn. The
+rules are one for all: an "always" that a helper got holds for the main model too.
+
+**The copy goes away** when the helper ends: done, failed, stopped, or with yach. Work that did not come in is kept in the
+outputs for 30 days. After a crash nobody holds the lock of a copy: then the next start saves its work and takes it away. If it cannot be saved
+the copy stays, and the user is told where.
+
+**git runs outside of the sandbox for this**, so it is told where its files are (a `.git` in the copy could say something else),
+runs no hooks and no `fsmonitor`, and forgets repositories in the copy before each look, since it would run in them with what they configure.
+
+What is still hard about it:
 
 - **Files that git ignores are missing in a copy**: `node_modules`, `.env`, build results. Rust builds everything
-  again for each writer, unless they share a target directory, and then they wait for each other. A line
-  `setup: [command]` in the configuration can prepare a copy.
-- **Questions come from several writers.** A session has one open question now, it would need a queue.
+  again for each writer. A line `setup: [command]` in the configuration could prepare a copy. Not built: first see what is
+  missed.
 - **One local server** does not get faster with more writers. It pays with several servers, or in the cloud.
-- **Copies must go away**, also after a crash, but never with work in them that was not merged.
-- Without git there is only one writer, as in B.
+- **The way back is by file**: who renames a file that somebody else changes meanwhile gets a conflict.
 
-**The other variant: all in the same directory**, as `writers: shared`. It is much less work, and it is what
-people do on one machine when they are careful. H7 keeps two writers from overwriting each other with `edit` and
+**Not built: all in the same directory**, as `writers: shared`. H7 keeps two writers from overwriting each other with `edit` and
 `write`. It does not help with commands: `cargo fmt` changes the files of all, and a build fails because another
-one is in the middle of something. Models then "repair" what is not broken. It works for parts that are far
-apart, so it can be an option, but not what happens by default.
-
-## Order
-
-A is there. B is next, and C needs it in any case. C after B was used for a while, best when there is a second server
-to use it with.
+one is in the middle of something. Models then "repair" what is not broken.
 
 ## Decided
 
 - **A:** the builder has the whole conversation if it fits, else only the plan (2026-12-24).
+- **B and C:** a worktree, or a directory without git, and they are cleaned up. A helper that only wants to write a file of its own needs
+  no copy: it has `$TMPDIR` (2026-12-24, the owner).
 
 ## To decide
 
 1. **A:** is a review of its own wanted? Proposed: after the hand over was used for a while.
-2. **B:** may the main model go on reading while a helper writes? Proposed: no, it is simpler and safer.
-3. **C:** should merged changes stay uncommitted, or be one commit for each writer? Proposed: uncommitted, since yach
+2. **C:** should merged changes stay uncommitted, or be one commit for each writer? Built: uncommitted, since yach
    commits nothing that nobody asked for.

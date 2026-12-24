@@ -115,6 +115,17 @@ it.
 it as `TMPDIR`, the built-in tools understand `$TMPDIR/name`, and nothing in it asks except for `.env` and `.agents`. The rest of
 `/tmp` is outside. At its end yach removes the directory only if it is empty.
 
+A helper that only reads writes in there too, and nowhere else.
+
+### Copies for helpers
+
+A [helper that writes](CONFIG.md#helpers-that-write) has a copy of the project, which is the only project for its tools and
+commands. The real one is free to read for it. Its commands cannot change the `.git` of the repository, not even the index: a worktree
+shares it with the project. yach takes the changes from the files. It runs git for that outside of
+the sandbox, without hooks, and never lets it work in a repository that the helper has put into the copy. What
+comes into the project obeys the rules below, and is checked again there: a link that is
+on the way, `.agents`, `.env` and `.git` stay out.
+
 ### Inside of the project
 
 - `.git` stays refused for changes.

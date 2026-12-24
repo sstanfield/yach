@@ -41,6 +41,7 @@ fn script(sink: EventSink) -> Box<dyn Backend> {
         "ask" => vec![
             Step::Ask(PermissionAsk {
                 question: None,
+                from: None,
                 tool: ToolId("t".into()),
                 details: ToolPatch::default(),
                 options: vec![

@@ -168,6 +168,7 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
     settings.mode = mode.flatten().unwrap_or_default();
     settings.effort.clone_from(&config.effort);
     settings.outputs = config::state_dir().map(|dir| dir.join("outputs"));
+    settings.copies = config::state_dir().map(|dir| dir.join("copies"));
     settings.sessions = config::state_dir().map(|dir| dir.join("sessions"));
     settings.hidden = config
         .models
@@ -212,6 +213,7 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
         effort: helper.effort.clone(),
         description: helper.description.clone(),
         is_default: config.helper.as_ref() == Some(name),
+        writes: helper.write,
     };
     settings.helpers = config.helpers.iter().map(helper).collect();
     let mode = |(name, mode): (&String, &config::ModeModel)| {

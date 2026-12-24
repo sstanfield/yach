@@ -132,11 +132,15 @@ impl Panel {
             n => format!(" (1 of {n})"),
         };
         let whole = title;
+        let from = ask.ask.from.as_ref();
+        let who = from.map_or("The agent calls it".into(), |from| {
+            format!("The helper {} calls it", SafeText::one_line(&from.name))
+        });
         let title = match question {
             // It must not look like a permission.
             Some(_) => format!("The agent has a question{more}"),
             None => format!(
-                "Allow this?{more}  The agent calls it: {}",
+                "Allow this?{more}  {who}: {}",
                 SafeText::one_line(&with_returns(title))
             ),
         };
@@ -267,6 +271,7 @@ mod tests {
             request: PermissionId(id),
             ask: PermissionAsk {
                 question: None,
+                from: None,
                 tool: ToolId("t".into()),
                 details: ToolPatch {
                     title: Some("shell".into()),
@@ -291,6 +296,17 @@ mod tests {
         assert!(rows[0].contains("(1 of 2)"), "{rows:?}");
         assert!(!panel.may_answer(&one, start + TOO_SOON / 2));
         assert!(panel.may_answer(&one, start + TOO_SOON));
+        // Of a helper: who it is comes first, and is one line.
+        let mut named = ask(3, "ls");
+        named.ask.from = Some(crate::model::Asker {
+            name: "build\ner".into(),
+            call: ToolId("c".into()),
+        });
+        let rows = Panel::default().draw(&named, 1, start, (60, 9), LOOK);
+        assert!(
+            rows[0].contains("The helper build") && rows[0].contains("er calls it: shell"),
+            "{rows:?}"
+        );
         // The next one starts again.
         panel.draw(&two, 1, start + TOO_SOON, (40, 9), LOOK);
         assert!(!panel.may_answer(&two, start + TOO_SOON));

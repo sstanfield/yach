@@ -11,6 +11,7 @@ mod agent;
 mod client;
 mod compact;
 mod context;
+mod copy;
 mod image;
 pub mod mcp;
 pub mod model;
@@ -23,6 +24,7 @@ mod session;
 mod skills;
 mod tools;
 mod turn;
+mod writer;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder};
@@ -51,7 +53,7 @@ use self::turn::Turns;
 use super::{Backend, BackendError, EventSink, Tap};
 use crate::model::{
     AgentCommand, AgentEvent, AgentInfo, CloseReason, Command, Fate, Features, PermissionAnswer,
-    PermissionId, Request, SessionId, SteerId, StopReason, ToolId, TurnState,
+    PermissionAsk, PermissionId, Request, SessionId, SteerId, StopReason, ToolId, TurnState,
 };
 
 /// How long files with long output are kept.
@@ -90,6 +92,8 @@ pub struct Settings {
     pub effort: Option<String>,
     /// For long output. `None` keeps nothing.
     pub outputs: Option<PathBuf>,
+    /// For copies of the project, in which helpers write. Without it none does.
+    pub copies: Option<PathBuf>,
     /// For the files of sessions. `None` keeps nothing.
     pub sessions: Option<PathBuf>,
     /// Where to make the directory for temporary files of the model.
@@ -148,6 +152,7 @@ impl Settings {
             mode: Mode::default(),
             effort: None,
             outputs: None,
+            copies: None,
             sessions: None,
             temp: std::env::temp_dir(),
             hidden: Vec::new(),
@@ -182,6 +187,7 @@ struct Common {
     mode: Mode,
     effort: Option<String>,
     outputs: Option<PathBuf>,
+    copies: Option<PathBuf>,
     journals: Option<PathBuf>,
     temp: Option<PathBuf>,
     hidden: Vec<String>,
@@ -263,9 +269,8 @@ struct State {
     prompt: Option<Prompt>,
     steers: Vec<(SteerId, String)>,
     chosen: Chosen,
-    open: Option<Open>,
-    /// The answer to it.
-    answer: Option<PermissionAnswer>,
+    /// The main model has one at most, and each helper.
+    open: Vec<Open>,
     /// A question got no answer in time, and the user has done nothing since.
     is_away: bool,
     /// As of its last step.
@@ -290,6 +295,7 @@ struct Open {
     options: Vec<String>,
     /// The user may write something else.
     takes_text: bool,
+    answer: Option<PermissionAnswer>,
 }
 
 /// How a question ended.
@@ -304,6 +310,8 @@ enum Answered {
 struct Session {
     state: Mutex<State>,
     changed: Condvar,
+    /// Held while the changes of a helper come into the project: one after another.
+    merging: Mutex<()>,
 }
 
 impl Session {
@@ -346,7 +354,7 @@ impl Session {
             return false;
         }
         state.running = None;
-        state.open = None;
+        state.open.clear();
         true
     }
 
@@ -356,30 +364,50 @@ impl Session {
         state.helpers.push((tool.clone(), Arc::clone(work)));
     }
 
+    /// Show a question and wait for its answer.
+    fn ask(&self, client: &client::Client, ask: PermissionAsk, cancel: &Cancel) -> Answered {
+        let request = PermissionId::new_one();
+        self.open(Open {
+            request,
+            options: ask.options.iter().map(|option| option.id.clone()).collect(),
+            takes_text: ask.question.is_some(),
+            answer: None,
+        });
+        client.send(AgentEvent::Permission {
+            session: client.id.clone(),
+            request,
+            ask: Box::new(ask),
+        });
+        self.wait_for_answer(request, cancel, client.common.answer_time)
+    }
+
     fn open(&self, open: Open) {
-        let mut state = self.lock();
-        state.answer = None;
-        state.open = Some(open);
+        self.lock().open.push(open);
     }
 
     /// Only `auto` has a limit for it: in the other modes the user is there.
-    fn wait_for_answer(&self, cancel: &Cancel, limit: Duration) -> Answered {
+    fn wait_for_answer(&self, request: PermissionId, cancel: &Cancel, limit: Duration) -> Answered {
         let mut start = Instant::now();
         let mut state = self.lock();
         loop {
+            let at = state.open.iter().position(|open| open.request == request);
             if state.chosen.mode != Mode::Auto {
                 // Who changes to it with a question open is there.
                 start = Instant::now();
             }
+            let Some(at) = at else {
+                return Answered::By(PermissionAnswer::Cancelled);
+            };
             if cancel.is_cancelled() || state.is_closed {
-                state.open = None;
+                state.open.remove(at);
                 return Answered::By(PermissionAnswer::Cancelled);
             }
-            if let Some(answer) = state.answer.take() {
-                return Answered::By(answer);
+            if state.open[at].answer.is_some() {
+                let answer = state.open.remove(at).answer;
+                return Answered::By(answer.unwrap_or(PermissionAnswer::Cancelled));
             }
             if start.elapsed() >= limit {
-                state.open = None;
+                state.open.remove(at);
                 state.is_away = true;
                 return Answered::Nobody;
             }
@@ -425,6 +453,7 @@ impl HarnessBackend {
             mode,
             effort,
             outputs,
+            copies,
             sessions: journals,
             temp,
             hidden,
@@ -470,6 +499,15 @@ impl HarnessBackend {
         if let Some(dir) = outputs.clone() {
             thread::spawn(move || remove_old(&dir));
         }
+        if let Some(dir) = copies.clone() {
+            let (outputs, events) = (outputs.clone(), events.clone());
+            // Of a yach that crashed.
+            thread::spawn(move || {
+                for text in copy::clean_up(&dir, outputs.as_deref()) {
+                    let _ = events.send(AgentEvent::Warning(text));
+                }
+            });
+        }
         thread::spawn(move || {
             sink(AgentEvent::Ready {
                 agent: AgentInfo {
@@ -498,6 +536,7 @@ impl HarnessBackend {
                 mode,
                 effort,
                 outputs,
+                copies,
                 journals,
                 temp,
                 hidden,
@@ -620,11 +659,13 @@ impl HarnessBackend {
             }
             let place = Place {
                 cwd,
+                is_copy: false,
                 is_home,
                 configured: others.clone(),
                 others,
                 readable,
                 outputs: common.outputs.clone(),
+                copies: common.copies.clone(),
                 temp: common.temp.clone(),
                 hidden: common.hidden.clone(),
                 model: String::new(),
@@ -1009,12 +1050,16 @@ fn ask_servers(
 
 /// Remove output that nobody will read any more. Only our own files are in there.
 fn remove_old(dir: &Path) {
-    let old = SystemTime::now() - KEEP_OUTPUT;
+    let now = SystemTime::now();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let is_ours = entry.file_name().to_string_lossy().starts_with("output-");
+        let name = entry.file_name();
+        let is_of = |start| name.to_string_lossy().starts_with(start);
         let time = entry.metadata().and_then(|data| data.modified());
-        if is_ours && time.is_ok_and(|time| time < old) {
+        let is_older = |keep| time.as_ref().is_ok_and(|time| *time < now - keep);
+        if is_of("output-") && is_older(KEEP_OUTPUT) {
             let _ = fs::remove_file(entry.path());
+        } else if is_of(copy::UNMERGED) && is_older(copy::KEEP_WORK) {
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -1103,7 +1148,7 @@ impl Backend for HarnessBackend {
                 if let Some(cancel) = &state.running {
                     cancel.cancel();
                 }
-                state.open = None;
+                state.open.clear();
                 session.changed.notify_all();
             }
             Command::StopHelper { session, tool } => {
@@ -1115,26 +1160,26 @@ impl Backend for HarnessBackend {
                 }
             }
             Command::AnswerPermission { request, answer } => {
-                let is_it = |state: &State| {
-                    let open = state.open.as_ref();
-                    open.is_some_and(|open| open.request == request)
-                };
+                let is_open = |open: &Open| open.request == request && open.answer.is_none();
+                let is_it = |state: &State| state.open.iter().any(is_open);
                 let session = self
                     .sessions
                     .values()
                     .find(|session| is_it(&session.lock()));
                 let session = session.ok_or(BackendError::UnknownRequest)?;
                 let mut state = session.lock();
-                let is_known = state.open.as_ref().is_some_and(|open| match &answer {
+                let mut all = state.open.iter_mut();
+                let open = all.find(|open| is_open(open));
+                let open = open.ok_or(BackendError::UnknownRequest)?;
+                let is_known = match &answer {
                     PermissionAnswer::Option(id) => open.options.contains(id),
                     PermissionAnswer::Text(_) => open.takes_text,
                     PermissionAnswer::Cancelled => true,
-                });
+                };
                 if !is_known {
                     return Err(BackendError::UnknownOption);
                 }
-                state.open = None;
-                state.answer = Some(answer);
+                open.answer = Some(answer);
                 session.changed.notify_all();
             }
             Command::SetOption {

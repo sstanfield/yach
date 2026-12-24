@@ -263,7 +263,10 @@ All of it is built. This was the order, by what they give for the work, by my ju
 **Rules for `agent`:**
 
 - It gets the task, short instructions of its own and where the projects are. Not the conversation,
-  and not `AGENTS.md`.
+  and not `AGENTS.md`, unless it writes.
+- **It can write files only in `$TMPDIR`**, which it has together with the main model. That needs no question and no copy,
+  and is enough for a report that is too long for an answer.
+- **One with `write: true` works in a copy**: [WRITERS.md](WRITERS.md) has the rules and the reasons.
 - **Which model:** the main model chooses a helper of the configuration by name and description. Without a
   name it is the one of `helper` in the configuration, else the model of the session.
 - **A helper can have several models.** It takes one when it has a place there, not before, so the choice is
@@ -744,6 +747,8 @@ backend/
     context.rs    messages, their size, what is left out, prompt
     compact.rs    when room is made, and the summary. summary.md is the question for it
     agent.rs      helpers: threads, limits and their loop. agent.md are their instructions
+    writer.rs     a helper that writes: instructions (writer.md), and what it brings back
+    copy.rs       its copy of the project: a worktree or a plain one, merge, clean up
     client.rs     asks a model, for the session and each helper
     image.rs      kinds and limits of images
     models.rs     the models of the configuration and of their servers, effort
@@ -819,8 +824,8 @@ its own, when missed in daily use. *Done on 2026-12-23*, see section 9. The owne
 step 7. An ACP agent as a helper was in this plan and is out: it has tools of its own, so "can only
 read" cannot be promised, and nothing needs it. Open:
 
-- **Helpers that change files.** Two at once in one directory get in each other's way. Each one needs a git worktree, or only one may write.
-  [WRITERS.md](WRITERS.md) is a proposal for this. Its first step, a plan that another model builds, is there.
+- **Helpers that change files:** done on 2026-12-24, each in a copy of its own, see [WRITERS.md](WRITERS.md). Tested with
+  scripted servers only, not with a real model yet.
 - **`/project switch` and `back`**, from step 3: SANDBOX.md, section 3.
 
 ### Requirements
@@ -844,6 +849,7 @@ read" cannot be promised, and nothing needs it. Open:
 | H15 | In `auto` no command waits for the user, and a question about a file only for its time, once until the user is back. | test: everything that asks in `ask`; test without an answer |
 | H16 | yach builds and reaches a hosted server without the feature `tls`. | CI runs the tests of the harness without it too, one of them compares `curl` with a socket; by hand with an `https` address |
 | H17 | A question on the side knows the conversation, starts its request with the same bytes, changes nothing, never asks, and leaves nothing in the main one or in a file. Closing it stops it and only it. | tests: during a command, with calls that are refused, closed while it answers; on the screen |
+| H18 | A helper that writes changes nothing in the project before it is done and allowed, then all or nothing, and never over a change of somebody else. The user's index, branch and stash stay. Its copy goes away however it ends, and work that did not come in is kept. | tests with and without git: conflicts, a no, cancel, a crash, writes in between; hooks and filters do not run |
 
 ## 8. Decisions
 

@@ -381,6 +381,7 @@ pub fn permission(params: &Value) -> Option<(SessionId, PermissionAsk)> {
     };
     let ask = PermissionAsk {
         question: None,
+        from: None,
         tool: ToolId(string(call, "toolCallId")?),
         details: tool_patch(call),
         options: list(params, "options").iter().filter_map(option).collect(),

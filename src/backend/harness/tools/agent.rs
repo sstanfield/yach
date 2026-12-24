@@ -21,6 +21,8 @@ pub struct Entry {
     pub description: String,
     /// It gets the tasks that name nobody.
     pub is_default: bool,
+    /// It changes files, in a copy of the project.
+    pub writes: bool,
 }
 
 /// How a helper takes one of its models.
@@ -44,9 +46,18 @@ impl Entry {
             effort: None,
             description: description.into(),
             is_default: false,
+            writes: false,
         }
     }
 }
+
+const LOOKS: &str = "Let a helper search the project and answer a question. Only its answer comes \
+                     back: for broad searches whose details you do not need. It knows only the \
+                     task, and can write only to $TMPDIR.";
+
+const WRITES: &str = "One with (writes) can also change files and run commands, in a copy of the \
+                      project: its changes come into the project when it is done, not committed. \
+                      Several can work at once on different files.";
 
 pub struct Agent {
     spec: Spec,
@@ -63,9 +74,10 @@ impl Agent {
                                 "background": {"type": "boolean", "description": about}});
         if !helpers.is_empty() {
             let names: Vec<_> = helpers.iter().map(|one| one.name.as_str()).collect();
-            let about = helpers
-                .iter()
-                .map(|one| format!("{}: {}", one.name, one.description));
+            let about = helpers.iter().map(|one| {
+                let writes = if one.writes { " (writes)" } else { "" };
+                format!("{}{writes}: {}", one.name, one.description)
+            });
             let about = about.collect::<Vec<_>>().join("; ");
             let other = default.as_deref().unwrap_or("one like you");
             let about = format!("Who does it. {about}. Without it {other}");
@@ -73,10 +85,10 @@ impl Agent {
         }
         let spec = Spec {
             name: NAME.into(),
-            description: "Let a helper search the project and answer a question. Only its answer \
-                          comes back: for broad searches whose details you do not need. It can \
-                          only read and search, and knows only the task."
-                .into(),
+            description: match helpers.iter().any(|one| one.writes) {
+                false => LOOKS.into(),
+                true => format!("{LOOKS} {WRITES}"),
+            },
             input: json!({
                 "type": "object",
                 "properties": fields,

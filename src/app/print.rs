@@ -223,6 +223,7 @@ mod tests {
     fn never_allows_anything() {
         let ask = |kinds: &[PermissionKind]| PermissionAsk {
             question: None,
+            from: None,
             tool: ToolId("t".into()),
             details: ToolPatch::default(),
             options: kinds

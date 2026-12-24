@@ -29,11 +29,11 @@ use super::tools::{
     self, Cancel, Intent, Job, Known, Need, Output, Place, TICK, ToolError, Tools, agent, ask,
     handover, plan, shell,
 };
-use super::{Answered, Basis, Common, Open, Prompt, Session};
+use super::{Answered, Basis, Common, Prompt, Session};
 use crate::clock::today;
 use crate::model::{
-    AgentEvent, Fate, PermissionAnswer, PermissionAsk, PermissionId, PlanEntry, Role, SessionId,
-    SteerId, StopReason, Tokens, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState, Usage,
+    AgentEvent, Fate, PermissionAnswer, PermissionAsk, PlanEntry, Role, SessionId, SteerId,
+    StopReason, Tokens, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState, Usage,
 };
 
 /// How long to wait for MCP servers without a word about it.
@@ -100,7 +100,7 @@ const ONLY_LOOKS: &str = "Not run: in this side conversation only read, grep and
                           only where no question is needed. Answer with what you know, and say what \
                           is missing.";
 /// Who works with a file gets the instructions of its directories.
-const FILES: [&str; 3] = ["read", "write", "edit"];
+pub const FILES: [&str; 3] = ["read", "write", "edit"];
 const NOT_ASIDE: &str = "Not here: this command is for the main conversation.";
 
 const JOBS_GONE: &str = "[yach: the program was started again. The jobs that ran in the background \
@@ -684,60 +684,23 @@ impl Turns {
     /// The model works with this file. The directories that it is in can have instructions
     /// that it does not have yet. At most so many bytes of all.
     fn meet(&mut self, path: &Path, most: usize, cancel: &Cancel) {
-        let Some((project, files)) = context::below(path, &self.place) else {
-            return;
-        };
-        let is_new = |file: &PathBuf| {
-            let heading = context::heading(file);
+        let is_known = |heading: &str| {
             let waits =
-                |entry: &Entry| matches!(entry, Entry::Note(text) if text.contains(&heading));
-            !self.skipped.contains(file)
-                && !self.context.has(&heading)
-                && !self.pending.iter().any(waits)
+                |entry: &Entry| matches!(entry, Entry::Note(text) if text.contains(heading));
+            self.context.has(heading) || self.pending.iter().any(waits)
         };
-        let files: Vec<_> = files.into_iter().filter(is_new).collect();
-        let mut texts = Vec::new();
-        for file in files {
-            let job = Job {
-                cancel,
-                place: &self.place,
-                live: &|_| {},
-                is_called: &|| false,
-            };
-            // Of a dependency that was fetched: it is about work on that, not on this.
-            let mut text = None;
-            if !tools::search::is_ignored(&file, &job) {
-                let mut warnings = Vec::new();
-                text = context::of_file(&file, &project, &self.place, &mut warnings);
-                for text in warnings {
-                    self.send(AgentEvent::Warning(text));
-                }
-            }
-            match text {
-                Some(text) => texts.push((file, text)),
-                None => drop(self.skipped.insert(file)),
-            }
+        let (notes, warnings) = met(
+            path,
+            most,
+            &self.place,
+            &mut self.skipped,
+            &is_known,
+            cancel,
+        );
+        for text in warnings {
+            self.send(AgentEvent::Warning(text));
         }
-        // What a short one does not need is for the others.
-        let mut sizes: Vec<_> = texts.iter().map(|(_, text)| text.len()).collect();
-        sizes.sort_unstable();
-        let (mut left, mut most) = (most, 0);
-        for (at, size) in sizes.iter().enumerate() {
-            most = left / (sizes.len() - at);
-            left -= most.min(*size);
-        }
-        for (file, mut text) in texts {
-            if text.len() > most {
-                text.truncate(text.floor_char_boundary(most));
-                text.push_str("\n[The rest does not fit here. Read it in the file.]");
-            }
-            let dir = file.parent().unwrap_or(&project).display();
-            let note = format!(
-                "[yach: you work with files in {dir}, which has instructions of its own. If \
-                 something that you did there does not fit them, change it.]\n{text}"
-            );
-            self.pending.push(Entry::Note(note.trim_end().into()));
-        }
+        self.pending.extend(notes.into_iter().map(Entry::Note));
     }
 
     /// The answer to `/compact`.
@@ -1230,6 +1193,7 @@ impl Turns {
                 details: details(ToolKind::Other, intent),
                 options: handover::options(fits),
                 question: Some(format!("Build this with {name}, in the mode {mode}?")),
+                from: None,
             };
             let answer = match self.ask_user(question, cancel) {
                 Answered::By(answer) => answer,
@@ -1553,19 +1517,7 @@ impl Turns {
 
     /// Show a question and wait for its answer.
     fn ask_user(&self, ask: PermissionAsk, cancel: &Cancel) -> Answered {
-        let request = PermissionId::new_one();
-        self.session.open(Open {
-            request,
-            options: ask.options.iter().map(|option| option.id.clone()).collect(),
-            takes_text: ask.question.is_some(),
-        });
-        self.send(AgentEvent::Permission {
-            session: self.id.clone(),
-            request,
-            ask: Box::new(ask),
-        });
-        self.session
-            .wait_for_answer(cancel, self.common.answer_time)
+        self.session.ask(&self.client, ask, cancel)
     }
 
     /// What the model wants to know from the user.
@@ -1584,6 +1536,7 @@ impl Turns {
             details: details(ToolKind::Other, intent),
             options: ask::options(args),
             question: Some(ask::question(args)),
+            from: None,
         };
         let answer = self.ask_user(question, cancel);
         if cancel.is_cancelled() {
@@ -1604,9 +1557,8 @@ impl Turns {
         cancel: &Cancel,
     ) -> Result<Output, ToolError> {
         let (tool, args) = known?;
-        let stopped = || ToolError("Not run: the user stopped the turn.".into());
         if cancel.is_cancelled() {
-            return Err(stopped());
+            return Err(ToolError(STOPPED.into()));
         }
         // Only now: the calls before it may have changed what it does.
         let intent = tool.plan(&args, &self.place)?;
@@ -1617,36 +1569,15 @@ impl Turns {
             Decision::Refuse(why) => return Err(ToolError(why.into())),
             Decision::Ask if self.is_side => return Err(ToolError(ONLY_LOOKS.into())),
             Decision::Ask => {
-                if self.session.is_nobody_there() {
-                    let text = "Not allowed: this needs a yes, and the user is away. Go on \
-                                without it, and say at the end what is missing.";
-                    return Err(ToolError(text.into()));
-                }
-                let options = permission::options(&intent);
                 let question = PermissionAsk {
                     tool: id.clone(),
                     details,
-                    options,
+                    options: permission::options(&intent),
                     question: None,
+                    from: None,
                 };
-                let answer = self.ask_user(question, cancel);
-                if cancel.is_cancelled() {
-                    return Err(stopped());
-                }
-                let Answered::By(answer) = answer else {
-                    let text = "Not allowed: this needs a yes, and nobody answered in time. It \
-                                did not run. Go on without it, and say at the end what is \
-                                missing.";
-                    return Err(ToolError(text.into()));
-                };
-                let answer = match answer {
-                    PermissionAnswer::Option(option) => Some(option),
-                    PermissionAnswer::Text(_) | PermissionAnswer::Cancelled => None,
-                };
-                if !self.rules.answer(answer.as_deref(), &intent) {
-                    let text = "The user did not allow this. It did not run.";
-                    return Err(ToolError(text.into()));
-                }
+                let (session, client) = (&self.session, &self.client);
+                let answer = permit(session, client, &self.rules, &intent, question, cancel)?;
                 match (answer.as_deref(), &intent.dir) {
                     (Some(permission::DIR), Some(dir)) => self.place.readable.push(dir.clone()),
                     (Some(permission::PROJECT), Some(dir)) => {
@@ -1709,6 +1640,100 @@ impl Turns {
         }
         Ok(output)
     }
+}
+
+/// The instructions of the directories of this file that the model does not have yet, and what
+/// the user should know.
+pub fn met(
+    path: &Path,
+    most: usize,
+    place: &Place,
+    skipped: &mut HashSet<PathBuf>,
+    is_known: &dyn Fn(&str) -> bool,
+    cancel: &Cancel,
+) -> (Vec<String>, Vec<String>) {
+    let (mut notes, mut warnings) = (Vec::new(), Vec::new());
+    let Some((project, files)) = context::below(path, place) else {
+        return (notes, warnings);
+    };
+    let mut texts = Vec::new();
+    for file in files {
+        if skipped.contains(&file) || is_known(&context::heading(&file)) {
+            continue;
+        }
+        let job = Job {
+            cancel,
+            place,
+            live: &|_| {},
+            is_called: &|| false,
+        };
+        // Of a dependency that was fetched: it is about work on that, not on this.
+        let mut text = None;
+        if !tools::search::is_ignored(&file, &job) {
+            text = context::of_file(&file, &project, place, &mut warnings);
+        }
+        match text {
+            Some(text) => texts.push((file, text)),
+            None => drop(skipped.insert(file)),
+        }
+    }
+    // What a short one does not need is for the others.
+    let mut sizes: Vec<_> = texts.iter().map(|(_, text)| text.len()).collect();
+    sizes.sort_unstable();
+    let (mut left, mut most) = (most, 0);
+    for (at, size) in sizes.iter().enumerate() {
+        most = left / (sizes.len() - at);
+        left -= most.min(*size);
+    }
+    for (file, mut text) in texts {
+        if text.len() > most {
+            text.truncate(text.floor_char_boundary(most));
+            text.push_str("\n[The rest does not fit here. Read it in the file.]");
+        }
+        let dir = file.parent().unwrap_or(&project).display();
+        let note = format!(
+            "[yach: you work with files in {dir}, which has instructions of its own. If something \
+             that you did there does not fit them, change it.]\n{text}"
+        );
+        notes.push(note.trim_end().into());
+    }
+    (notes, warnings)
+}
+
+const STOPPED: &str = "Not run: the user stopped the turn.";
+
+/// Ask the user whether this may run. The id of the answer, the error is for the model.
+pub fn permit(
+    session: &Session,
+    client: &Client,
+    rules: &Rules,
+    intent: &Intent,
+    ask: PermissionAsk,
+    cancel: &Cancel,
+) -> Result<Option<String>, ToolError> {
+    if session.is_nobody_there() {
+        let text = "Not allowed: this needs a yes, and the user is away. Go on without it, and say \
+                    at the end what is missing.";
+        return Err(ToolError(text.into()));
+    }
+    let answer = session.ask(client, ask, cancel);
+    if cancel.is_cancelled() {
+        return Err(ToolError(STOPPED.into()));
+    }
+    let Answered::By(answer) = answer else {
+        let text = "Not allowed: this needs a yes, and nobody answered in time. It did not run. Go \
+                    on without it, and say at the end what is missing.";
+        return Err(ToolError(text.into()));
+    };
+    let answer = match answer {
+        PermissionAnswer::Option(option) => Some(option),
+        PermissionAnswer::Text(_) | PermissionAnswer::Cancelled => None,
+    };
+    if !rules.answer(answer.as_deref(), intent) {
+        let text = "The user did not allow this. It did not run.";
+        return Err(ToolError(text.into()));
+    }
+    Ok(answer)
 }
 
 /// How a call is shown first.
@@ -1824,7 +1849,7 @@ fn valid(arguments: &str) -> String {
     }
 }
 
-fn details(kind: ToolKind, intent: &Intent) -> ToolPatch {
+pub fn details(kind: ToolKind, intent: &Intent) -> ToolPatch {
     ToolPatch {
         title: Some(intent.title.clone()),
         kind: Some(kind),

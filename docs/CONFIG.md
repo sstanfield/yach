@@ -233,7 +233,7 @@ API was tried with that of oMLX.
 ### Helpers
 
 The model can give a search to a helper, with the tool `agent`. A helper has a context of its own,
-can only read and search, and asks nothing. Several work at the same time, and the model can go on
+can read and search, and asks nothing. It can write a file only in `$TMPDIR`, for example a long report. Several work at the same time, and the model can go on
 meanwhile. Without `helpers` there is one with the model of the session. More of them can spread the work over
 other machines, or a mix of local and hosted models:
 
@@ -252,6 +252,7 @@ helpers:
 | `description` | When to use it. The main model reads this to choose. | It has to be there |
 | `model` | A name of `models`, or `NAME/MODEL` for another one of its server. Or a list of them: each task gets one. | The model of the session |
 | `pick` | Which one of a list, see below | `free` |
+| `write` | `true`: it changes files and runs commands, in a copy of the project, see below | `false` |
 | `effort` | How much it thinks, one of the `efforts` of its model. In a list it counts for those that have it. | The default of the server, or that of the session if there is no `model` |
 
 **A list of models** spreads the tasks, for example over several machines:
@@ -271,6 +272,42 @@ far. For a minute new tasks go to the others first. The screen shows who works: 
   still works at the same time.
 - A helper reads your files, and what it reads goes to its server. Think about that before you make
   one with a hosted model.
+
+### Helpers that write
+
+```yaml
+models:
+  desk: {url: "http://127.0.0.1:8000/v1", model: some-model}
+  rack: {url: "http://192.168.1.5:8080/v1", model: other-model}
+helpers:
+  builder:
+    model: [desk, rack]
+    write: true
+    description: Implements one step that is described well
+```
+
+The main model splits the work and gives the parts to `builder`. Several can work at once.
+
+- **Each one has a copy of the project**, in `~/.local/state/yach/copies`. With git that is a worktree. It has all your
+  files as they are now, also what is not committed, but not what git ignores: no `node_modules`, no `.env`, no
+  build results. So the first build in it takes long. git keeps the contents of files that were not committed in its store until it
+  tidies up, usually for two weeks. Without git, or if git ignores the directory, all files are copied, up to
+  500 MB.
+- **When it is done its changes come into your project**, and nothing is committed. If you or another helper have
+  changed other lines meanwhile, both changes stay. If it was the same place the helper gets both versions
+  and brings them together, once. If that does not work nothing of it comes in.
+- **It has the rights of the session, not more.** In `plan` it does not start. In `ask` its commands ask, with its name, and
+  at the end there is one question with all its changes. In `edit` and `auto` the changes come in without one.
+- With the sandbox its commands can change only its copy, and git is only to look. MCP servers are not there for it, since
+  they work in the project itself.
+- `.agents`, `.env`, links and repositories in the project are not brought in. The answer says so.
+- **The copy goes away** when the helper ends, however it ends. What did not come into the project is
+  kept for 30 days in `~/.local/state/yach/outputs/unmerged-...`, and the answer says where. After a crash the next start
+  of yach does the same and tells you.
+- It gets the `AGENTS.md` of the project and yours, unlike one that only reads.
+
+Changes that fit line by line can still be wrong together. The main model is told to build and test after
+that. Look at the result with `git diff` before you commit it.
 
 ### Models for modes
 
@@ -320,7 +357,8 @@ session stays in the mode that builds. `/mode plan` starts the next round.
 
 ### Several models at work
 
-There is always one main model. It changes files and runs commands. Helpers read, search and answer.
+There is always one main model. It changes files and runs commands. Helpers read, search and answer, and those with
+`write: true` change files too.
 
 | You want | Write |
 |---|---|
@@ -328,6 +366,7 @@ There is always one main model. It changes files and runs commands. Helpers read
 | All helpers on another model | `helper: NAME`, and that one in `helpers` |
 | Helpers spread over several servers | A list as `model` of a helper |
 | A paid model only when the local one is busy or gone | The same with `pick: order` |
+| A strong model that leads, and local ones that write | The strong one as `model`, and a [helper that writes](#helpers-that-write) |
 | A strong model that the main one can ask | A helper with a `description` that says when |
 | Another main model for now | `/model` |
 | Searches with less thinking, on the same server | A helper with only an `effort` |
@@ -371,11 +410,11 @@ wrong with it. Write all it has to know into the task, it does not see our conve
 
 Good to know:
 
-- A helper gets its task and where the project is, but not the conversation and not `AGENTS.md`.
+- A helper gets its task and where the project is, but not the conversation. Only one that writes gets `AGENTS.md`.
 - `/agents` shows what each one does, and `/stop` ends one of them. The others and the main model go on.
 - No helper ends because it takes long. If nothing comes from it for a minute the screen says so.
 - With several servers each has its own `parallel`. Two entries with the same server share it.
-- **Not possible yet:** a helper that changes files. [WRITERS.md](WRITERS.md) is the plan for it.
+- Several writers on one local server are not faster than one. They pay with several servers, or in the cloud.
 
 ### Efforts
 
