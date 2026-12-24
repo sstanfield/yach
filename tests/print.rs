@@ -118,8 +118,10 @@ fn a_signal_works_when_nobody_reads() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    // More than the pipe holds by then.
-    std::thread::sleep(Duration::from_millis(700));
+    // It has started, and then writes more than the pipe holds.
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_exact(&mut [0]).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
     let pid = child.id().to_string();
     let kill = Command::new("kill").args(["-s", "TERM", &pid]).status();
     assert!(kill.unwrap().success());

@@ -41,10 +41,12 @@ fn file(text: &str) -> io::Result<PathBuf> {
         .create_new(true)
         .mode(0o600)
         .open(&path)?;
-    file.write_all(text.as_bytes())?;
-    if !text.is_empty() {
-        // As text files are. It goes away again when this is read.
-        file.write_all(b"\n")?;
+    // As text files are. The last one goes away again when this is read.
+    let end = if text.is_empty() { "" } else { "\n" };
+    let written = file.write_all(format!("{text}{end}").as_bytes());
+    if let Err(err) = written {
+        let _ = fs::remove_file(&path);
+        return Err(err);
     }
     Ok(path)
 }

@@ -1112,9 +1112,9 @@ impl Ui {
             let bottom = self.view_rows.saturating_sub(1);
             match key.code {
                 KeyCode::Left => *x = x.saturating_sub(1),
-                KeyCode::Right => *x = (*x + 1).min(self.size.0 - 1),
+                KeyCode::Right => *x = (*x + 1).min(self.size.0.saturating_sub(1)),
                 KeyCode::Home => *x = 0,
-                KeyCode::End => *x = self.size.0 - 1,
+                KeyCode::End => *x = self.size.0.saturating_sub(1),
                 KeyCode::Up if *y == 0 => self.view.scroll(state, -1),
                 KeyCode::Up => *y -= 1,
                 KeyCode::Down if *y >= bottom => self.view.scroll(state, 1),

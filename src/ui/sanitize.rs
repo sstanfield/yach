@@ -62,8 +62,10 @@ fn safe(c: char) -> Option<char> {
 /// change how the character before them looks.
 fn is_invisible(c: char) -> bool {
     matches!(c,
-        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2065}'
-        | '\u{206a}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2065}'
+        | '\u{206a}'..='\u{206f}' | '\u{feff}' | '\u{fff0}'..='\u{fffb}'
+        // The last two of the first range are part of many emoji, and say nothing else.
+        | '\u{fe00}'..='\u{fe0d}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
         | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
 }
 
@@ -112,6 +114,8 @@ mod tests {
             "\u{feff}x",
             "\u{e0041}",
             "\u{3164}",
+            "a\u{34f}b",
+            "a\u{fe01}",
         ] {
             let safe = SafeText::exact(text);
             assert!(safe.as_str().contains('\u{fffd}'), "{text:?}");
