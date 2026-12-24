@@ -766,79 +766,153 @@ fn status_line() {
     t.wait_for("disconnected");
 }
 
-/// The numbers in the status line lead to what they count.
+/// Where to click for a text in the last row.
+fn field(t: &Tmux, name: &str) -> (usize, usize) {
+    let screen = t.screen();
+    let (y, line) = screen.lines().enumerate().last().unwrap();
+    let before = &line[..line.find(name).unwrap()];
+    (before.chars().count(), y)
+}
+
+fn first_row(screen: &str) -> &str {
+    screen.lines().next().unwrap()
+}
+
+/// M8: the numbers lead to a list, and from there to one agent or task alone. It is always
+/// clear which one is on the screen, and how to get back.
 #[test]
-fn agents_and_tasks() {
+fn watch_agents_and_tasks() {
     skip_without_tmux!();
-    let t = Tmux::demo((80, 24));
+    let t = Tmux::demo((100, 24));
     t.prompt("helpers");
     // The helper works, the command waits for it.
-    let screen = t.wait_for("agents 2 │ tasks 2");
-    assert!(!screen.contains("read file 1\n"), "{screen}");
-    let field = |name: &str| {
-        let screen = t.screen();
-        let (y, line) = screen.lines().enumerate().last().unwrap();
-        let before = &line[..line.find(name).unwrap()];
-        (before.chars().count() + 1, y + 1)
-    };
-    // Only one of them: straight to it, with all it has done.
-    t.click(field("agents 2"));
-    t.wait_for("read file 1\n");
-    // Again: there is nothing more, and it says so.
-    t.click(field("agents 2"));
-    t.wait_for("on the screen already");
-    std::thread::sleep(Duration::from_secs(5));
-    // More than one: a list.
-    t.click(field("tasks 2"));
-    let screen = t.wait_for("cargo test  waits since");
-    assert!(screen.contains("...  runs since"), "{screen}");
-    assert!(screen.contains(": read file 8"), "{screen}");
-    t.keys(&["Escape"]);
-    t.wait("the editor", |s| !s.contains("waits since"));
-    // And with the keyboard.
-    t.prompt("/status");
-    let screen = t.wait_for("1 running, 1 waiting");
+    t.wait_for("agents 2 │ tasks 2");
+    // A list also with only one of them, since the main one is a choice too.
+    t.click(field(&t, "agents 2"));
+    let screen = t.wait_for("Agents: choose one");
+    assert!(screen.contains("main  you are here, works"), "{screen}");
+    assert!(screen.contains(": read file"), "{screen}");
+    t.typed("parser");
+    t.keys(&["Enter"]);
+    let screen = t.wait_for("❯ Find the parser.");
+    let bar = first_row(&screen);
     assert!(
-        screen.contains("this one and 1 that it has started"),
+        bar.contains("SUBAGENT  Helper: Find the parser"),
         "{screen}"
     );
-    t.typed("tasks");
+    assert!(bar.contains("works") && bar.contains("Esc: back to main"));
+    assert!(screen.contains("what you type goes to main"), "{screen}");
+    assert!(screen.contains("viewing a subagent"), "{screen}");
+    assert!(!screen.contains("❯ helpers"), "{screen}");
+    // It goes on, and the screen with it.
+    t.wait_for("read file 22");
+    t.keys(&["C-Home"]);
+    t.wait("its start", |s| {
+        s.contains("❯ Find the parser.") && !s.contains("read file 25")
+    });
+    // Back, and the agent does not stop for that.
+    t.keys(&["Escape"]);
+    let screen = t.wait_for("❯ helpers");
+    assert!(!screen.contains("SUBAGENT") && !screen.contains("viewing"));
+    assert!(!screen.contains("again to stop"), "{screen}");
+
+    // A task that is no agent, and a click on the bar.
+    t.click(field(&t, "tasks 2"));
+    t.wait_for("cargo test  waits");
+    t.typed("cargo");
     t.keys(&["Enter"]);
-    t.wait_for("waits since");
+    let screen = t.wait_for("viewing a task");
+    assert!(first_row(&screen).contains("TASK  cargo test"), "{screen}");
+    t.click((5, 0));
+    t.wait("main", |s| !s.contains("viewing a task"));
+
+    // With the keyboard. A prompt goes to the main agent, and the screen too.
+    t.prompt("/agents");
+    t.wait_for("Agents: choose one");
+    t.keys(&["Down", "Enter"]);
+    t.wait_for("viewing a subagent");
+    t.prompt("hello");
+    let screen = t.wait_for("❯ (queued) hello");
+    assert!(!screen.contains("viewing"), "{screen}");
     t.keys(&["C-c"]);
 }
 
-/// A click on a number shows something, also when there is no room below the task.
+/// M8: one that has ended can still be looked at, with folding, copying and the mouse as
+/// in the main view.
 #[test]
-fn a_task_at_the_bottom() {
+fn watch_one_that_has_ended() {
     skip_without_tmux!();
-    for (prompt, name) in [
-        ("helpers full", "agents 2"),
-        ("helpers full", "tasks 1"),
-        ("helpers behind", "agents 2"),
-    ] {
-        let t = Tmux::demo((80, 14));
-        t.prompt(prompt);
-        let screen = t.wait_for("agents 2 │ tasks 1");
-        let screen_of = |part: &str| screen.lines().last().unwrap().find(part).unwrap();
-        let x = screen.lines().last().unwrap()[..screen_of(name)]
-            .chars()
-            .count()
-            + 1;
-        assert!(!screen.contains("read file"), "{screen}");
-        t.click((x, 14));
-        t.wait_for("read file 8");
-        // It goes on, and the screen with it.
-        t.wait_for("read file 12");
-        // Away from it and back.
-        t.keys(&["C-Home"]);
-        t.wait("the start", |s| {
-            s.contains("❯ helpers") && !s.contains("read file 12")
+    let t = Tmux::demo((100, 24));
+    t.prompt("helpers done");
+    t.wait_for("● idle");
+    t.prompt("/agents");
+    let screen = t.wait_for("Agents: choose one");
+    assert!(screen.contains("main  you are here, idle"), "{screen}");
+    assert!(screen.contains("...  done"), "{screen}");
+    t.keys(&["Down", "Enter"]);
+    let screen = t.wait_for("It is in src/parser.rs.");
+    assert!(first_row(&screen).contains("done"), "{screen}");
+    assert!(!screen.contains("text of file 2"), "{screen}");
+    let row = screen.lines().position(|l| l.contains("read file 2"));
+    t.click((4, row.unwrap()));
+    let screen = t.wait_for("text of file 2");
+    assert!(!screen.contains("text of file 3"), "{screen}");
+    // Its size changes, down to one that shows nothing.
+    for size in [(40, 10), (20, 5)] {
+        t.resize(size);
+        t.wait("the bar", |s| {
+            let bar = first_row(s);
+            bar.starts_with(" SUBAGENT") && bar.trim_end().ends_with("  Esc: main")
         });
-        t.click((x, 14));
-        t.wait_for("read file 18");
-        t.keys(&["C-c"]);
     }
+    t.resize((10, 3));
+    t.wait_for("window");
+    t.resize((100, 24));
+    t.wait_for("viewing a subagent");
+    t.prompt("/find file 3");
+    t.wait_for("2 of 2");
+    t.wait_for("text of file 3");
+    t.keys(&["Escape"]);
+    let screen = t.wait("the end of the search", |s| !s.contains("N down"));
+    assert!(screen.contains("viewing a subagent"), "{screen}");
+    // Another session has nothing of it.
+    t.prompt("/new");
+    t.wait("main", |s| {
+        !s.contains("SUBAGENT") && !s.contains("viewing")
+    });
+}
+
+/// M8, S2: a question has the same place, whatever the user watches.
+#[test]
+fn a_question_while_watching() {
+    skip_without_tmux!();
+    let t = Tmux::demo((100, 24));
+    t.prompt("helpers ask");
+    t.wait_for("agents 2");
+    t.prompt("/agents");
+    t.wait_for("Agents: choose one");
+    t.keys(&["Down", "Enter"]);
+    t.wait_for("viewing a subagent");
+    let screen = t.wait_for("Allow once");
+    assert!(screen.contains("rm -rf build") && screen.contains("SUBAGENT"));
+    // Here Esc is about the question.
+    t.keys(&["Escape"]);
+    let screen = t.wait_for("again to stop");
+    assert!(screen.contains("SUBAGENT"), "{screen}");
+    std::thread::sleep(Duration::from_secs(1));
+    t.typed("1");
+    t.wait("the answer", |s| !s.contains("Allow once"));
+    t.wait_for("viewing a subagent");
+    // From one to the other. The output of a command is there without unfolding it.
+    t.click(field(&t, "tasks 3"));
+    t.wait_for("cargo test  works");
+    t.typed("cargo");
+    t.keys(&["Enter"]);
+    let screen = t.wait_for("viewing a task");
+    assert!(screen.contains("Compiling yach"), "{screen}");
+    t.keys(&["Escape"]);
+    t.wait_for("❯ helpers ask");
+    t.keys(&["C-c"]);
 }
 
 /// Not in a terminal: say what to do.

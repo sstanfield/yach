@@ -145,46 +145,54 @@ fn script(prompt: &str) -> Vec<Step> {
                     patch,
                 })
             };
-            let output: String = (1..=8).map(|n| format!("read file {n}\n")).collect();
-            if rest == "behind" {
-                // The model has gone on since.
-                let lines: String = (0..40).map(|n| format!("line {n}\n")).collect();
-                let first = helper("a", "Helper: one", ToolStatus::Running, &output);
-                let steps = (9..40).flat_map(|n| {
-                    let line = format!("read file {n}\n");
-                    [
-                        pause(300),
-                        helper("a", "Helper: one", ToolStatus::Running, &line),
-                    ]
-                });
-                return [first, say(&lines)].into_iter().chain(steps).collect();
+            let inside = |event| {
+                Step::Event(AgentEvent::Helper {
+                    session: sid(),
+                    tool: ToolId("a".into()),
+                    event: Box::new(event),
+                })
+            };
+            let says = |role, message: &str, text: &str| {
+                inside(AgentEvent::Text {
+                    session: sid(),
+                    role,
+                    message: Some(MessageId(message.into())),
+                    text: text.into(),
+                })
+            };
+            let title = "Helper: Find the parser, with a task that takes many words to say what it is about";
+            let mut steps = vec![
+                helper("a", title, ToolStatus::Running, ""),
+                match rest {
+                    "ask" => tool("b", "cargo test", ToolStatus::Running, "Compiling yach\n"),
+                    _ => tool("b", "cargo test", ToolStatus::Pending, ""),
+                },
+                says(Role::User, "0", "Find the parser.\nReport the path."),
+                says(Role::Thought, "1", "Names first.\nThen the contents."),
+            ];
+            let files = if rest == "done" { 3 } else { 40 };
+            for n in 1..=files {
+                let patch = ToolPatch {
+                    title: Some(format!("read file {n}")),
+                    status: Some(ToolStatus::Completed),
+                    content: Some(vec![ToolContent::Text(format!("text of file {n}\nmore\n"))]),
+                    ..ToolPatch::default()
+                };
+                steps.push(inside(AgentEvent::Tool {
+                    session: sid(),
+                    id: ToolId(format!("c{n}")),
+                    patch,
+                }));
+                let line = format!("read file {n}\n");
+                steps.push(helper("a", title, ToolStatus::Running, &line));
+                if n == 8 && rest == "ask" {
+                    steps.push(Step::Ask(ask("x", "rm -rf build")));
+                }
+                steps.push(pause(300));
             }
-            if rest == "full" {
-                // As it mostly is: the screen is full, and the helper is the last thing on it.
-                let lines: String = (0..40).map(|n| format!("line {n}\n")).collect();
-                let steps = (9..40).flat_map(|n| {
-                    let line = format!("read file {n}\n");
-                    [
-                        pause(300),
-                        helper("a", "Helper: one", ToolStatus::Running, &line),
-                    ]
-                });
-                let first = [
-                    say(&lines),
-                    helper("a", "Helper: one", ToolStatus::Running, &output),
-                ];
-                return first.into_iter().chain(steps).collect();
-            }
-            vec![
-                helper(
-                    "a",
-                    "Helper: first of the two, with a task that takes many words to say what it is about",
-                    ToolStatus::Running,
-                    &output,
-                ),
-                tool("b", "cargo test", ToolStatus::Pending, ""),
-                pause(60_000),
-            ]
+            steps.push(says(Role::Agent, "2", "It is in src/parser.rs."));
+            steps.push(helper("a", title, ToolStatus::Completed, ""));
+            steps
         }
         "flood" => (0..count).map(|n| say(&format!("line {n}\n"))).collect(),
         "tools" => vec![

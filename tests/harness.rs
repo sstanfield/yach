@@ -20,6 +20,7 @@ use yach::backend::BackendError;
 use yach::backend::harness::model::Model;
 use yach::backend::harness::sandbox::{Setting, Word};
 use yach::backend::harness::{HarnessBackend, HelperEntry, Mode, Settings};
+use yach::model::state::{Kind, State, ToolState};
 use yach::model::*;
 
 /// A project directory that goes away.
@@ -2602,6 +2603,36 @@ fn a_helper_for_searches() {
     assert!(events.iter().any(is_agent), "the status line counts it");
     let shown = format!("{events:?}");
     assert!(shown.contains("read a.txt\\n") && shown.contains("Helper: Find the needle."));
+    // And who watches it sees all of it: the task, each call with its result, the answer.
+    let mut state = State::new(project.cwd());
+    let now = Instant::now();
+    for event in &events {
+        state.apply(event.clone(), now);
+    }
+    let (block, _) = state.all_helpers().next().unwrap();
+    let blocks = &state.apart(block).unwrap().blocks;
+    let texts = |kind: Kind| blocks.iter().filter(move |b| b.kind == kind);
+    assert_eq!(
+        texts(Kind::Prompt).next().unwrap().text(),
+        "Find the needle."
+    );
+    assert_eq!(
+        texts(Kind::Answer).next().unwrap().text(),
+        "It is in a.txt:1."
+    );
+    let calls = blocks.iter().filter_map(|block| match &block.kind {
+        Kind::Tool(tool) => Some(tool),
+        _ => None,
+    });
+    let calls: Vec<_> = calls.collect();
+    let states: Vec<_> = calls.iter().map(|tool| tool.state).collect();
+    use ToolState::{Completed, Failed};
+    assert_eq!(states, [Completed, Failed, Failed, Failed, Failed]);
+    let result = ToolContent::Text("1\tneedle\n".into());
+    assert_eq!(
+        (calls[0].title.as_str(), &calls[0].content[..]),
+        ("read a.txt", &[result][..])
+    );
     let tokens = events.iter().find_map(|event| match event {
         AgentEvent::Tokens { tokens, .. } => Some(tokens.total),
         _ => None,

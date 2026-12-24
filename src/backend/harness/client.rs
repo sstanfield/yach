@@ -54,6 +54,8 @@ pub struct Client {
     pub has_worked: bool,
     /// Where an answer is shown that is not for the user.
     pub aside: Option<ToolId>,
+    /// The tool is a helper: the user can also watch all it does.
+    pub is_helper: bool,
     /// What the user has seen of an answer that was cancelled.
     pub partial: Option<String>,
 }
@@ -68,6 +70,7 @@ impl Client {
             next_message: 0,
             has_worked,
             aside: Some(aside),
+            is_helper: true,
             partial: None,
         }
     }
@@ -204,12 +207,35 @@ impl Client {
         }
     }
 
+    /// Something in the conversation of a helper.
+    pub fn apart_event(&self, event: AgentEvent) {
+        if let Some(tool) = self.aside.clone().filter(|_| self.is_helper) {
+            self.send(AgentEvent::Helper {
+                session: self.id.clone(),
+                tool,
+                event: Box::new(event),
+            });
+        }
+    }
+
+    pub fn tell(&self, role: Role, text: String) {
+        self.apart_event(AgentEvent::Text {
+            session: self.id.clone(),
+            role,
+            message: Some(self.message()),
+            text,
+        });
+    }
+
     fn show(&self, deltas: Vec<Delta>) {
         for delta in deltas {
             let (role, text) = match delta {
                 Delta::Text(text) => (Role::Agent, text),
                 Delta::Thought(text) => (Role::Thought, text),
             };
+            if self.is_helper {
+                self.tell(role, text.clone());
+            }
             if let Some(id) = &self.aside {
                 if role == Role::Agent {
                     let patch = ToolPatch {

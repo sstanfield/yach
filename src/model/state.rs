@@ -1,7 +1,7 @@
 //! The state of a session: what happened so far, and what the agent does now.
 //! Time comes from the caller.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -170,6 +170,9 @@ fn drop_middle(text: &mut String, before: usize) -> usize {
     gone
 }
 
+/// So many conversations of helpers are kept. Of others there is the answer.
+const MOST_APART: usize = 50;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Phase {
     Starting,
@@ -266,6 +269,9 @@ pub struct State {
     /// Lines that arrived so far, to say how many are new.
     pub lines: u64,
     tools: HashMap<ToolId, usize>,
+    /// What can be watched apart from the rest, by the block of its tool: the conversation
+    /// of a helper, or only the tool.
+    apart: BTreeMap<usize, Self>,
     /// The plan of this turn.
     plan: Option<usize>,
     /// The end of the last turn, and the usage before that turn.
@@ -298,6 +304,7 @@ impl State {
             usage: Usage::default(),
             lines: 0,
             tools: HashMap::new(),
+            apart: BTreeMap::new(),
             plan: None,
             ended: None,
             next_steer: 0,
@@ -342,6 +349,50 @@ impl State {
         let is_one =
             |tool: &Tool| tool.kind == Some(ToolKind::Agent) && tool.state == ToolState::Running;
         self.active_tools().filter(move |(_, tool)| is_one(tool))
+    }
+
+    /// All agents that have worked for this one, also those that have ended.
+    pub fn all_helpers(&self) -> impl DoubleEndedIterator<Item = (usize, &Tool)> {
+        let all = self.blocks.iter().enumerate();
+        all.filter_map(|(at, block)| match &block.kind {
+            Kind::Tool(tool) if tool.kind == Some(ToolKind::Agent) => Some((at, tool)),
+            _ => None,
+        })
+    }
+
+    /// What there is to watch of a tool, after `watch`.
+    pub fn apart(&self, block: usize) -> Option<&Self> {
+        self.apart.get(&block)
+    }
+
+    /// Get ready to show this tool alone. False if it is none.
+    pub fn watch(&mut self, block: usize) -> bool {
+        if self.apart.contains_key(&block) {
+            return true;
+        }
+        let Some(content) = self.blocks.get(block) else {
+            return false;
+        };
+        if !matches!(content.kind, Kind::Tool(_)) {
+            return false;
+        }
+        // A command, or a helper of which only the answer was kept.
+        let mut alone = Self::new(self.cwd.clone());
+        alone.blocks.push(content.clone());
+        let id = self.tools.iter().find(|(_, at)| **at == block);
+        alone.tools.extend(id.map(|(id, _)| (id.clone(), 0)));
+        self.set_apart(block, alone);
+        true
+    }
+
+    fn set_apart(&mut self, block: usize, state: Self) {
+        if self.apart.len() >= MOST_APART {
+            // The oldest one that has ended.
+            let active: Vec<usize> = self.active_tools().map(|(at, _)| at).collect();
+            let old = self.apart.keys().find(|at| !active.contains(at)).copied();
+            old.map(|at| self.apart.remove(&at));
+        }
+        self.apart.insert(block, state);
     }
 
     /// Finished and all steps of the plan.
@@ -510,6 +561,7 @@ impl State {
         } else {
             self.lines = new.lines;
             self.blocks = new.blocks;
+            self.apart = new.apart;
         }
         self.epoch += 1;
     }
@@ -726,6 +778,16 @@ impl State {
                 }
             }
             AgentEvent::Steered { id, fate, .. } => self.steered(id, fate),
+            AgentEvent::Helper { tool, event, .. } => {
+                if let Some(at) = self.tools.get(&tool).copied() {
+                    if !self.apart.contains_key(&at) {
+                        self.set_apart(at, Self::new(self.cwd.clone()));
+                    }
+                    if let Some(helper) = self.apart.get_mut(&at) {
+                        helper.record(*event, now);
+                    }
+                }
+            }
             AgentEvent::Title { title, .. } => self.title = title,
             AgentEvent::Failed { request, message } => {
                 let what = match request {
@@ -858,6 +920,9 @@ impl State {
         }
         // Later updates for old tools still find them by a new block.
         self.tools.clear();
+        for apart in self.apart.values_mut() {
+            apart.interrupt_tools(now);
+        }
     }
 
     fn text(&mut self, role: Role, message: Option<MessageId>, text: &str) {
@@ -909,10 +974,16 @@ impl State {
                     turn.tools += 1;
                 }
                 let at = self.push(Kind::Tool(tool), "");
-                self.tools.insert(id, at);
+                self.tools.insert(id.clone(), at);
                 at
             }
         };
+        if let Some(apart) = self.apart.get_mut(&at)
+            // A helper can have a call with the same id. It starts with its task.
+            && apart.tools.get(&id) == Some(&0)
+        {
+            apart.tool(id, patch.clone(), now);
+        }
         let Some(block) = self.blocks.get_mut(at) else {
             return;
         };
@@ -1549,5 +1620,91 @@ mod tests {
         };
         state4.apply(AgentEvent::Closed(reason), now);
         assert_eq!(state4.give_back(), ["b"]);
+    }
+
+    fn call(state: &mut State, id: &str, kind: ToolKind, status: ToolStatus) {
+        let patch = ToolPatch {
+            kind: Some(kind),
+            status: Some(status),
+            live_output: Some("out\n".into()),
+            ..ToolPatch::default()
+        };
+        let (session, id) = (sid(), ToolId(id.into()));
+        let event = AgentEvent::Tool { session, id, patch };
+        state.apply(event, Instant::now());
+    }
+
+    fn inside(state: &mut State, tool: &str, event: AgentEvent) {
+        let event = AgentEvent::Helper {
+            session: sid(),
+            tool: ToolId(tool.into()),
+            event: Box::new(event),
+        };
+        state.apply(event, Instant::now());
+    }
+
+    /// The conversation of a helper is apart from ours, also with ids that are the same.
+    #[test]
+    fn helpers_apart() {
+        let mut state = state();
+        state.queue.push_back("go".to_string().into());
+        assert!(state.next_prompt(Instant::now()).is_some());
+        call(&mut state, "a", ToolKind::Agent, ToolStatus::Running);
+        let blocks = state.blocks.len();
+        let said = |role, text: &str| AgentEvent::Text {
+            session: sid(),
+            role,
+            message: None,
+            text: text.into(),
+        };
+        inside(&mut state, "a", said(Role::User, "task"));
+        let patch = ToolPatch {
+            status: Some(ToolStatus::Running),
+            ..ToolPatch::default()
+        };
+        let (session, id) = (sid(), ToolId("a".into()));
+        inside(&mut state, "a", AgentEvent::Tool { session, id, patch });
+        inside(&mut state, "unknown", said(Role::User, "lost"));
+        call(&mut state, "a", ToolKind::Agent, ToolStatus::Running);
+        assert_eq!(state.blocks.len(), blocks);
+        let at = blocks - 1;
+        let helper = state.apart(at).unwrap();
+        assert_eq!((helper.blocks.len(), helper.blocks[1].text()), (2, ""));
+
+        // One without a conversation is only the tool, and goes on.
+        call(&mut state, "b", ToolKind::Execute, ToolStatus::Running);
+        assert!(state.watch(at + 1) && !state.watch(0) && !state.watch(99));
+        call(&mut state, "b", ToolKind::Execute, ToolStatus::Running);
+        assert_eq!(state.apart(at + 1).unwrap().blocks[0].text(), "out\nout\n");
+
+        // What does not end before the turn never will.
+        idle(&mut state, StopReason::Cancelled);
+        for (at, block) in [(at, 1), (at + 1, 0)] {
+            let block = &state.apart(at).unwrap().blocks[block];
+            let is_over = |t: &Tool| t.state == ToolState::Interrupted;
+            assert!(matches!(&block.kind, Kind::Tool(tool) if is_over(tool)));
+        }
+    }
+
+    /// They do not take more and more memory, and one that works is never dropped.
+    #[test]
+    fn old_helpers_are_dropped() {
+        let mut state = state();
+        state.queue.push_back("go".to_string().into());
+        assert!(state.next_prompt(Instant::now()).is_some());
+        let task = || AgentEvent::Warning("x".into());
+        call(&mut state, "first", ToolKind::Agent, ToolStatus::Running);
+        inside(&mut state, "first", task());
+        let first = state.blocks.len() - 1;
+        for n in 0..MOST_APART + 5 {
+            let id = n.to_string();
+            call(&mut state, &id, ToolKind::Agent, ToolStatus::Running);
+            inside(&mut state, &id, task());
+            call(&mut state, &id, ToolKind::Agent, ToolStatus::Completed);
+        }
+        assert_eq!(state.apart.len(), MOST_APART);
+        assert!(state.apart(first).is_some() && state.apart(first + 1).is_none());
+        // What is left of it is its answer.
+        assert!(state.watch(first + 1));
     }
 }

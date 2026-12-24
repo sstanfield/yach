@@ -114,6 +114,12 @@ pub enum AgentEvent {
         id: SteerId,
         fate: Fate,
     },
+    /// Something in the conversation of an agent that works for this one, in this tool.
+    Helper {
+        session: SessionId,
+        tool: ToolId,
+        event: Box<AgentEvent>,
+    },
     /// What the running turn used, shortly before it ends.
     Tokens {
         session: SessionId,
@@ -153,6 +159,7 @@ impl AgentEvent {
             | Self::Usage { session, .. }
             | Self::Tokens { session, .. }
             | Self::Steered { session, .. }
+            | Self::Helper { session, .. }
             | Self::Title { session, .. } => Some(session),
             Self::Ready { .. }
             | Self::Sessions(_)

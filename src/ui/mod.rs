@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use sl_console::event::{Event, Key, KeyCode, KeyMod, MouseButton, MouseEvent};
 
-use crate::model::state::{Activity, Ask, Block, Kind, Offer, State};
-use crate::model::{PermissionAnswer, PermissionId};
+use crate::model::state::{Activity, Ask, Block, Kind, Offer, State, ToolState};
+use crate::model::{PermissionAnswer, PermissionId, ToolKind};
 
 pub mod clipboard;
 pub mod diff;
@@ -38,6 +38,9 @@ const MIN_SIZE: (usize, usize) = (20, 5);
 
 /// Rows of the transcript that stay when the prompt is long.
 const MIN_TRANSCRIPT: usize = 3;
+
+/// With fewer columns the bar above a subagent says only what is most important.
+const NARROW: usize = 60;
 
 /// The most rows for prompts that wait.
 const MOST_WAITING: usize = 3;
@@ -84,8 +87,9 @@ pub enum Action {
     Copy(String),
     /// Let the user change the option of the agent with this category.
     Choose(&'static str),
-    /// Let the user choose one of these blocks, to see more of it.
-    List(Vec<usize>),
+    /// Let the user choose an agent to watch, or a task.
+    Agents,
+    Tasks,
     /// The terminal has the kitty keyboard protocol.
     UseKitty,
     /// Draw everything again.
@@ -128,7 +132,12 @@ struct Browse {
 pub struct Ui {
     look: Look,
     size: (usize, usize),
+    /// The transcript on the screen: of the session, or of what the user watches.
     view: Transcript,
+    /// The tool that the user watches, and the view of the session meanwhile.
+    watched: Option<(usize, Transcript)>,
+    /// Rows above the transcript, for the bar that says what this is.
+    top: usize,
     panel: Panel,
     /// The question that the user writes an answer to, in the editor.
     writing: Option<PermissionId>,
@@ -172,6 +181,8 @@ impl Ui {
             look,
             size: (0, 0),
             view: Transcript::new(look),
+            watched: None,
+            top: 0,
             panel: Panel::default(),
             writing: None,
             picker: None,
@@ -225,6 +236,7 @@ impl Ui {
     /// none.
     pub fn find(&mut self, text: &str, state: &State) -> bool {
         self.follow(state);
+        let state = self.seen(state);
         let found = self.view.find(state, text, None, Step::Last);
         let Some(found) = found else {
             return false;
@@ -244,12 +256,120 @@ impl Ui {
     fn follow(&mut self, state: &State) {
         if self.epoch != state.epoch {
             self.epoch = state.epoch;
-            self.view = Transcript::new(self.look);
-            self.view.hide_thoughts(self.hides_thoughts);
-            self.view.resize(self.size.0, self.view_rows);
+            self.watched = None;
+            self.view = self.new_view();
+        } else if self.watched_state(state).is_none() {
+            // Too much else has happened since, so it was dropped.
+            self.watch(state, None);
+        }
+    }
+
+    fn new_view(&mut self) -> Transcript {
+        self.browse = None;
+        self.press = None;
+        let mut view = Transcript::new(self.look);
+        view.hide_thoughts(self.hides_thoughts);
+        view.resize(self.size.0, self.view_rows);
+        view
+    }
+
+    /// Show the tool in this block alone, or the session again.
+    pub fn watch(&mut self, state: &State, block: Option<usize>) {
+        if self.watching() == block {
+            return;
+        }
+        if let Some((_, main)) = self.watched.take() {
+            self.view = main;
             self.browse = None;
             self.press = None;
         }
+        if let Some(block) = block {
+            let mut view = self.new_view();
+            if let Some([one]) = state.apart(block).map(|apart| &apart.blocks[..])
+                && matches!(one.kind, Kind::Tool(_))
+            {
+                // Its output is all there is to see.
+                view.toggle(self.seen_of(state, block), 0);
+                view.show_end();
+            }
+            let main = std::mem::replace(&mut self.view, view);
+            self.watched = Some((block, main));
+        }
+    }
+
+    /// The block of what the user watches.
+    pub fn watching(&self) -> Option<usize> {
+        self.watched.as_ref().map(|(block, _)| *block)
+    }
+
+    fn seen_of<'a>(&self, state: &'a State, block: usize) -> &'a State {
+        state.apart(block).unwrap_or(state)
+    }
+
+    fn watched_state<'a>(&self, state: &'a State) -> Option<&'a State> {
+        match self.watching() {
+            Some(block) => state.apart(block),
+            None => Some(state),
+        }
+    }
+
+    /// What the transcript on the screen shows.
+    fn seen<'a>(&self, state: &'a State) -> &'a State {
+        self.watched_state(state).unwrap_or(state)
+    }
+
+    fn watched_kind(&self, state: &State) -> Option<&'static str> {
+        match &state.blocks.get(self.watching()?)?.kind {
+            Kind::Tool(tool) if tool.kind == Some(ToolKind::Agent) => Some("subagent"),
+            _ => Some("task"),
+        }
+    }
+
+    /// Show the end of the session, where a new prompt goes.
+    pub fn show_main(&mut self, state: &State) {
+        self.watch(state, None);
+        self.view.show_end();
+    }
+
+    /// Says that this is not the session, but something that works for it.
+    fn bar(&self, state: &State, now: Instant) -> Option<String> {
+        let block = state.blocks.get(self.watching()?)?;
+        let Kind::Tool(tool) = &block.kind else {
+            return None;
+        };
+        let width = self.size.0;
+        let style = Style {
+            bold: true,
+            reverse: true,
+            ..Style::color(Color::Cyan)
+        };
+        let what = self.watched_kind(state)?.to_uppercase();
+        let state = match tool.state {
+            ToolState::Pending => "waits",
+            ToolState::Running => "works",
+            ToolState::Completed => "done",
+            ToolState::Failed => "failed",
+            ToolState::Interrupted => "stopped",
+        };
+        let end = tool.ended.unwrap_or(now);
+        let time = tool
+            .started
+            .map(|start| end.saturating_duration_since(start));
+        let time = time.map(|time| format!(" {}", numbers::duration(time, false)));
+        let back = match width {
+            ..NARROW => "  Esc: main".to_string(),
+            _ => format!("  {state}{}  Esc: back to main ", time.unwrap_or_default()),
+        };
+        let count = |text: &str| text::clusters(text).map(|c| c.width).sum::<usize>();
+        // The way back has to be there, the title may be cut off.
+        let mut left = Line::new(width.saturating_sub(count(&back)), self.look);
+        left.text(&format!(" {what}  "), style);
+        left.text(sanitize::SafeText::one_line(&tool.title).as_str(), style);
+        let rest = left.free();
+        left.fill(rest, style);
+        let mut right = Line::new(count(&back).min(width), self.look);
+        right.text(&back, style);
+        Some(left.finish() + &right.finish())
     }
 
     pub fn hides_thoughts(&self) -> bool {
@@ -259,6 +379,9 @@ impl Ui {
     pub fn hide_thoughts(&mut self, hide: bool) {
         self.hides_thoughts = hide;
         self.view.hide_thoughts(hide);
+        if let Some((_, main)) = &mut self.watched {
+            main.hide_thoughts(hide);
+        }
     }
 
     /// The fields of the status line in full, to choose one with the keyboard.
@@ -267,7 +390,7 @@ impl Ui {
     }
 
     /// Show more about a field of the status line, or let the user change it.
-    pub fn use_field(&mut self, field: Field, state: &State, now: Instant) -> Option<Action> {
+    pub fn use_field(&mut self, field: Field, state: &State) -> Option<Action> {
         self.follow(state);
         match field {
             Field::Context => self.numbers = !self.numbers,
@@ -276,31 +399,14 @@ impl Ui {
             Field::Plan => {
                 let is_plan = |block: &Block| matches!(block.kind, Kind::Plan(_));
                 if let Some(block) = state.blocks.iter().rposition(is_plan) {
+                    self.watch(state, None);
                     self.view.reveal(state, block);
                 }
             }
-            Field::Agents | Field::Tasks => {
-                let blocks: Vec<_> = match field {
-                    Field::Agents => state.helpers().map(|(block, _)| block).collect(),
-                    _ => state.active_tools().map(|(block, _)| block).collect(),
-                };
-                match blocks[..] {
-                    [] => {}
-                    [block] => self.open_block(state, block, now),
-                    _ => return Some(Action::List(blocks)),
-                }
-            }
+            Field::Agents => return Some(Action::Agents),
+            Field::Tasks => return Some(Action::Tasks),
         }
         None
-    }
-
-    /// Show what is new in a task.
-    pub fn open_block(&mut self, state: &State, block: usize, now: Instant) {
-        self.follow(state);
-        if block < state.blocks.len() && !self.view.show_newest(state, block) {
-            // A click that does nothing looks broken.
-            self.say("all of it is on the screen already", now);
-        }
     }
 
     /// The question that has the panel.
@@ -344,13 +450,14 @@ impl Ui {
         now: Instant,
     ) -> io::Result<String> {
         self.follow(state);
+        let seen = self.seen(state);
         let mut out = String::new();
         if self.size != size {
             self.size = size;
             self.redraw();
             // The place of the pointer means something else now.
             self.press = None;
-            self.view.set_hold(state, false);
+            self.view.set_hold(seen, false);
         }
         let (width, height) = size;
         if self.shown.len() != height {
@@ -397,29 +504,43 @@ impl Ui {
         self.view_rows = self.input_row - usize::from(has_rule);
         let waiting = self.waiting(state, width);
         self.view_rows -= waiting.len();
+        let bar = self.bar(state, now).filter(|_| self.view_rows > 1);
+        self.top = usize::from(bar.is_some());
+        self.view_rows -= self.top;
         self.view.resize(width, self.view_rows);
 
         if self.press.is_none() {
             // What was found stays in view.
             let finds = self.browse.as_ref().is_some_and(|b| b.find.is_some());
-            self.view.set_hold(state, finds);
+            self.view.set_hold(seen, finds);
         }
         let chosen = self.browse.as_ref().map(|browse| browse.block);
         if let Some(press) = self.press.as_ref().filter(|press| press.scroll != 0) {
             let (rows, at) = (press.scroll, press.at);
-            self.view.scroll(state, rows);
-            self.view.set_hold(state, true);
+            self.view.scroll(seen, rows);
+            self.view.set_hold(seen, true);
             // The points are those of the rows that are shown.
-            self.view.draw(state, now, chosen);
-            self.view.select_to(state, at.0, at.1);
+            self.view.draw(seen, now, chosen);
+            self.view.select_to(seen, at.0, at.1);
         }
-        let rows = self.view.draw(state, now, chosen);
+        let rows = self.view.draw(seen, now, chosen);
         self.view.tidy();
-        self.put_rows(&mut out, 0, rows);
-        self.put_rows(&mut out, self.view_rows, waiting);
+        self.put_rows(&mut out, 0, bar.into_iter().collect());
+        self.put_rows(&mut out, self.top, rows);
+        self.put_rows(&mut out, self.top + self.view_rows, waiting);
         if has_rule {
             let mut rule = Line::new(width, self.look);
-            rule.text(&self.look.symbol("─", "-").repeat(width), Style::DIM);
+            let line = self.look.symbol("─", "-");
+            if self.watched.is_some() && drawing.is_some() {
+                let style = Style::color(Color::Cyan);
+                rule.text(
+                    &format!("{} what you type goes to main ", line.repeat(2)),
+                    style,
+                );
+                rule.text(&line.repeat(width), style);
+            } else {
+                rule.text(&line.repeat(width), Style::DIM);
+            }
             self.put_rows(&mut out, self.input_row - 1, vec![rule.finish()]);
         }
 
@@ -437,7 +558,7 @@ impl Ui {
             }
         };
         let cursor = match &self.browse {
-            Some(browse) => browse.caret.map(|(x, y)| (y, x)),
+            Some(browse) => browse.caret.map(|(x, y)| (y + self.top, x)),
             None => cursor,
         };
 
@@ -467,6 +588,7 @@ impl Ui {
             state,
             now,
             message.or(hint.as_deref()),
+            self.watched_kind(state),
             self.numbers,
             width,
             self.look,
@@ -650,13 +772,22 @@ impl Ui {
                     picker.move_by(if is_up { -page } else { page });
                 }
             }
-            (KeyCode::PageUp, _) => self.view.scroll(state, -self.view.page()),
-            (KeyCode::PageDown, _) => self.view.scroll(state, self.view.page()),
-            (KeyCode::Home, CTRL) => self.view.show_start(state),
+            (KeyCode::PageUp, _) => self.view.scroll(self.seen(state), -self.view.page()),
+            (KeyCode::PageDown, _) => self.view.scroll(self.seen(state), self.view.page()),
+            (KeyCode::Home, CTRL) => self.view.show_start(self.seen(state)),
             (KeyCode::End, CTRL) => self.view.show_end(),
             _ if self.browse.is_some() => return Ok(self.browse_key(key, state, now)),
             (KeyCode::Esc, None) if self.answered(state).is_some() && !editor.needs_escape() => {
                 self.writing = None;
+            }
+            // Before the one that stops the agent.
+            (KeyCode::Esc, None)
+                if self.watched.is_some()
+                    && self.asked(state).is_none()
+                    && self.picker.is_none()
+                    && !editor.needs_escape() =>
+            {
+                self.watch(state, None);
             }
             // The one for a list closes it, the one for vi is for the editor.
             (KeyCode::Esc, None)
@@ -821,6 +952,7 @@ impl Ui {
     }
 
     fn start_browse(&self, state: &State) -> Option<Browse> {
+        let state = self.seen(state);
         Some(Browse {
             block: self.view.stop(state, state.blocks.len(), Step::Up)?,
             caret: None,
@@ -830,6 +962,7 @@ impl Ui {
     }
 
     fn browse_key(&mut self, key: Key, state: &State, now: Instant) -> Option<Action> {
+        let state = self.seen(state);
         let browse = self.browse.as_mut()?;
         if key.mods.is_some() {
             return None;
@@ -947,7 +1080,7 @@ impl Ui {
                         _ => self.panel.scroll(rows),
                     }
                 } else {
-                    self.view.scroll(state, rows);
+                    self.view.scroll(self.seen(state), rows);
                 }
             }
             MouseEvent::Press(MouseButton::Left, x, y) => {
@@ -957,7 +1090,7 @@ impl Ui {
                     // Nothing may cover a question or take its place.
                     let place = place.filter(|(_, field)| !asks || *field == Field::Context);
                     let field = place.map(|(_, field)| *field);
-                    return Ok(field.and_then(|field| self.use_field(field, state, now)));
+                    return Ok(field.and_then(|field| self.use_field(field, state)));
                 }
                 if let Some(picker) = self.picker.as_ref().filter(|_| on_list && on_panel(y)) {
                     let item = picker.item_at(y - self.input_row);
@@ -974,14 +1107,20 @@ impl Ui {
                     editor.click(self.reserved, y - self.input_row, x)?;
                     return Ok(None);
                 }
-                if y >= self.view_rows {
+                if y < self.top {
+                    self.watch(state, None);
                     return Ok(None);
                 }
-                self.press_text(state, (x, y), now);
+                if y >= self.top + self.view_rows {
+                    return Ok(None);
+                }
+                self.press_text(state, (x, y - self.top), now);
             }
             MouseEvent::Hold(x, y) => {
-                let at = cell(x, y);
+                let (x, y) = cell(x, y);
+                let at = (x, y.saturating_sub(self.top));
                 let bottom = self.view_rows;
+                let state = self.seen(state);
                 if let Some(press) = &mut self.press
                     && (press.moved || press.from != at)
                 {
@@ -1007,6 +1146,7 @@ impl Ui {
     }
 
     fn press_text(&mut self, state: &State, at: (usize, usize), now: Instant) {
+        let state = self.seen(state);
         let count = match self.clicks {
             Some((when, place, count))
                 if place == at && now.saturating_duration_since(when) < DOUBLE_CLICK =>
@@ -1037,6 +1177,7 @@ impl Ui {
     }
 
     fn release(&mut self, state: &State) -> Option<Action> {
+        let state = self.seen(state);
         let press = self.press.take()?;
         self.view.set_hold(state, false);
         if press.moved || press.unit != Unit::Character {

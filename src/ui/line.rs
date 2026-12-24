@@ -111,6 +111,17 @@ impl Line {
         }
     }
 
+    /// Columns without text, also when something did not fit.
+    pub fn free(&self) -> usize {
+        self.width - self.column
+    }
+
+    /// Spaces up to the end of the row, also when something did not fit.
+    pub fn fill(&mut self, count: usize, style: Style) {
+        self.end = self.width;
+        self.spaces(count, style);
+    }
+
     pub fn left(&self) -> usize {
         self.end - self.column
     }

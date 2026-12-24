@@ -549,6 +549,7 @@ impl HarnessBackend {
                     next_message: 0,
                     has_worked: false,
                     aside: None,
+                    is_helper: false,
                     partial: None,
                 },
                 helpers: agent::Helpers::default(),

@@ -18,7 +18,7 @@ use super::session::{Call, Entry};
 use super::tools::agent::{Task, short};
 use super::tools::{self, Cancel, Job, Known, Output, Place, TICK, ToolError, Tools};
 use super::turn::{self, Turns};
-use crate::model::{Tokens, ToolId, ToolPatch, ToolStatus};
+use crate::model::{AgentEvent, Role, Tokens, ToolContent, ToolId, ToolPatch, ToolStatus};
 
 const INSTRUCTIONS: &str = include_str!("agent.md");
 
@@ -258,6 +258,13 @@ fn why(failure: Failure) -> ToolError {
     }
 }
 
+fn with_status(status: ToolStatus) -> ToolPatch {
+    ToolPatch {
+        status: Some(status),
+        ..ToolPatch::default()
+    }
+}
+
 /// One at work, in a thread of its own.
 struct Helper {
     client: Client,
@@ -285,17 +292,16 @@ impl Helper {
         let result = match Slot::wait(working, at_once, &self.cancel) {
             None => Err(ToolError(STOPPED.into())),
             Some(_slot) => {
-                let running = ToolPatch {
-                    status: Some(ToolStatus::Running),
-                    ..ToolPatch::default()
-                };
-                self.client.tool_event(id, running);
+                self.client.tool_event(id, with_status(ToolStatus::Running));
                 self.search(id, task)
             }
         };
         let (failed, mut text) = match result {
             Ok(text) => (false, text),
-            Err(ToolError(text)) => (true, text),
+            Err(ToolError(text)) => {
+                self.client.apart_event(AgentEvent::Warning(text.clone()));
+                (true, text)
+            }
         };
         tools::limit(&mut text, most);
         // The user sees it now, also if the model waits for others.
@@ -319,6 +325,7 @@ impl Helper {
         }
         let mut context = Context::new(system, self.tools.declared());
         context.add(&Entry::Prompt(task.into()), true);
+        self.client.tell(Role::User, task.into());
         let mut last = VecDeque::new();
         for step in 1..=MAX_STEPS {
             if self.until.is_some_and(|until| Instant::now() >= until) {
@@ -331,6 +338,8 @@ impl Helper {
             if context.size() > room.limit() {
                 let keep = context.clear_some(room).unwrap_or(0);
                 context.add(&Entry::Cleared { keep }, true);
+                let text = "it has forgotten old results, to make room";
+                self.client.apart_event(AgentEvent::Warning(text.into()));
                 if context.size() > room.limit() {
                     return Err(no_answer("its context is full. Give it a smaller task"));
                 }
@@ -357,6 +366,12 @@ impl Helper {
                 };
                 let (name, arguments) = turn::as_kept(raw, &known);
                 let id = context.call_id(&raw.id);
+                let mut shown = turn::announced(&name, &arguments, &known, &self.place);
+                if let (Some(title), Ok(_)) = (&mut shown.title, &known) {
+                    // To find a file and to read it look the same without it.
+                    *title = format!("{name} {title}");
+                }
+                self.shown(&id, shown);
                 calls.push((
                     Call {
                         id,
@@ -369,11 +384,24 @@ impl Helper {
             let list = calls.iter().map(|(call, _)| call.clone()).collect();
             context.add(&turn::entry(&reply, list, model), model.thoughts);
             for (call, known) in calls {
+                self.shown(&call.id, with_status(ToolStatus::Running));
                 let (failed, mut text) = match self.look(id, known) {
                     Ok(Output { text, .. }) => (false, text),
                     Err(ToolError(text)) => (true, text),
                 };
                 tools::limit(&mut text, room.result());
+                let status = match failed {
+                    true => ToolStatus::Failed,
+                    false => ToolStatus::Completed,
+                };
+                let content = Some(vec![ToolContent::Text(text.clone())]);
+                self.shown(
+                    &call.id,
+                    ToolPatch {
+                        content,
+                        ..with_status(status)
+                    },
+                );
                 turn::watch(&mut last, &call, &mut text);
                 let id = call.id;
                 context.add(&Entry::Result { id, text, failed }, true);
@@ -383,6 +411,15 @@ impl Helper {
             }
         }
         Err(no_answer("it did not come to an end"))
+    }
+
+    /// A call, for the user who watches.
+    fn shown(&self, call: &str, patch: ToolPatch) {
+        self.client.apart_event(AgentEvent::Tool {
+            session: self.client.id.clone(),
+            id: ToolId(call.into()),
+            patch,
+        });
     }
 
     /// Do what needs no question.

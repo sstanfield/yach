@@ -268,7 +268,8 @@ In the order of what they give for the work, by my judgement:
 - They belong to the turn. When it ends in any other way they are stopped, and the model is told.
   After a crash too.
 - Only its last text comes back, and only that is in the file of the session. The user sees each
-  call as the output of the tool while it works. Its tokens count for the turn.
+  call as the output of the tool while it works, and can watch all of it (design, section 6). That
+  is not saved. Its tokens count for the turn.
 - What it has read does not count as read for `edit` and `write`: the model has not seen it (H7).
 - It ends after 40 steps, when it repeats itself, when its context is full and the old results are
   gone already, on cancel, and with the time of the turn. A helper that fails is a failed call, and
@@ -699,14 +700,10 @@ one that hangs, floods or dies. *Done on 2026-12-23*, see section 9.
 **Step 7. Layer 2, second half:** background commands, `ask`, images, `agent`. Each on
 its own, when missed in daily use. *Done on 2026-12-23*, see section 9. The owner wanted all four.
 
-**Step 8. Helpers that do more.** *Planned.* The owner wants to spread work over several models and
-ACP agents. Helpers at the same time and with other models are done, in step 7. Open:
+**Step 8. Helpers that do more.** *Planned.* Helpers at the same time and with other models are done, in
+step 7. An ACP agent as a helper was in this plan and is out: it has tools of its own, so "can only
+read" cannot be promised, and nothing needs it. Open:
 
-- **An ACP agent as a helper**, for example `agent: goose` in the place of `model`. `helpers` in the
-  configuration has room for it. The hard part is not to start it: it has tools of its own, so
-  "can only read" cannot be promised, and it asks for permissions. Its questions have to reach the
-  user with the name of who asks, and in `auto` nobody answers. `harness` and `acp` do not know each
-  other, so what joins them belongs above both.
 - **Helpers that change files.** Two at once in one directory get in each other's way. Each one needs
   a git worktree, or only one may write.
 
@@ -714,7 +711,7 @@ ACP agents. Helpers at the same time and with other models are done, in step 7. 
 
 | ID | Requirement | Check |
 |---|---|---|
-| H1 | No change in `ui` or `model` up to step 6. Two were made, for any agent: a question goes when its tool has ended, and an option of the category `sandbox` is in the status line. Step 7 adds the question of `ask`, also for any agent. | `git diff` over the milestones |
+| H1 | No change in `ui` or `model` up to step 6. Two were made, for any agent: a question goes when its tool has ended, and an option of the category `sandbox` is in the status line. Step 7 adds the question of `ask`, and the event for the conversation of a helper, also for any agent. | `git diff` over the milestones |
 | H2 | Every call in the history has exactly one result, whatever happens. | random test: cancel, crash, refusal and bad calls at every step |
 | H3 | Cancel ends the turn within 1 s, and no process of a command is left. Those in the background end with the session, in the same way. | test with a command that ignores `SIGTERM`, for both |
 | H4 | A tool that needs permission does nothing before the answer. Not by a repair, a link, `..`, or a second call in the same step. | tests for each |

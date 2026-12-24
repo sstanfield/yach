@@ -47,8 +47,6 @@ enum Part {
 enum Anchor {
     /// Show the end.
     End,
-    /// The last rows of this block, also when it grows.
-    Newest(usize),
     /// This block, and the part of it. A body row is given by where it starts, that
     /// is the same place after wrapping again.
     At(usize, Place),
@@ -532,7 +530,6 @@ impl Transcript {
     fn top(&mut self, state: &State) -> (usize, usize) {
         match self.anchor {
             Anchor::End => self.top_at_end(state),
-            Anchor::Newest(block) => self.above(state, (block + 1, 0), self.height),
             Anchor::At(block, place) => (block, self.row_of(state, block, place)),
         }
     }
@@ -623,23 +620,6 @@ impl Transcript {
         }
     }
 
-    /// Show all of a block and scroll to its end: that is the news of one that still runs.
-    /// False if nothing changes.
-    pub fn show_newest(&mut self, state: &State, block: usize) -> bool {
-        let was_folded = self.is_folded(state, block);
-        let before = self.top(state);
-        self.unfold(state, block);
-        let end = self.above(state, (block + 1, 0), self.height);
-        if self.shows_end(state, end) {
-            // Go on with it.
-            self.show_end();
-        } else {
-            self.anchor_at(state, end);
-            self.anchor = Anchor::Newest(block);
-        }
-        was_folded || self.top(state) != before
-    }
-
     /// The first row of a block on the screen.
     pub fn row_on_screen(&self, block: usize) -> Option<usize> {
         let is_it = |(b, part): &(usize, Part)| *b == block && *part != Part::Space;
@@ -650,13 +630,6 @@ impl Transcript {
     #[cfg(test)]
     pub fn is_at_end(&self) -> bool {
         self.end_seen
-    }
-
-    /// Show all of a block.
-    pub fn unfold(&mut self, state: &State, block: usize) {
-        if self.is_folded(state, block) {
-            self.toggle(state, block);
-        }
     }
 
     /// Fold or unfold a block. Its first line stays where it is.
@@ -991,12 +964,11 @@ impl Transcript {
 
     /// Keep the text where it is while the user selects.
     pub fn set_hold(&mut self, state: &State, hold: bool) {
-        if hold && !matches!(self.anchor, Anchor::At(..)) {
-            let is_end = self.anchor == Anchor::End;
+        if hold && self.anchor == Anchor::End {
             let top = self.top(state);
             if top.0 < state.blocks.len() {
                 self.anchor_at(state, top);
-                self.end_seen = is_end;
+                self.end_seen = true;
             }
         }
         self.hold = hold;

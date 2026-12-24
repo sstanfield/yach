@@ -282,8 +282,8 @@ enum List {
     Options(Vec<SessionOption>),
     Choices(SessionOption),
     Status(Vec<Field>),
-    /// Blocks of the transcript.
-    Blocks(Vec<usize>),
+    /// Blocks of tools to watch, `None` is the session.
+    Views(Vec<Option<usize>>),
     /// The text for the editor, for those that have one.
     Help(Vec<Option<String>>),
     /// Whether to overwrite this file.
@@ -485,7 +485,8 @@ impl App {
                 }
             }
             Action::Picked(index) => self.picked(index, now)?,
-            Action::List(blocks) => self.show_blocks(blocks, now),
+            Action::Agents => self.show_agents(now),
+            Action::Tasks => self.show_tasks(now),
             Action::Choose(category) => self.option(category, None, now),
             Action::Restart => self.restart(now),
             Action::Copy(text) => self.copy(text, now)?,
@@ -515,6 +516,8 @@ impl App {
     }
 
     fn prompt(&mut self, text: String, now: Instant) {
+        // It goes to the main agent, so that is what the user sees then.
+        self.ui.show_main(&self.state);
         self.state.queue.push_back(text.into());
         if matches!(self.state.phase, Phase::Closed(_)) {
             self.restart(now);
@@ -552,6 +555,7 @@ impl App {
                 });
                 self.show("Settings", items.collect(), 0, List::Options(options));
             }
+            Own::Agents => self.show_agents(now),
             Own::Status => {
                 let fields = Ui::fields(&self.state);
                 let items = fields.iter().map(|(_, name, value)| item(name, value));
@@ -688,35 +692,77 @@ impl App {
         );
     }
 
-    /// Tasks and the agents that do them, with what each one does now.
-    fn show_blocks(&mut self, blocks: Vec<usize>, now: Instant) {
-        let one = |at: &usize| {
-            let block = self.state.blocks.get(*at)?;
-            let Kind::Tool(tool) = &block.kind else {
-                return None;
-            };
-            let mut detail = match tool.state {
-                ToolState::Pending => "waits".to_string(),
-                _ => "runs".to_string(),
-            };
-            if let Some(started) = tool.started {
-                let time = now.saturating_duration_since(started);
-                detail.push_str(&format!(" since {}", duration(time, false)));
+    /// The session and all that works for it, to watch one of them.
+    fn show_agents(&mut self, now: Instant) {
+        let helpers = self.state.all_helpers().rev();
+        let (mut active, mut ended) = (Vec::new(), Vec::new());
+        for (block, tool) in helpers {
+            match tool.ended {
+                None => active.insert(0, block),
+                Some(_) => ended.push(block),
             }
+        }
+        if active.is_empty() && ended.is_empty() {
+            self.ui
+                .say("no other agents have worked in this session", now);
+            return;
+        }
+        active.extend(ended);
+        self.show_views("Agents: choose one to watch", active, now);
+    }
+
+    /// What runs and what waits.
+    fn show_tasks(&mut self, now: Instant) {
+        let blocks = self.state.active_tools().map(|(block, _)| block).collect();
+        self.show_views("Tasks: choose one to watch", blocks, now);
+    }
+
+    fn show_views(&mut self, title: &str, blocks: Vec<usize>, now: Instant) {
+        let watching = self.ui.watching();
+        let time = |start: Option<Instant>, end: Option<Instant>| {
+            let time = start.map(|t| end.unwrap_or(now).saturating_duration_since(t));
+            time.map_or(String::new(), |t| format!(" {}", duration(t, false)))
+        };
+        let detail = |detail: String, view: Option<usize>| match watching == view {
+            true => format!("you are here, {detail}"),
+            false => detail,
+        };
+        let turn = self.state.turn.as_ref();
+        let main = turn.map_or("idle".into(), |t| {
+            format!("works{}", time(Some(t.started), None))
+        });
+        let mut views = vec![None];
+        let mut items = vec![item("main", &detail(main, None))];
+        for at in blocks {
+            let Some(block) = self.state.blocks.get(at) else {
+                continue;
+            };
+            let Kind::Tool(tool) = &block.kind else {
+                continue;
+            };
+            let state = match tool.state {
+                ToolState::Pending => "waits",
+                ToolState::Running => "works",
+                ToolState::Completed => "done",
+                ToolState::Failed => "failed",
+                ToolState::Interrupted => "stopped",
+            };
+            let mut text = format!("{state}{}", time(tool.started, tool.ended));
             let last = block.text().trim_end().lines().next_back();
-            if let Some(last) = last {
-                detail.push_str(&format!(": {last}"));
+            if let Some(last) = last.filter(|_| tool.ended.is_none()) {
+                text.push_str(&format!(": {last}"));
             }
             // What it does now is the news, so it has to fit too.
-            let mut title = SafeText::one_line(&tool.title).as_str().to_string();
-            if let Some((end, _)) = title.char_indices().nth(LISTED_TITLE) {
-                title.truncate(end);
-                title.push_str("...");
+            let mut name = SafeText::one_line(&tool.title).as_str().to_string();
+            if let Some((end, _)) = name.char_indices().nth(LISTED_TITLE) {
+                name.truncate(end);
+                name.push_str("...");
             }
-            Some((*at, item(&title, &detail)))
-        };
-        let (blocks, items) = blocks.iter().filter_map(one).unzip();
-        self.show("Tasks", items, 0, List::Blocks(blocks));
+            items.push(item(&name, &detail(text, Some(at))));
+            views.push(Some(at));
+        }
+        let chosen = views.iter().position(|view| *view == watching);
+        self.show(title, items, chosen.unwrap_or(0), List::Views(views));
     }
 
     fn waits_for_sessions(&self) -> bool {
@@ -767,14 +813,15 @@ impl App {
             }
             Some(List::Status(fields)) => {
                 let field = fields.get(index);
-                let action = field.and_then(|field| self.ui.use_field(*field, &self.state, now));
+                let action = field.and_then(|field| self.ui.use_field(*field, &self.state));
                 if let Some(action) = action {
                     self.act(action, now)?;
                 }
             }
-            Some(List::Blocks(blocks)) => {
-                if let Some(block) = blocks.get(index) {
-                    self.ui.open_block(&self.state, *block, now);
+            Some(List::Views(views)) => {
+                if let Some(view) = views.into_iter().nth(index) {
+                    let is_there = view.is_none_or(|block| self.state.watch(block));
+                    self.ui.watch(&self.state, view.filter(|_| is_there));
                 }
             }
             Some(List::Help(texts)) => self.type_in = texts.into_iter().nth(index).flatten(),

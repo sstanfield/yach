@@ -906,19 +906,7 @@ impl Turns {
         arguments: &str,
         known: &Result<Known, ToolError>,
     ) -> ToolPatch {
-        let patch = match known {
-            Ok((tool, args)) => details(tool.spec().kind, &tool.view(args, &self.place)),
-            Err(_) => ToolPatch {
-                title: Some(name.into()),
-                kind: Some(ToolKind::Other),
-                input: Some(vec![("arguments".into(), arguments.into())]),
-                ..ToolPatch::default()
-            },
-        };
-        ToolPatch {
-            status: Some(ToolStatus::Pending),
-            ..patch
-        }
+        announced(name, arguments, known, &self.place)
     }
 
     /// Run the calls of an answer, one after another. Each one gets a result.
@@ -1166,6 +1154,28 @@ impl Turns {
             live: &live,
         };
         tool.run(&args, &intent, &job)
+    }
+}
+
+/// How a call is shown first.
+pub fn announced(
+    name: &str,
+    arguments: &str,
+    known: &Result<Known, ToolError>,
+    place: &Place,
+) -> ToolPatch {
+    let patch = match known {
+        Ok((tool, args)) => details(tool.spec().kind, &tool.view(args, place)),
+        Err(_) => ToolPatch {
+            title: Some(name.into()),
+            kind: Some(ToolKind::Other),
+            input: Some(vec![("arguments".into(), arguments.into())]),
+            ..ToolPatch::default()
+        },
+    };
+    ToolPatch {
+        status: Some(ToolStatus::Pending),
+        ..patch
     }
 }
 

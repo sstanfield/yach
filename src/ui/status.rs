@@ -40,6 +40,7 @@ pub fn draw(
     state: &State,
     now: Instant,
     message: Option<&str>,
+    viewing: Option<&str>,
     numbers: bool,
     width: usize,
     look: Look,
@@ -80,6 +81,11 @@ pub fn draw(
         line.text(&format!(" {}", duration(time, false)), style);
     }
     let separator = look.symbol(" │ ", " | ");
+    if let Some(what) = viewing {
+        // The rest of the line is about the session, whatever the user watches.
+        line.text(separator, Style::DIM);
+        line.text(&format!("viewing a {what}"), Style::color(Color::Cyan));
+    }
     for (index, (text, field)) in fields(state, message, numbers).iter().enumerate() {
         let text = SafeText::one_line(text);
         let wide = |text| text::clusters(text).map(|c| c.width).sum::<usize>();
@@ -108,9 +114,9 @@ fn fields(state: &State, message: Option<&str>, numbers: bool) -> Vec<(String, O
             fields.push((format!("{name} {count}"), field));
         }
     };
-    let helpers = state.helpers().count();
-    let field = (helpers > 0).then_some(Field::Agents);
-    count("agents", usize::from(state.turn.is_some()) + helpers, field);
+    let field = state.all_helpers().next().map(|_| Field::Agents);
+    let agents = usize::from(state.turn.is_some()) + state.helpers().count();
+    count("agents", agents, field);
     count("tasks", state.active_tools().count(), Some(Field::Tasks));
     count("queued", state.queue.len(), None);
     if let Some((done, all)) = state.plan() {
@@ -166,9 +172,10 @@ pub fn list(state: &State) -> Vec<(Field, &'static str, String)> {
         let value = state.option(category);
         list.extend(value.map(|value| (Field::Setting(category), name, value.into())));
     }
-    let helpers = state.helpers().count();
-    if helpers > 0 {
-        let text = format!("this one and {helpers} that it has started");
+    let all = state.all_helpers().count();
+    if all > 0 {
+        let working = state.helpers().count();
+        let text = format!("main, and {all} that it has started, {working} at work");
         list.push((Field::Agents, "Agents", text));
     }
     let tasks = state.active_tools().count();
@@ -210,7 +217,7 @@ mod tests {
         let mut state = State::new("/work/x".into());
         let now = Instant::now();
         let show = |state: &State, width| {
-            let (line, _) = draw(state, now, None, false, width, LOOK);
+            let (line, _) = draw(state, now, None, None, false, width, LOOK);
             // Without the styles.
             let mut parts = line.split('\x1b');
             let first = parts.next().unwrap_or_default().to_string();
@@ -249,11 +256,11 @@ mod tests {
         assert_eq!(show(&state, 40), "◐ working 0s │ agents 1 │ queued 1");
         assert_eq!(show(&state, 20), "◐ working 0s");
         assert_eq!(show(&state, 6), "◐ work");
-        let (long, _) = draw(&state, now, Some("a long message"), false, 24, LOOK);
+        let (long, _) = draw(&state, now, Some("a long message"), None, false, 24, LOOK);
         assert!(long.contains("a long m"), "{long}");
         assert!(!long.contains("agents"), "{long}");
         // Columns belong to what is there, with the numbers too.
-        let (_, places) = draw(&state, now, None, true, 60, LOOK);
+        let (_, places) = draw(&state, now, None, None, true, 60, LOOK);
         assert_eq!(places, [(37..54, Field::Context)]);
         // The agent has not said yet that it stopped.
         assert!(state.cancel(now).is_some());

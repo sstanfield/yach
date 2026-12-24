@@ -439,12 +439,42 @@ vi users, and Shift+Tab into `BackTab`. The flag is set after entering the
 alternate screen and removed before leaving it, because terminals keep it for
 each screen.
 
+### Watching an agent or a task
+
+A click on `agents` or `tasks`, or `/agents`, lists them with the main one first, what each one
+does now, and for agents also those that have ended. Choosing one shows it alone in the place of
+the transcript, choosing `main` goes back.
+
+```
+ SUBAGENT  Helper quick: find MAX_FILE            works 12s  Esc: back to main
+❯ Find where MAX_FILE is defined.
+▸ thought                                                                   +4
+▸ grep MAX_FILE in src                                                    ✓ +3
+── what you type goes to main ─────────────────────────────────────────────────
+>
+◐ working 41s │ viewing a subagent │ agents 2 │ tasks 1
+```
+
+- **It is always clear what this is**: a bar in reverse colors, the line above the prompt, and the
+  status line say so. Each of them is there without colors too. When the window is so small that
+  one row of transcript is left, the bar goes and the status line still says it.
+- Esc goes back and does not count as the first Esc that stops the agent. So does a click on the
+  bar. While a question waits Esc belongs to it, and the question has its usual place.
+- Folding, scrolling, browsing, selecting and `/find` work on what is shown. The main view keeps its
+  place meanwhile. `/copy` and `/save` are always about the main one.
+- A prompt goes to the main agent, and the view with it. Nobody can talk to a helper.
+- For an agent this is its own conversation: its task, thoughts, calls with results and answer. For
+  another tool, or an agent that reports nothing of it, it is the tool with its output.
+- In the model it is another `State`, fed by the event `Helper`, so the same code draws it. It is
+  not saved: after a session is loaded only the answers are there. The newest 50 are kept.
+
 ### Keys
 
 | Key | Action |
 |---|---|
 | Enter | Send. While the agent works it gets the prompt for its next step, see section 5. |
 | Enter, Enter | Nothing typed, and prompts wait: stop the agent and send them now |
+| Esc | When watching another agent or a task: back to the main one |
 | Esc, Esc | Stop the agent, as Ctrl-C does. With the keys of vi only in normal mode. |
 | Up, Down | Old prompts. One that yach still holds is taken out of the queue while it is in the editor. It goes back if the user moves on without a change. |
 | Ctrl-J, Alt+Enter, Shift+Enter | New line. Ctrl-J works in every terminal. |
@@ -487,6 +517,7 @@ with `i` or `n`, for insert and normal mode.
 | `/effort [name]` | Change how much the model thinks, if the agent has an option of ACP's category `thought_level` |
 | `/thinking [on\|off]` | Show thoughts or hide them; without a word the other way round |
 | `/options` | Change any setting the agent has |
+| `/agents` | Lists the agents of this session, to watch one |
 | `/status` | The status line as a list with whole values. Choosing one does what a click does. |
 | `/copy [code]` | Copy the last answer, or the last code block |
 | `/save [file]` | Write the whole transcript as Markdown, unfolded, with mode 0600. Asks before it overwrites a file. |
@@ -562,8 +593,9 @@ the state directory and its path is printed. Nothing is printed if nothing was s
 | Field | Meaning | A click |
 |---|---|---|
 | state | `starting`, `no session`, `idle`, `working`, `needs approval`, `cancelling` or `disconnected`, with time spent | |
-| agents | 1 if the main turn is running, plus the agents that work for it | shows what that one does, or lists them |
-| tasks | tool calls that are in progress or wait for their turn | shows what it does, or lists them |
+| agents | 1 if the main turn is running, plus the agents that work for it | lists all of this session, to watch one |
+| viewing | a subagent or a task, when the screen shows one and not the session | |
+| tasks | tool calls that are in progress or wait for their turn | lists them, to watch one |
 | queued | prompts that the agent has not read | |
 | plan | finished/total steps, when the agent sends a plan | goes to it |
 | ctx | how full the context is, from the agent's usage updates | shows or hides the numbers |
@@ -577,8 +609,8 @@ state is never dropped, and a message is cut off instead. `/status` has them all
 Fields that do nothing are dim. While a permission request waits only ctx can be
 clicked, so nothing comes between. An agent that works for
 another is a tool call of the kind `Agent`: the built-in one reports them, goose does not.
-One that waits for its turn is a task and not yet an agent. A click on either shows the newest
-lines of the task, and the screen goes on with them.
+One that waits for its turn is a task and not yet an agent. Both lists are
+about the session, whatever is on the screen.
 
 ### Permission requests
 
@@ -686,6 +718,7 @@ Rules for adding a dependency are in `AGENTS.md`.
 | M5 | With no optional feature at all, every action still works. | tmux test with a terminal that answers no queries |
 | M6 | With the kitty flag on, shortcuts work with Caps Lock and Num Lock on. | input test |
 | M7 | `/save` and the exit summary contain nothing that was sanitized away on screen. | unit test |
+| M8 | When the screen shows a subagent or a task, it says so and how to get back, at any size that shows a transcript. Prompts and questions still belong to the session. | tmux tests: running, ended, with a question, small windows |
 
 ### Agent connection
 
