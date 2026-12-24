@@ -194,6 +194,10 @@ impl Turns {
                 "\n\n[yach: your plan, as you wrote it last:]\n{plan}"
             ));
         }
+        let jobs = self.place.jobs.list_running();
+        if !jobs.is_empty() {
+            text.push_str(&format!("\n\n[yach: these run in the background:]\n{jobs}"));
+        }
         if self.told_to_plan {
             text.push_str(&format!("\n\n{PLAN}"));
         }

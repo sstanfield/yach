@@ -85,6 +85,7 @@ Directories start with `/` or `~/`. `sandbox` with a program of your own is in
 | `key_env` | The environment variable with the key. Only one of `key` and `key_env` can be there. | |
 | `context` | How many tokens fit | What the server's list says |
 | `efforts` | What `/effort` offers, see below | `[none, low, medium, high, xhigh]` |
+| `images` | `true` if the model can see images. Then `read` shows it PNG, JPEG, GIF and WebP files up to 4 MiB, and images from MCP servers. | `false` |
 | `thoughts` | `true` or `false`, whether the model gets its own thoughts back | `true` |
 | `request` | Fields that are added to every request. `null` removes one that yach sends. | Nothing |
 

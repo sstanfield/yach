@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
+use super::image::Image;
 use super::tools::TICK;
 use crate::clock::utc;
 use crate::model::{SessionId, SessionSummary};
@@ -60,6 +61,10 @@ pub enum Entry {
         text: String,
         failed: bool,
     },
+    /// Something to see, after the results of all calls.
+    Image(Image),
+    /// The server did not take the images since the last answer.
+    Unseen,
     /// Results before the last `keep` messages were left out from here on.
     Cleared { keep: usize },
     /// This took the place of everything before the last `keep` messages.
@@ -87,6 +92,9 @@ impl Entry {
                 json!({"type": "answer", "text": text, "thoughts": thoughts, "field": field,
                        "calls": calls, "model": model, "used": used})
             }
+            Self::Image(image) => json!({"type": "image", "text": image.name, "mime": image.mime,
+                                         "data": image.data}),
+            Self::Unseen => json!({"type": "unseen", "text": ""}),
             Self::Cleared { keep } => json!({"type": "cleared", "text": "", "keep": keep}),
             Self::Summary { text, keep } => {
                 json!({"type": "summary", "text": text, "keep": keep})
@@ -105,6 +113,12 @@ impl Entry {
         Some(match value.get("type")?.as_str()? {
             "prompt" => Self::Prompt(text),
             "note" => Self::Note(text),
+            "image" => Self::Image(Image {
+                name: text,
+                mime: of(value, "mime")?,
+                data: of(value, "data")?,
+            }),
+            "unseen" => Self::Unseen,
             "cleared" => Self::Cleared { keep: keep()? },
             "summary" => Self::Summary {
                 text,

@@ -1,7 +1,7 @@
 //! A session: it takes prompts, asks the model, runs what it calls, and goes on until the
 //! model has nothing more to call.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use super::compact::{self, Reason};
 use super::context::{self, Context, LOST};
+use super::image;
 use super::mcp;
 use super::model::Model;
 use super::model::chat::{self, Delta, Parser, RawCall, Reply};
@@ -22,7 +23,9 @@ use super::permission::{self, Decision, Mode, Rules};
 use super::places;
 use super::repair;
 use super::session::{self, Call, Entry, Journal};
-use super::tools::{self, Cancel, Intent, Job, Known, Output, Place, TICK, ToolError, Tools, plan};
+use super::tools::{
+    self, Cancel, Intent, Job, Known, Output, Place, TICK, ToolError, Tools, plan, shell,
+};
 use super::{Answered, Common, Prompt, Session};
 use crate::backend::Way;
 use crate::model::{
@@ -74,6 +77,9 @@ const QUESTION: &str = "[yach: the user is away and does not answer. If the work
                         ask nothing. If not, decide yourself, note what you assumed, and go on.]";
 
 const SHELL_AGAIN: &str = "[yach: the tool shell is there again.]";
+
+const JOBS_GONE: &str = "[yach: the program was started again. All jobs in the background have \
+                         ended with it.]";
 
 /// Why there is no answer.
 pub enum Failure {
@@ -135,6 +141,7 @@ pub enum Own<'a> {
     Project(&'a str),
     Compact(&'a str),
     Shell(&'a str),
+    Jobs(&'a str),
     Mcp,
 }
 
@@ -148,6 +155,7 @@ pub fn own_command(prompt: &str) -> Option<Own<'_>> {
         super::PROJECT => Some(Own::Project(rest)),
         super::COMPACT => Some(Own::Compact(rest)),
         super::SHELL => Some(Own::Shell(rest)),
+        super::JOBS => Some(Own::Jobs(rest)),
         super::MCP if rest.is_empty() => Some(Own::Mcp),
         _ => None,
     }
@@ -186,6 +194,13 @@ impl Turns {
             self.told_to_plan = is_plan;
             self.note(if is_plan { PLAN } else { PLAN_ENDS });
         }
+        self.tell_news();
+    }
+
+    /// What happened in the background. It follows the results of all calls.
+    fn tell_news(&mut self) {
+        let news = self.place.jobs.news();
+        self.pending.extend(news.into_iter().map(Entry::Note));
     }
 
     fn note(&mut self, text: &str) {
@@ -207,6 +222,8 @@ impl Turns {
         let everything = self.tools.everything();
         let mut tools = HashMap::new();
         let mut plans = HashMap::new();
+        // Of jobs: the calls, how many were started, and whether the model thinks they run.
+        let (mut jobs, mut started, mut runs) = (HashSet::new(), 0, false);
         let mut used = None;
         for entry in entries {
             if let (Entry::Prompt(text), true) = (&entry, self.context.is_empty()) {
@@ -220,7 +237,10 @@ impl Turns {
                 Entry::Note(text) if text == PLAN_ENDS => self.told_to_plan = false,
                 Entry::Note(text) if text == NO_SHELL => self.knows_shell = false,
                 Entry::Note(text) if text == SHELL_AGAIN => self.knows_shell = true,
+                Entry::Note(text) if text == JOBS_GONE => runs = false,
                 Entry::Note(_) => {}
+                // The result of the call has its name.
+                Entry::Image(_) | Entry::Unseen => {}
                 Entry::Cleared { .. } => {
                     used = Some(self.context.size());
                     let id = self.aside(compact::CLEARED);
@@ -253,18 +273,29 @@ impl Turns {
                         if let Some(plan) = plan_of(&known) {
                             plans.insert(call.id.clone(), plan);
                         }
+                        if is_background(&known) {
+                            jobs.insert(call.id.clone());
+                        }
                         self.tool_event(&id, self.announced(&call.name, &call.arguments, &known));
                         tools.insert(call.id, id);
                     }
                 }
                 Entry::Result { id, text, failed } => {
                     let plan = plans.remove(&id).filter(|_| !failed);
+                    if jobs.remove(&id) && !failed {
+                        started += 1;
+                        runs = true;
+                    }
                     if let Some(id) = tools.remove(&id) {
                         self.ended(&id, text, failed);
                     }
                     plan.into_iter().for_each(|plan| self.set_plan(plan));
                 }
             }
+        }
+        self.place.jobs.skip(started);
+        if runs {
+            self.pending.push(Entry::Note(JOBS_GONE.into()));
         }
         // What is turned off stays off. To turn it on is up to the user each time, as with
         // the mode.
@@ -349,7 +380,10 @@ impl Turns {
             let mut tokens = Tokens::default();
             self.take(before);
             let command = own_command(&text);
-            if !matches!(command, Some(Own::Project(_) | Own::Shell(_))) {
+            if !matches!(
+                command,
+                Some(Own::Project(_) | Own::Shell(_) | Own::Jobs(_))
+            ) {
                 self.wait_for_servers(&cancel);
             }
             let reason = if let Some(command) = command {
@@ -357,6 +391,7 @@ impl Turns {
                     Own::Project(rest) => (self.project(rest), StopReason::Done),
                     Own::Mcp => (self.about_servers(), StopReason::Done),
                     Own::Shell(what) => (self.shell(what), StopReason::Done),
+                    Own::Jobs(what) => (self.jobs(what), StopReason::Done),
                     Own::Compact(focus) => self.compact_now(focus, &cancel, &mut tokens),
                 };
                 self.text(Role::Agent, said);
@@ -519,10 +554,25 @@ impl Turns {
         if self.tools.has_shell {
             format!("{is} on: the model can run any command that you or the mode allow.")
         } else {
+            let jobs = match self.place.jobs.running() {
+                0 => "",
+                _ => " What runs in the background goes on, /jobs can stop it.",
+            };
             format!(
                 "{is} off: the model has only tools whose paths yach checks, and no commands of \
-                 its own."
+                 its own.{jobs}"
             )
+        }
+    }
+
+    /// The answer to `/jobs`.
+    fn jobs(&self, what: &str) -> String {
+        let jobs = &self.place.jobs;
+        let number = what.strip_prefix("stop ").map(|id| id.trim().parse());
+        match (what, number) {
+            ("", _) => jobs.to_string(),
+            (_, Some(Ok(id))) => jobs.stop(id).unwrap_or_else(|why| why),
+            _ => "Nothing was stopped: use /jobs or /jobs stop NUMBER.".into(),
         }
     }
 
@@ -817,6 +867,14 @@ impl Turns {
                 }
                 self.ask(model, &self.context.request(model), cancel)
             }
+            Err(Failure::Final(why)) if self.context.has_new_images() => {
+                // It would refuse them in every request from now on.
+                self.send(AgentEvent::Warning(format!(
+                    "{why}. That may be because of the image, trying without it"
+                )));
+                self.record(&Entry::Unseen, true);
+                self.ask(model, &self.context.request(model), cancel)
+            }
             other => other,
         }
     }
@@ -1018,8 +1076,23 @@ impl Turns {
         self.record(&entry(reply, list, model), model.thoughts);
         for (call, id, known) in calls {
             let plan = plan_of(&known);
+            self.place.sees = model.images.then(|| {
+                let waiting = self.pending.iter().map(|entry| match entry {
+                    Entry::Image(image) => image.url().len(),
+                    _ => 0,
+                });
+                let used = self.context.image_bytes() + waiting.sum::<usize>();
+                image::MAX_ALL.saturating_sub(used)
+            });
             let (failed, mut text) = match self.call(&id, known, cancel) {
-                Ok(Output { text, is_stopped }) => (is_stopped, text),
+                Ok(Output {
+                    text,
+                    is_stopped,
+                    images,
+                }) => {
+                    self.pending.extend(images.into_iter().map(Entry::Image));
+                    (is_stopped, text)
+                }
                 Err(ToolError(text)) => (true, text),
             };
             tools::limit(&mut text, compact::room(model).result());
@@ -1040,6 +1113,7 @@ impl Turns {
             let id = call.id;
             self.record(&Entry::Result { id, text, failed }, true);
         }
+        self.tell_news();
         self.flush();
     }
 
@@ -1138,6 +1212,11 @@ impl Turns {
 fn plan_of(known: &Result<Known, ToolError>) -> Option<Vec<PlanEntry>> {
     let (tool, args) = known.as_ref().ok()?;
     (tool.spec().name == plan::NAME).then(|| plan::entries(args))
+}
+
+fn is_background(known: &Result<Known, ToolError>) -> bool {
+    let known = known.as_ref();
+    known.is_ok_and(|(tool, args)| tool.spec().name == "shell" && shell::is_background(args))
 }
 
 /// What a session keeps of an answer.

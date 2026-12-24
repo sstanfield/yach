@@ -482,6 +482,7 @@ fn finish(
     Ok(Output {
         text: text.trim_end_matches('\n').into(),
         is_stopped: end.why.is_some(),
+        images: Vec::new(),
     })
 }
 

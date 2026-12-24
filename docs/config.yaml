@@ -33,6 +33,7 @@ models:
     key_env: EXAMPLE_KEY  # the variable with the key
     context: 262144       # tokens
     efforts: [low, high]
+    images: false         # true if it can see images
     thoughts: true        # send its thoughts back to it
     request:              # added to every request
       temperature: 0.7

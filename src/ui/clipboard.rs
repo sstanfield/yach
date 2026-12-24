@@ -2,6 +2,7 @@
 //! ssh, and with a program when the session is local. Terminals do not say whether
 //! they took it.
 
+use crate::base64;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -30,8 +31,8 @@ impl Copy {
 
     fn with(text: &str, program: Option<&'static [&'static str]>) -> Self {
         let count = text.chars().count();
-        let sequence =
-            (text.len() <= MAX_OSC52).then(|| format!("\x1b]52;c;{}\x07", base64(text.as_bytes())));
+        let sequence = (text.len() <= MAX_OSC52)
+            .then(|| format!("\x1b]52;c;{}\x07", base64::encode(text.as_bytes())));
         let message = match (&sequence, program) {
             (None, None) => format!("too long for the terminal's clipboard: {count} characters"),
             (None, Some([name, ..])) => format!("copied {count} characters with {name}"),
@@ -84,42 +85,9 @@ fn program(is_set: &dyn Fn(&str) -> bool) -> Option<&'static [&'static str]> {
     }
 }
 
-fn base64(data: &[u8]) -> String {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let byte = |i| u32::from(chunk.get(i).copied().unwrap_or(0));
-        let bits = byte(0) << 16 | byte(1) << 8 | byte(2);
-        for i in 0..4 {
-            let digit = DIGITS.get((bits >> (18 - 6 * i) & 63) as usize);
-            // Two digits for one byte, three for two.
-            let digit = digit.filter(|_| i <= chunk.len());
-            out.push(digit.map_or('=', |d| char::from(*d)));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn base64_digits() {
-        // From RFC 4648.
-        for (text, expected) in [
-            ("", ""),
-            ("f", "Zg=="),
-            ("fo", "Zm8="),
-            ("foo", "Zm9v"),
-            ("foob", "Zm9vYg=="),
-            ("fooba", "Zm9vYmE="),
-            ("foobar", "Zm9vYmFy"),
-        ] {
-            assert_eq!(base64(text.as_bytes()), expected);
-        }
-        assert_eq!(base64(&[0xfb, 0xff]), "+/8=");
-    }
 
     #[test]
     fn ways_to_copy() {

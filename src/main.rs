@@ -129,6 +129,7 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
             None => EFFORTS.map(config::effort).into(),
         };
         made.thoughts = model.thoughts;
+        made.images = model.images;
         // The first one is used.
         if is_used {
             let id = first.strip_prefix(&format!("{name}/"));

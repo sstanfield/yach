@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 /// line here.
 const MODULES: &[(&str, &[&str])] = &[
     ("app", &["*"]),
-    ("backend", &["clock", "model", "process", "rpc"]),
+    ("backend", &["base64", "clock", "model", "process", "rpc"]),
+    ("base64", &[]),
     ("cli", &[]),
     ("clock", &[]),
     ("config", &[]),
@@ -23,7 +24,7 @@ const MODULES: &[(&str, &[&str])] = &[
     ("process", &["sys"]),
     ("rpc", &["sys"]),
     ("sys", &[]),
-    ("ui", &["model"]),
+    ("ui", &["base64", "model"]),
 ];
 
 /// The dependencies and the modules that may use them.

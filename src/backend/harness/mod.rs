@@ -9,6 +9,7 @@
 
 mod compact;
 mod context;
+mod image;
 pub mod mcp;
 pub mod model;
 mod models;
@@ -41,7 +42,7 @@ use self::permission::Rules;
 use self::sandbox::Sandbox;
 use self::session::{Entry, Journal, Loaded};
 pub use self::tools::Entry as ToolEntry;
-use self::tools::{Cancel, Place, Seen, TICK, Tools};
+use self::tools::{Cancel, Jobs, Place, Seen, TICK, Tools};
 use self::turn::Turns;
 use super::{Backend, BackendError, EventSink, Tap};
 use crate::model::{
@@ -507,6 +508,8 @@ impl HarnessBackend {
                     sandbox: Arc::clone(&common.sandbox),
                     sandboxed: chosen.sandbox,
                     seen: Seen::default(),
+                    jobs: Jobs::default(),
+                    sees: None,
                 },
                 context: Context::new(system, tools.declared()),
                 journal,
@@ -554,6 +557,11 @@ impl HarnessBackend {
                         hint: Some("[on|off]".into()),
                     },
                     AgentCommand {
+                        name: JOBS.into(),
+                        description: "list or stop commands in the background".into(),
+                        hint: Some("[stop NUMBER]".into()),
+                    },
+                    AgentCommand {
                         name: MCP.into(),
                         description: "the MCP servers and their tools".into(),
                         hint: None,
@@ -594,6 +602,7 @@ const PROJECT: &str = "project";
 const COMPACT: &str = "compact";
 const SHELL: &str = "shell";
 const MCP: &str = "mcp";
+const JOBS: &str = "jobs";
 
 /// The other projects and what may be read: from the configuration, and what yach knows.
 fn open_directories(

@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod backend;
+pub mod base64;
 pub mod cli;
 pub mod clock;
 pub mod config;

@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 
 use super::shell::kept;
 use super::{Intent, Job, Need, Output, Place, Spec, Tool, ToolError, fields};
+use crate::backend::harness::image::Image;
 use crate::backend::harness::mcp::{Described, Entry, Failure, Servers};
+use crate::base64;
 use crate::model::ToolKind;
 
 /// The longest name that servers of models take.
@@ -156,15 +158,20 @@ impl Tool for Remote {
         let server = &self.entry.name;
         match result {
             Ok(result) => {
-                let text = kept(&text_of(&result), job.place);
+                let (text, images) = text_of(&result, job.place.sees);
+                let text = kept(&text, job.place);
                 match result.get("isError").and_then(Value::as_bool) {
                     Some(true) => Err(ToolError(text)),
-                    _ => Ok(Output::text(text)),
+                    _ => Ok(Output {
+                        images,
+                        ..Output::text(text)
+                    }),
                 }
             }
             Err(Failure::Cancelled) => Ok(Output {
                 text: "[the user stopped it. It may have done a part of its work.]".into(),
                 is_stopped: true,
+                images: Vec::new(),
             }),
             Err(Failure::Refused(_, why)) => {
                 let text = format!("The MCP server {server} refuses this: {why}");
@@ -181,16 +188,34 @@ impl Tool for Remote {
     }
 }
 
-/// What a result has for a model that reads text.
-fn text_of(result: &Value) -> String {
+/// What a result has for the model, and the images that it can see.
+fn text_of(result: &Value, mut sees: Option<usize>) -> (String, Vec<Image>) {
     let parts = result.get("content").and_then(Value::as_array);
-    let texts: Vec<String> = parts.into_iter().flatten().map(part).collect();
-    match result.get("structuredContent") {
+    let mut images: Vec<Image> = Vec::new();
+    let mut one = |value: &Value| {
+        if value.get("type").and_then(Value::as_str) != Some("image") {
+            return part(value);
+        }
+        let data = value.get("data").and_then(Value::as_str);
+        let bytes = data.and_then(base64::decode).unwrap_or_default();
+        match Image::new("from the tool".into(), &bytes, sees) {
+            Ok(image) => {
+                sees = sees.map(|room| room - image.data.len());
+                let about = image.about();
+                images.push(image);
+                about
+            }
+            Err(why) => format!("[An image was left out: {}.]", why.text()),
+        }
+    };
+    let texts: Vec<String> = parts.into_iter().flatten().map(&mut one).collect();
+    let text = match result.get("structuredContent") {
         // It should be in the text too, but some leave that out.
         Some(data) if texts.is_empty() => data.to_string(),
         _ if texts.is_empty() => "[no output]".into(),
         _ => texts.join("\n"),
-    }
+    };
+    (text, images)
 }
 
 fn part(part: &Value) -> String {
@@ -205,7 +230,6 @@ fn part(part: &Value) -> String {
     };
     match text(part, "type").as_str() {
         "text" => text(part, "text"),
-        "image" => left_out("An image", part, "data"),
         "audio" => left_out("A sound", part, "data"),
         "resource_link" => {
             let (name, about) = (text(part, "name"), text(part, "description"));
@@ -274,7 +298,7 @@ mod tests {
             (json!({}), "[no output]"),
             (
                 json!({"content": [{"type": "image", "mimeType": "image/png", "data": "AAAAAAAA"}]}),
-                "[An image was left out: image/png, 6 bytes. Only text can be used here.]",
+                "[An image was left out: it is no PNG, JPEG, GIF or WebP.]",
             ),
             (
                 json!({"content": [{"type": "resource", "resource": {"uri": "u", "text": "t"}}]}),
@@ -289,7 +313,14 @@ mod tests {
                 "[A part of the unknown type \"\" was left out.]\n[A part of the unknown type \"\" was left out.]",
             ),
         ] {
-            assert_eq!(text_of(&result), expected);
+            assert_eq!(text_of(&result, Some(100)), (expected.into(), Vec::new()));
         }
+        let data = base64::encode(b"\x89PNG\r\n\x1a\n1234");
+        let image = json!({"type": "image", "mimeType": "text/html", "data": data});
+        let result = json!({"content": [image, {"type": "text", "text": "a"}, image]});
+        let (text, images) = text_of(&result, Some(30));
+        assert_eq!((images.len(), images[0].mime.as_str()), (1, "image/png"));
+        assert!(text.contains("It follows.]\na\n[An image was left out: there are too many"));
+        assert!(text_of(&result, None).1.is_empty());
     }
 }

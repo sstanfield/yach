@@ -197,9 +197,9 @@ In the order of what they give for the work, by my judgement:
 | 3 | Skills | A list in the prompt and `read`: no tool needed. Shared with other agents. | small |
 | 4 | Commands from the configuration as tools | A tool without Rust and without a server | small |
 | 5 | MCP client over stdio | All other tools of the world. `rpc.rs` and `process.rs` are used again. | medium |
-| 6 | Background commands: `shell` with `background`, and `job` to read, wait and stop | Servers, watchers, long builds | medium |
+| 6 | Background commands: `shell` with `background`, and `job` to read, wait and stop | Servers, watchers, long builds. Rules below. | medium |
 | 7 | `ask` | A question with choices. Needs a new event and a new dialog: **the first change in `ui`**. | medium |
-| 8 | Images in `read` | Screenshots, for models that can see. Base64 by hand is short. | small |
+| 8 | Images in `read` | Screenshots, for models that can see. Base64 by hand is short. Rules below. | small |
 | 9 | `agent` | A subagent with an empty context, for searches. Read-only at first. The local server may do one request at a time, so it saves context and not time. | medium |
 
 **Rules for `grep` and `find`**, since they walk through directories and start other programs:
@@ -223,6 +223,33 @@ In the order of what they give for the work, by my judgement:
   not limit reading.
 - A test with a link that leads out, a `.env`, and patterns and names that start with `-`, for
   each of the programs that can be used.
+
+**Rules for background commands:**
+
+- A question as for any command, and "in the background" is in its title. `job` needs none: it only
+  reaches what the user has allowed.
+- They belong to the session. Cancel ends the turn and not them, and all are gone with everything
+  they started when the session ends, or yach. At most 8 at once.
+- **A command that ends within 0.4 s says so at once.** Otherwise a typing error looks like a server
+  that runs.
+- `job` gives only what is new, with the limits of `shell`. When one ends the model gets a note with
+  the next request, once. Nothing starts a turn by itself.
+- `/jobs` lists them for the user, `/jobs stop NUMBER` stops one. With `/shell off` the tool `job`
+  goes too, and what runs goes on.
+- After `--resume` the model is told that they are gone, and numbers are not used again.
+- One keeps the sandbox that it was started with, also after `/sandbox`.
+
+**Rules for images:**
+
+- Only with `images: true` for the model. Nothing in the API says whether a model can see.
+- The kind comes from the first bytes, not from the name. PNG, JPEG, GIF and WebP up to 4 MiB, all
+  of them together 20 MiB in a request.
+- A result can only be text in this API. So the image is in a message of the user after the results
+  of all calls, with its path. The file of the session has it too (H11).
+- It counts as 1,600 tokens, whatever its size. When room is made they go with the old results.
+- **A server that refuses one would refuse every request after it.** If a request with a new image
+  fails, the image is taken out for good, the user gets a warning, and the request is sent again.
+- A model without `images` gets a text in their place, also after `/model`.
 
 ### Layer 3: probably not
 
@@ -637,7 +664,7 @@ its own, when missed in daily use.
 |---|---|---|
 | H1 | No change in `ui` or `model` up to step 6. Two were made, for any agent: a question goes when its tool has ended, and an option of the category `sandbox` is in the status line. | `git diff` over the milestones |
 | H2 | Every call in the history has exactly one result, whatever happens. | random test: cancel, crash, refusal and bad calls at every step |
-| H3 | Cancel ends the turn within 1 s, and no process of a command is left. | test with a command that ignores `SIGTERM` |
+| H3 | Cancel ends the turn within 1 s, and no process of a command is left. Those in the background end with the session, in the same way. | test with a command that ignores `SIGTERM`, for both |
 | H4 | A tool that needs permission does nothing before the answer. Not by a repair, a link, `..`, or a second call in the same step. | tests for each |
 | H5 | With a sandbox set, no command runs outside of it, also when it is missing or fails. Every example in `SANDBOX.md` does what it says. | test with a prefix that records, one that fails, and one that is missing; the script on macOS and Linux |
 | H6 | `edit` changes nothing but the places it names: line ends, BOM, mode and the last newline stay. | random test against a simple reference |

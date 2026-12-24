@@ -177,7 +177,7 @@ fn both_protocols() {
             .iter()
             .position(|name| name.starts_with("mcp__"))
             .unwrap();
-        assert_eq!(names[first - 1], "shell");
+        assert_eq!(names[first - 1], "job", "after the built-in ones");
         assert_eq!(names[first..].len(), 13);
         assert!(names[first..].is_sorted());
 

@@ -1,6 +1,7 @@
 //! What the model can do. A tool says what it would do, and the loop decides whether it
 //! may: a tool never asks.
 
+pub mod background;
 mod command;
 mod edit;
 pub mod files;
@@ -9,7 +10,7 @@ pub mod mcp;
 pub mod plan;
 mod read;
 mod search;
-mod shell;
+pub mod shell;
 mod write;
 
 use std::path::{Path, PathBuf};
@@ -19,9 +20,11 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+pub use self::background::Jobs;
 pub use self::command::Entry;
 pub use self::files::Seen;
 pub use self::shell::environment;
+use super::image::Image;
 use super::repair;
 use super::sandbox::{Sandbox, State};
 use crate::model::{Diff, Location, ToolKind};
@@ -72,6 +75,11 @@ pub struct Place {
     /// What the user has chosen of it, for the next command.
     pub sandboxed: State,
     pub seen: Seen,
+    /// Commands in the background.
+    pub jobs: Jobs,
+    /// How much base64 of images a request still has room for. `None` if the model does not
+    /// see any.
+    pub sees: Option<usize>,
 }
 
 impl Place {
@@ -88,6 +96,8 @@ impl Place {
             sandbox: Arc::clone(&self.sandbox),
             sandboxed: self.sandboxed,
             seen: Seen::default(),
+            jobs: Jobs::default(),
+            sees: None,
         }
     }
 
@@ -170,6 +180,8 @@ pub struct Output {
     pub text: String,
     /// It was stopped, by a limit or by the user.
     pub is_stopped: bool,
+    /// What the model gets to see besides the text.
+    pub images: Vec<Image>,
 }
 
 impl Output {
@@ -177,6 +189,7 @@ impl Output {
         Self {
             text,
             is_stopped: false,
+            images: Vec::new(),
         }
     }
 }
@@ -207,7 +220,8 @@ pub struct Tools {
     pub has_shell: bool,
 }
 
-const SHELL: &str = "shell";
+/// What goes with the shell.
+const SHELL: [&str; 2] = ["shell", background::NAME];
 
 impl Tools {
     /// The built-in ones, and commands from the configuration.
@@ -221,6 +235,7 @@ impl Tools {
                 Arc::new(search::Search::find()),
                 Arc::new(plan::Plan::new()),
                 Arc::new(shell::Shell::new()),
+                Arc::new(background::JobTool::new()),
             ],
             has_shell,
         };
@@ -248,7 +263,8 @@ impl Tools {
 
     /// Those that the model can use now.
     fn offered(&self) -> impl Iterator<Item = &Arc<dyn Tool>> {
-        let is_offered = |tool: &&Arc<dyn Tool>| self.has_shell || tool.spec().name != SHELL;
+        let is_offered =
+            |tool: &&Arc<dyn Tool>| self.has_shell || !SHELL.contains(&tool.spec().name.as_str());
         self.all.iter().filter(is_offered)
     }
 
@@ -347,6 +363,8 @@ pub mod tests {
                     sandbox: Arc::default(),
                     sandboxed: State::Off,
                     seen: Seen::default(),
+                    jobs: Jobs::default(),
+                    sees: None,
                 },
                 base,
             }

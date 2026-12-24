@@ -2223,3 +2223,175 @@ fn in_a_terminal() {
     t.prompt("more");
     t.wait("another one", |s| s.matches("end").count() == 2);
 }
+
+fn job(id: u64, action: &str) -> Say {
+    Say::call("job", &json!({"id": id, "action": action}).to_string())
+}
+
+fn background(command: &str) -> Say {
+    let args = json!({"command": command, "background": true});
+    Say::call("shell", &args.to_string())
+}
+
+/// A command in the background lives as long as the session: not shorter, when a turn is
+/// cancelled, and not longer. The model learns when one ends.
+#[test]
+fn commands_in_the_background() {
+    let project = Project::new();
+    let sessions = project.0.join("sessions");
+    let go = project.0.join("go").display().to_string();
+    let server = steps(vec![
+        vec![
+            background("echo $$ > one; echo ready; exec sleep 300"),
+            background(&format!(
+                "until [ -e {go} ]; do sleep 0.05; done; echo done; exit 2"
+            )),
+        ],
+        vec![job(1, "read"), job(2, "wait")],
+    ]);
+    let mut settings = server.settings();
+    settings.sessions = Some(sessions.clone());
+    let words = ["env", "MARK=in the box"].map(|word| Word::One(word.into()));
+    settings.sandbox = Setting::Own(words.into());
+    let mut agent = project.agent(settings);
+    // H4: a question as for any command. Nothing for the tool that looks after them.
+    agent.prompt("go").unwrap();
+    for _ in 0..2 {
+        let events = agent.wait_for(is_question);
+        let Some(AgentEvent::Permission { request, ask, .. }) = events.last() else {
+            unreachable!()
+        };
+        let title = ask.details.title.as_deref().unwrap();
+        assert!(title.ends_with(" (in the background)"), "{title}");
+        agent.answer(*request, "yes").unwrap();
+    }
+    let waits = |event: &AgentEvent| match event {
+        AgentEvent::Tool { patch, .. } => {
+            let is_it = |title: &String| title.starts_with("Wait for job 2: until");
+            patch.title.as_ref().is_some_and(is_it) && patch.status.is_none()
+        }
+        _ => false,
+    };
+    agent.wait_for(waits);
+    let start = Instant::now();
+    agent.cancel();
+    agent.wait_for(is_idle);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    let pid = fs::read_to_string(project.cwd().join("one")).unwrap();
+    assert!(common::is_running(pid.trim()), "a cancel is about the turn");
+    fs::write(&go, "").unwrap();
+    // It ends while nobody works, and the next request says so.
+    std::thread::sleep(Duration::from_millis(500));
+    let shown = |agent: &mut Agent, text: &str| {
+        agent.prompt(text).unwrap();
+        format!("{:?}", agent.wait_for(is_idle))
+    };
+    let list = shown(&mut agent, "/jobs");
+    assert!(list.contains("- 1, runs since") && list.contains("- 2, ended, exit code 2: until"));
+    work(&mut agent, "no");
+    let body = server.bodies().pop().unwrap();
+    check_history(&body);
+    assert_eq!(
+        body.matches("has ended: exit code 2. The tool job").count(),
+        1
+    );
+    work(&mut agent, "no");
+    let body = server.bodies().pop().unwrap();
+    assert_eq!(
+        body.matches("has ended: exit code 2. The tool job").count(),
+        1
+    );
+    assert!(body.contains("ready\\n[it still runs]"), "{body}");
+
+    let id = agent.session.clone();
+    agent.shutdown();
+    assert!(!common::is_running(pid.trim()), "it ends with the session");
+    // Numbers are not used again, and the model knows what is gone.
+    let server = steps(vec![vec![background("exec sleep 300"), job(1, "read")]]);
+    let mut settings = server.settings();
+    settings.sessions = Some(sessions);
+    let mut agent = project.agent(settings);
+    load(&mut agent, &id, project.cwd());
+    agent.session = id;
+    set_mode(&mut agent, "auto");
+    work(&mut agent, "no");
+    let results = results(&server);
+    let [.., started, gone] = &results[..] else {
+        unreachable!()
+    };
+    assert!(started.contains("as job 3.") && gone.contains("no job 1, only: 3"));
+    assert!(server.bodies()[0].contains("All jobs in the background have ended"));
+    assert!(shown(&mut agent, "/shell off").contains("/jobs can stop it"));
+    assert!(shown(&mut agent, "/jobs stop 3").contains("Stopped job 3: exec sleep 300"));
+    work(&mut agent, "no");
+    let names = offered(&server.bodies().pop().unwrap());
+    assert!(!names.iter().any(|name| name == "job" || name == "shell"));
+}
+
+/// A model that can see gets an image after the results of all calls, also when the session
+/// is opened again. If the server does not take it the work goes on without.
+#[test]
+fn images() {
+    let project = Project::new();
+    let png = b"\x89PNG\r\n\x1a\nnot really\0";
+    fs::write(project.cwd().join("a.png"), png).unwrap();
+    fs::write(project.cwd().join("b"), png).unwrap();
+    let calls = || vec![read("a.png"), read("b"), shell("echo x")];
+    let see = |server: &ModelServer| {
+        let mut settings = server.settings();
+        settings.models[0].images = true;
+        settings.sessions = Some(project.0.join("sessions"));
+        settings
+    };
+    // Not by itself: many models cannot.
+    let server = steps(vec![calls()]);
+    work(&mut project.agent(server.settings()), "yes");
+    assert!(results(&server)[0].contains("not set to see images"));
+
+    let server = steps(vec![calls()]);
+    let mut agent = project.agent(see(&server));
+    let (events, _) = work(&mut agent, "yes");
+    assert_eq!(count(&events, is_question), 1, "for the command");
+    let body = server.bodies().pop().unwrap();
+    check_history(&body);
+    assert!(results(&server)[0].starts_with("[An image, image/png, about "));
+    let said = messages(&body);
+    let last = said.last().unwrap();
+    assert_eq!(last["role"], "user");
+    let parts = last["content"].as_array().unwrap();
+    assert_eq!(
+        (parts.len(), &parts[0]["text"]),
+        (4, &json!("[yach: the image a.png]"))
+    );
+    let url = parts[1]["image_url"]["url"].as_str().unwrap();
+    assert!(
+        url.starts_with("data:image/png;base64,iVBORw0KGgpub3QgcmVhbGx5"),
+        "{url}"
+    );
+    let id = agent.session.clone();
+    agent.shutdown();
+    // H11
+    let server = steps(Vec::new());
+    let mut agent = project.agent(see(&server));
+    load(&mut agent, &id, project.cwd());
+    agent.session = id;
+    work(&mut agent, "yes");
+    assert!(messages(&server.bodies()[0]).starts_with(&said));
+
+    // A server that does not want it.
+    let server = ModelServer::start(|request| {
+        let text = request.to_string();
+        match (text.contains("image_url"), text.contains("\"tool\"")) {
+            (true, _) => vec![Say::Status(400, r#"{"error": {"message": "bad image"}}"#)],
+            (_, true) => vec![Say::Text("end")],
+            _ => vec![read("a.png")],
+        }
+    });
+    let mut agent = project.agent(see(&server));
+    let (events, reason) = work(&mut agent, "yes");
+    assert_eq!(reason, StopReason::Done);
+    let is_told = |e: &AgentEvent| matches!(e, AgentEvent::Warning(t) if t.contains("bad image"));
+    assert_eq!(count(&events, is_told), 1);
+    let (events, _) = work(&mut agent, "yes");
+    assert_eq!(count(&events, is_told), 0, "it is gone for good");
+}

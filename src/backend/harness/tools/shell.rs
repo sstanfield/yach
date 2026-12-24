@@ -1,10 +1,11 @@
 //! Run a command.
 
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{Read as _, Write};
+use std::io::{self, Read as _, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -27,7 +28,7 @@ pub const TERM: Duration = Duration::from_millis(300);
 
 /// How long to wait for the last output of a command that is gone. A process that left
 /// its session can keep the pipe open.
-const LAST_OUTPUT: Duration = Duration::from_millis(500);
+pub const LAST_OUTPUT: Duration = Duration::from_millis(500);
 
 /// How often output is shown, and how much of it at once.
 const SHOW: Duration = Duration::from_millis(100);
@@ -66,14 +67,16 @@ impl Shell {
         Self(Spec {
             name: "shell".into(),
             description: "Run a command with sh in the project directory. Each call is a new \
-                          shell without input, and what it leaves running is stopped. Of long \
-                          output you get the end."
-                .into(),
+                          shell without input, and what it leaves running is stopped. For a server \
+                          or a long build use background: it goes on, and the tool job looks after \
+                          it."
+            .into(),
             input: json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout": {"type": "integer", "description": "Seconds, 120 if not given"}
+                    "timeout": {"type": "integer", "description": "Seconds, 120 if not given"},
+                    "background": {"type": "boolean"}
                 },
                 "required": ["command"],
                 "additionalProperties": false
@@ -83,14 +86,20 @@ impl Shell {
     }
 }
 
-fn timeout(args: &Value) -> Result<u64, ToolError> {
+/// The argument `timeout`.
+pub fn seconds(args: &Value, usual: u64, most: u64) -> Result<u64, ToolError> {
     match args.get("timeout") {
-        None => Ok(TIMEOUT),
+        None => Ok(usual),
         Some(value) => value
             .as_u64()
-            .filter(|seconds| (1..=MAX_TIMEOUT).contains(seconds))
-            .ok_or_else(|| ToolError(format!("timeout must be from 1 to {MAX_TIMEOUT} seconds."))),
+            .filter(|seconds| (1..=most).contains(seconds))
+            .ok_or_else(|| ToolError(format!("timeout must be from 1 to {most} seconds."))),
     }
+}
+
+/// Whether it goes on while the model does something else.
+pub fn is_background(args: &Value) -> bool {
+    args.get("background").and_then(Value::as_bool) == Some(true)
 }
 
 /// Something from the threads that watch a command.
@@ -112,9 +121,17 @@ impl Tool for Shell {
         if let Some(seconds) = args.get("timeout").and_then(Value::as_u64) {
             input.push(("timeout".into(), format!("{seconds} s")));
         }
+        let mut title = command.to_string();
+        if is_background(args) {
+            input.push((
+                "background".into(),
+                "it goes on until the session ends".into(),
+            ));
+            title.push_str(" (in the background)");
+        }
         Intent {
             input,
-            ..Intent::new(command.into(), Need::Run)
+            ..Intent::new(title, Need::Run)
         }
     }
 
@@ -126,7 +143,7 @@ impl Tool for Shell {
         if command.contains('\0') {
             return Err(ToolError("The command has a zero byte.".into()));
         }
-        timeout(args)?;
+        seconds(args, TIMEOUT, MAX_TIMEOUT)?;
         Ok(Intent {
             exact: command.into(),
             ..self.view(args, place)
@@ -134,7 +151,12 @@ impl Tool for Shell {
     }
 
     fn run(&self, args: &Value, intent: &Intent, job: &Job) -> Result<Output, ToolError> {
-        let seconds = timeout(args)?;
+        if is_background(args) {
+            return Ok(Output::text(
+                job.place.jobs.start(&intent.exact, job.place)?,
+            ));
+        }
+        let seconds = seconds(args, TIMEOUT, MAX_TIMEOUT)?;
         let command = ["sh", "-c", &intent.exact].map(str::to_string);
         execute(command.into(), job.place.sandboxed, seconds, None, job)
     }
@@ -213,15 +235,7 @@ pub fn execute(
         }
     }
     let mut text = kept.finish();
-    let end = match (&why, status) {
-        (Some(why), _) => Some(why.clone()),
-        (None, Err(err)) => Some(format!("cannot tell how it ended: {err}")),
-        (None, Ok(status)) => match (status.code(), status.signal()) {
-            (Some(0), _) => None,
-            (Some(code), _) => Some(format!("exit code {code}")),
-            (None, signal) => Some(format!("ended by signal {}", signal.unwrap_or(0))),
-        },
-    };
+    let end = how_it_ended(why.as_deref(), status);
     let hint = match &why {
         None if end.is_some() => sandbox::hint(sandboxed, &text),
         _ => None,
@@ -240,7 +254,21 @@ pub fn execute(
     Ok(Output {
         text,
         is_stopped: why.is_some(),
+        images: Vec::new(),
     })
+}
+
+/// `None` if all is well.
+pub fn how_it_ended(why: Option<&str>, status: io::Result<ExitStatus>) -> Option<String> {
+    match (why, status) {
+        (Some(why), _) => Some(why.into()),
+        (None, Err(err)) => Some(format!("cannot tell how it ended: {err}")),
+        (None, Ok(status)) => match (status.code(), status.signal()) {
+            (Some(0), _) => None,
+            (Some(code), _) => Some(format!("exit code {code}")),
+            (None, signal) => Some(format!("ended by signal {}", signal.unwrap_or(0))),
+        },
+    }
 }
 
 /// Output that was not shown yet.
@@ -291,8 +319,9 @@ pub fn kept(text: &str, place: &Place) -> String {
 }
 
 /// The end of the output, and a file with all of it if that is too long.
-struct Kept<'a> {
-    dir: Option<&'a Path>,
+#[derive(Debug)]
+pub struct Kept {
+    dir: Option<PathBuf>,
     /// The end of it. All of it until there is a file.
     tail: Vec<u8>,
     total: u64,
@@ -301,10 +330,10 @@ struct Kept<'a> {
     problem: Option<String>,
 }
 
-impl<'a> Kept<'a> {
-    fn new(dir: Option<&'a Path>) -> Self {
+impl Kept {
+    pub fn new(dir: Option<&Path>) -> Self {
         Self {
-            dir,
+            dir: dir.map(Path::to_path_buf),
             tail: Vec::new(),
             total: 0,
             file: None,
@@ -312,7 +341,7 @@ impl<'a> Kept<'a> {
         }
     }
 
-    fn add(&mut self, part: &[u8]) {
+    pub fn add(&mut self, part: &[u8]) {
         self.total += part.len() as u64;
         self.tail.extend_from_slice(part);
         if self.tail.len() <= 2 * MAX_BYTES {
@@ -336,7 +365,7 @@ impl<'a> Kept<'a> {
         if self.problem.is_some() {
             return;
         }
-        let Some(dir) = self.dir else {
+        let Some(dir) = &self.dir else {
             self.problem = Some("there is no directory for it".into());
             return;
         };
@@ -376,7 +405,7 @@ impl<'a> Kept<'a> {
     }
 
     /// The text for the model.
-    fn finish(mut self) -> String {
+    pub fn finish(mut self) -> String {
         let lines = self.tail.iter().filter(|b| **b == b'\n').count();
         let is_long = self.file.is_some()
             || self.problem.is_some()

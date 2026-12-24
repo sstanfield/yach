@@ -120,6 +120,18 @@ impl Context {
                 self.user(text);
             }
             Entry::Project { .. } => {}
+            Entry::Image(image) => {
+                self.close();
+                let about = format!("[yach: the image {}]", image.name);
+                self.join(json!([
+                    {"type": "text", "text": about},
+                    {"type": "image_url", "image_url": {"url": image.url()}},
+                ]));
+            }
+            Entry::Unseen => {
+                let old = self.last_answer();
+                self.leave_out(old.., |message| without_images(message, UNSEEN));
+            }
             Entry::Answer {
                 text,
                 thoughts,
@@ -241,15 +253,45 @@ impl Context {
 
     fn clear(&mut self, keep: usize) {
         let old = self.messages.len().saturating_sub(keep);
+        self.leave_out(..old, cleared);
+    }
+
+    /// Put something shorter in the place of messages.
+    fn leave_out(
+        &mut self,
+        range: impl std::slice::SliceIndex<[Value], Output = [Value]>,
+        short: impl Fn(&Value) -> Option<Value>,
+    ) {
         let mut messages = std::mem::take(&mut self.messages);
-        for message in messages.iter_mut().take(old) {
-            if let Some(short) = cleared(message) {
+        for message in messages.get_mut(range).into_iter().flatten() {
+            if let Some(short) = short(message) {
                 *message = short;
             }
         }
         let left = messages.iter().map(size).sum();
         self.counted = Some((self.share(self.fixed + left), left));
         (self.messages, self.bytes) = (messages, left);
+    }
+
+    // ----- images -----
+
+    /// Where the messages start that no answer has followed.
+    fn last_answer(&self) -> usize {
+        let last = self.messages.iter().rposition(|m| m["role"] == "assistant");
+        last.map_or(0, |at| at + 1)
+    }
+
+    /// The model was not asked yet with some images.
+    pub fn has_new_images(&self) -> bool {
+        let new = self.messages.get(self.last_answer()..);
+        new.into_iter()
+            .flatten()
+            .any(|m| images(m).next().is_some())
+    }
+
+    /// The bytes of all images, as base64.
+    pub fn image_bytes(&self) -> usize {
+        self.messages.iter().flat_map(images).map(str::len).sum()
     }
 
     /// The text takes the place of all but the last messages.
@@ -261,8 +303,8 @@ impl Context {
         self.user(text);
         // Results whose call is gone: only in a file that is damaged.
         for message in tail.into_iter().skip_while(|m| m["role"] == "tool") {
-            match message["content"].as_str() {
-                Some(text) if message["role"] == "user" => self.user(text),
+            match message["role"].as_str() {
+                Some("user") => self.join(message["content"].clone()),
                 _ => self.push(message),
             }
         }
@@ -307,11 +349,7 @@ impl Context {
         let tail = self.messages.get(start..).unwrap_or_default();
         let is_there = |prompt: &str| {
             let mut texts = tail.iter().filter(|m| m["role"] == "user");
-            texts.any(|m| {
-                m["content"]
-                    .as_str()
-                    .is_some_and(|text| text.contains(prompt))
-            })
+            texts.any(|m| text_in(&m["content"]).contains(prompt))
         };
         let mut room = MAX_PROMPTS.min(room.result() / 4);
         let mut found = Vec::new();
@@ -332,6 +370,11 @@ impl Context {
     }
 
     fn user(&mut self, text: &str) {
+        self.join(text.into());
+    }
+
+    /// Something from the user: a text, or a list of parts.
+    fn join(&mut self, content: Value) {
         // Two in a row, after an error or a cancel: some models know only one after the
         // other, and refuse that.
         if let Some(last) = self
@@ -339,13 +382,16 @@ impl Context {
             .last_mut()
             .filter(|last| last["role"] == "user")
         {
-            let before = last["content"].as_str().unwrap_or_default();
             let old = size(last);
-            last["content"] = format!("{before}\n\n{text}").into();
+            let before = last["content"].take();
+            last["content"] = match (before.as_str(), content.as_str()) {
+                (Some(before), Some(text)) => format!("{before}\n\n{text}").into(),
+                _ => [parts(before), parts(content)].concat().into(),
+            };
             self.bytes += size(last) - old;
             return;
         }
-        self.push(json!({"role": "user", "content": text}));
+        self.push(json!({"role": "user", "content": content}));
     }
 
     /// An id for a call: the one of the server, or a new one if that is of no use.
@@ -393,7 +439,12 @@ impl Context {
 
     fn body(&self, model: &Model) -> Value {
         let mut messages = vec![json!({"role": "system", "content": self.system})];
-        messages.extend_from_slice(&self.messages);
+        if model.images {
+            messages.extend_from_slice(&self.messages);
+        } else {
+            // It may be another one than before.
+            messages.extend(self.messages.iter().map(only_text));
+        }
         let mut body = json!({
             "model": model.id,
             "messages": messages,
@@ -414,8 +465,64 @@ impl Context {
     }
 }
 
+/// What an image counts, in bytes. Servers make 1,000 to 2,000 tokens of a large one, and it
+/// has nothing to do with its size.
+const IMAGE: usize = 1600 * PER_TOKEN;
+
+const UNSEEN: &str = "[yach: the server of the model did not take this image. Go on without it.]";
+const OLD_IMAGE: &str = "[yach: the image was left out to make room. Read it again if you need \
+                         it.]";
+
 fn size(message: &Value) -> usize {
-    message.to_string().len()
+    let data: usize = images(message).map(str::len).sum();
+    let count = images(message).count();
+    message.to_string().len() - data + count * IMAGE
+}
+
+/// The addresses of the images in a message, which have all their data.
+fn images(message: &Value) -> impl Iterator<Item = &str> {
+    let parts = message["content"].as_array().into_iter().flatten();
+    parts.filter_map(|part| part["image_url"]["url"].as_str())
+}
+
+fn parts(content: Value) -> Vec<Value> {
+    match content {
+        Value::Array(parts) => parts,
+        text => vec![json!({"type": "text", "text": text})],
+    }
+}
+
+/// All text of a content.
+fn text_in(content: &Value) -> String {
+    match content {
+        Value::Array(parts) => {
+            let texts = parts.iter().filter_map(|part| part["text"].as_str());
+            texts.collect::<Vec<_>>().join("\n\n")
+        }
+        content => content.as_str().unwrap_or_default().into(),
+    }
+}
+
+/// The message with this text for each image, if it has any.
+fn without_images(message: &Value, text: &str) -> Option<Value> {
+    images(message).next()?;
+    let mut short = message.clone();
+    for part in short["content"].as_array_mut().into_iter().flatten() {
+        if part.get("image_url").is_some() {
+            *part = json!({"type": "text", "text": text});
+        }
+    }
+    Some(short)
+}
+
+/// The message for a model that knows no images, and no lists of parts.
+fn only_text(message: &Value) -> Value {
+    let mut message = message.clone();
+    if message["content"].is_array() {
+        let short = without_images(&message, "[yach: you cannot see this image.]");
+        message["content"] = text_in(&short.as_ref().unwrap_or(&message)["content"]).into();
+    }
+    message
 }
 
 fn tokens(bytes: usize) -> u64 {
@@ -424,6 +531,9 @@ fn tokens(bytes: usize) -> u64 {
 
 /// The message without its long result. The same each time, also when a session is loaded.
 fn cleared(message: &Value) -> Option<Value> {
+    if let Some(short) = without_images(message, OLD_IMAGE) {
+        return Some(short);
+    }
     let text = message["content"].as_str()?;
     if message["role"] != "tool" || text.len() <= SMALL {
         return None;
@@ -510,6 +620,7 @@ fn project_files(cwd: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::harness::image::Image;
     use crate::backend::harness::tools::Tools;
     use crate::backend::harness::tools::tests::Project;
 
@@ -845,6 +956,69 @@ mod tests {
             "{said}"
         );
         assert!(said.len() < MAX_PROMPTS + 100);
+    }
+
+    fn image(size: usize) -> Entry {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.resize(size, 0);
+        let image = Image::new("a.png".into(), &bytes, Some(usize::MAX));
+        Entry::Image(image.unwrap())
+    }
+
+    /// An image counts as so many tokens, not by its bytes. It goes with the old results, and
+    /// a model that cannot see gets only texts.
+    #[test]
+    fn images_in_the_context() {
+        let mut model = Model::new("m", "http://localhost/v1", "id", None).unwrap();
+        let mut context = Context::new("s".into(), json!([]));
+        context.add(&prompt("look"), true);
+        let empty = context.size();
+        context.add(&image(1_000_000), true);
+        assert!(context.has_new_images() && context.image_bytes() > 1_300_000);
+        let size = context.size() - empty;
+        assert!((1600..1700).contains(&size), "{size}");
+        context.add(&prompt("and?"), true);
+        let sent = |context: &Context, model: &Model| {
+            let body: Value = serde_json::from_slice(&context.request(model)).unwrap();
+            body["messages"].as_array().unwrap()[1..].to_vec()
+        };
+        // One message, and no image for this model.
+        let said = sent(&context, &model);
+        assert_eq!(said.len(), 1);
+        let text = said[0]["content"].as_str().unwrap();
+        assert!(text.starts_with("look\n\n[yach: the image a.png]\n\n[yach: you cannot"));
+        assert!(text.ends_with("\n\nand?"), "{text}");
+        model.images = true;
+        let parts = sent(&context, &model)[0]["content"].clone();
+        let kinds: Vec<_> = parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| &p["type"])
+            .collect();
+        assert_eq!(kinds, ["text", "text", "image_url", "text"]);
+
+        context.add(&answer("I see", &[]), true);
+        assert!(!context.has_new_images());
+        // Only what no answer has followed.
+        context.add(&image(100), true);
+        context.add(&Entry::Unseen, true);
+        assert!(!context.has_new_images() && context.image_bytes() > 1_300_000);
+        assert!(
+            sent(&context, &model)[2]
+                .to_string()
+                .contains("did not take this image")
+        );
+        context.add(&Entry::Cleared { keep: 1 }, true);
+        assert_eq!(context.image_bytes(), 0);
+        assert!(
+            sent(&context, &model)[0]
+                .to_string()
+                .contains("to make room")
+        );
+        // The user's words are found in such a message too.
+        let room = Room { window: 100_000 };
+        assert_eq!(context.old_prompts(3, room), "");
     }
 
     /// H12

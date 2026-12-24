@@ -55,6 +55,8 @@ pub struct Model {
     pub efforts: Option<Efforts>,
     /// Send its thoughts back to it.
     pub thoughts: bool,
+    /// It can see images.
+    pub images: bool,
 }
 
 /// A part of a command: a word, or some that are there once for each project.
@@ -124,7 +126,9 @@ pub const KINDS: [&str; 8] = [
 ];
 
 /// Names of the tools that are built in.
-const TOOLS: [&str; 7] = ["read", "write", "edit", "grep", "find", "plan", "shell"];
+const TOOLS: [&str; 10] = [
+    "read", "write", "edit", "grep", "find", "plan", "shell", "job", "ask", "agent",
+];
 
 /// The configuration file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,8 +383,8 @@ const KEYS: [&str; 16] = [
     "trusted",
     "write",
 ];
-const MODEL_KEYS: [&str; 8] = [
-    "context", "efforts", "key", "key_env", "model", "request", "thoughts", "url",
+const MODEL_KEYS: [&str; 9] = [
+    "context", "efforts", "images", "key", "key_env", "model", "request", "thoughts", "url",
 ];
 
 const TOOL_KEYS: [&str; 8] = [
@@ -424,6 +428,7 @@ fn parse_model(name: &Key, value: &Node) -> Result<Model, ConfigError> {
         request: Map::new(),
         efforts: None,
         thoughts: true,
+        images: false,
     };
     for (key, value) in value.map().ok_or_else(no_url)? {
         let wrong = |what: &str| wrong(key, what);
@@ -443,6 +448,9 @@ fn parse_model(name: &Key, value: &Node) -> Result<Model, ConfigError> {
                 model.request = yaml::object(fields);
             }
             "efforts" => model.efforts = Some(parse_efforts(key, value)?),
+            "images" => {
+                model.images = value.bool().ok_or_else(|| wrong("true or false"))?;
+            }
             "thoughts" => {
                 model.thoughts = value.bool().ok_or_else(|| wrong("true or false"))?;
             }
@@ -836,13 +844,13 @@ mod tests {
             "agent": "yach", "models": {
                 "b": { "url": "http://x/v1", "model": "q:low" },
                 "a": { "url": "https://y", "model": "z", "key_env": "K", "context": 1000,
-                       "request": { "stream_options": null }, "thoughts": false }
+                       "request": { "stream_options": null }, "thoughts": false, "images": true }
             }
         }"#;
         let config = Config::parse(text).unwrap();
         assert_eq!(config.model.as_deref(), Some("a"), "the first by name");
         let b = &config.models["b"];
-        assert!(b.thoughts && b.key_env.is_none() && b.request.is_empty());
+        assert!(b.thoughts && !b.images && b.key_env.is_none() && b.request.is_empty());
         assert_eq!(config.models["a"].request["stream_options"], Value::Null);
         // Without models it says so only when it is used.
         assert_eq!(Config::parse(r#"{"agent": "yach"}"#).unwrap().model, None);

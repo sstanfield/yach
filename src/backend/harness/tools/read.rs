@@ -10,6 +10,7 @@ use super::files::{self, PROBE, Stamp};
 use super::{
     Intent, Job, MAX_BYTES, MAX_LINES, Need, Output, Place, Spec, Tool, ToolError, text_of,
 };
+use crate::backend::harness::image::{self, Image};
 use crate::model::{Location, ToolKind};
 
 pub struct Read(Spec);
@@ -18,7 +19,7 @@ impl Read {
     pub fn new() -> Self {
         Self(Spec {
             name: "read".into(),
-            description: "Read a text file, or list a directory. Each line starts with its number \
+            description: "Read a text file or an image, or list a directory. Each line starts with its number \
                           and a tab, which are not in the file. A long file is cut after 2000 \
                           lines or 50 KiB, go on with offset."
                 .into(),
@@ -120,6 +121,10 @@ impl Tool for Read {
                 .take(PROBE as u64)
                 .read_to_end(&mut start)
                 .map_err(failed)?;
+            if image::kind(&start).is_some() {
+                file.rewind().map_err(failed)?;
+                return picture(file, intent, job).map_err(failed)?;
+            }
             if start.contains(&0) {
                 return Err(ToolError(format!(
                     "This is no text file, it has {} bytes. Look at it with a command such as \
@@ -137,8 +142,27 @@ impl Tool for Read {
         Ok(Output {
             text,
             is_stopped: job.cancel.is_cancelled(),
+            images: Vec::new(),
         })
     }
+}
+
+fn picture(file: File, intent: &Intent, job: &Job) -> io::Result<Result<Output, ToolError>> {
+    let mut bytes = Vec::new();
+    // One more, to see that it is too large.
+    file.take(image::MAX_FILE as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let image = match Image::new(intent.title.clone(), &bytes, job.place.sees) {
+        Ok(image) => image,
+        Err(why) => {
+            let text = format!("This is an image, and you cannot see it: {}.", why.text());
+            return Ok(Err(ToolError(text)));
+        }
+    };
+    Ok(Ok(Output {
+        images: vec![image.clone()],
+        ..Output::text(image.about())
+    }))
 }
 
 fn list(path: &Path, offset: usize, limit: usize, job: &Job) -> io::Result<String> {

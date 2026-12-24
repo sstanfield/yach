@@ -27,6 +27,8 @@ pub struct Model {
     pub efforts: Vec<(String, Map<String, Value>)>,
     /// Send its thoughts back to it.
     pub thoughts: bool,
+    /// It can see images.
+    pub images: bool,
 }
 
 impl Model {
@@ -51,6 +53,7 @@ impl Model {
             request: Map::new(),
             efforts: Vec::new(),
             thoughts: true,
+            images: false,
         })
     }
 
