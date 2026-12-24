@@ -217,7 +217,6 @@ impl Turns {
     /// Take in what was said before, and show it. The rest is what the user should know.
     pub fn replay(&mut self, entries: Vec<Entry>, keep_thoughts: bool) -> Vec<String> {
         let mut warnings = Vec::new();
-        let configured = self.place.others.clone();
         // Also what is turned off now.
         let everything = self.tools.everything();
         let mut tools = HashMap::new();
@@ -343,7 +342,7 @@ impl Turns {
         for dir in std::mem::take(&mut self.place.others) {
             // As it is now: it may have become a link, or be gone.
             if dir.canonicalize().is_ok_and(|real| real == dir) {
-                if !configured.contains(&dir) {
+                if !self.place.configured.contains(&dir) {
                     warnings.push(format!("this session works in {} too", dir.display()));
                 }
                 self.place.others.push(dir);
@@ -674,7 +673,7 @@ impl Turns {
             return Err(format!("{} is in a project already", dir.display()));
         }
         self.place.others.push(dir.into());
-        let (texts, warnings) = context::of_project(dir);
+        let (texts, warnings) = context::of_project(dir, &self.place);
         for text in warnings {
             self.send(AgentEvent::Warning(text));
         }

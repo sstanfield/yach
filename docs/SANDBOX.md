@@ -93,10 +93,8 @@ read: [~/notes]
 write: [~/work/sl-liner]
 ```
 
-A directory in `write` has the rules of a project, for the tools and for the sandbox. **The model is
-not told about it**, and does not get its `AGENTS.md` and skills: name it in a prompt or in your
-instructions. `/project add` tells it, for a directory that is not in
-`write` already. One in `write` cannot be the home directory or above
+A directory in `write` has the rules of a project, for the tools and for the sandbox. The model is told about it when a
+session starts, with its `AGENTS.md` and skills, as with `/project add`. One in `write` cannot be the home directory or above
 it.
 
 `.env` asks in these places too.
@@ -121,8 +119,8 @@ it as `TMPDIR`, the built-in tools understand `$TMPDIR/name`, and nothing in it 
 
 - `.git` stays refused for changes.
 - `write` and `edit` ask before a change in `.agents`, also in `edit` and `auto`, and refuse it in
-  `plan`. **Commands can change it**, the sandbox does not protect it. What is in there tells later sessions what to
-  do, and can start programs (`.agents/yach.yaml`). Free to read.
+  `plan`. Commands cannot change it in the sandbox, see section 5. What is in
+  there tells later sessions what to do, and can start programs (`.agents/yach.yaml`). Free to read.
 - `AGENTS.md` is a file like others: to change it is normal work.
 
 ### Starting in the home directory
@@ -136,8 +134,9 @@ A place is free by where a file really is. A skill in `~/.agents/skills` or `~/.
 be a link to somewhere else: when a session starts, the real directory of each one becomes free to
 read as well. Not for the skills of a project: with a link it could open anything.
 
-`AGENTS.md` or `CLAUDE.md` of a project is given to the model at the start without a question, **also
-if it is a link to a file outside**. Look at that in a project that you do not trust.
+`AGENTS.md` or `CLAUDE.md` of a project is given to the model at the start without a question. If it is
+a link it has to lead to a file in the same repository, or one that `read` may read without a question.
+Else it is not used, and yach says so.
 
 ### Answers for a directory
 
@@ -252,6 +251,7 @@ configuration gets no command without it.
 | change the projects, and the `.git` of the repository that they are in | yes | yes | yes |
 | change `$TMPDIR` and caches | yes | yes | yes |
 | change `.git/hooks` and `.git/config`: git runs what is there later, outside | no | no | yes |
+| change `.agents` of a project: it tells later sessions what to do | no | no | yes |
 | change anything else, also `/tmp` | no | no | yes |
 | use the network | yes | no | yes |
 | read any file, secrets too | **yes** | **yes** | yes |
@@ -271,6 +271,8 @@ configuration gets no command without it.
   `git config` and `git remote add` fail. `git push -u` pushes and `git switch` switches, but
   which branch it belongs to is not saved, and git says so. For those: `/sandbox off`, or do it
   yourself.
+- **`.agents` cannot be changed.** If it is in the repository and differs between two branches, `git
+  switch` and `git pull` fail on it. Then do it yourself, or with `/sandbox off`.
 - If a command fails and it looks like the sandbox, the model is told what the limits are.
 - **MCP servers and commands of the configuration** run in it too, unless their entry says
   `sandbox: false`. A server starts again at its next call when the sandbox or the list of
@@ -284,7 +286,8 @@ Known limits:
 - **`.git/hooks` and `.git/config` are protected from accidents, not from a trick.** A command can
   rename `.git`, change what is in it, and put it back: tried, on macOS that works, on Linux with a
   copy. On Linux only what exists is protected: without a `hooks` directory a command can make one.
-- **`.agents` is not protected**, see section 2.
+- `.agents` is protected at the top of a project, not further down. On Linux only if it is there: else a
+  command can make one. If it is a link, a command can replace the link there.
 - On Linux a cache can be changed only if its directory is there. The first `npm install` for example
   cannot make `~/.npm`.
 - **Reading secrets.** To hide `~/.ssh` would break `git push` over ssh, so it is not hidden. The
@@ -315,7 +318,7 @@ directory where it was started, with the same environment, and give back its exi
 | `{home}`, or `~/` at the start of a word | Your home directory |
 | `[..., "{project}", ...]` | A list inside of the list is there once for each directory. `{project}`: all projects, and the `.git` of their repository if that is outside of them |
 | `[..., "{cache}", ...]` | The caches from above. Not all of them have to exist. |
-| `[..., "{protected}", ...]` | `hooks`, `config` and `config.worktree` of these git repositories. Not all of them have to exist. |
+| `[..., "{protected}", ...]` | `hooks`, `config` and `config.worktree` of these git repositories, and `.agents` of the projects. Not all of them have to exist. |
 | `{n}` | In such a list: the number of the directory, from 1 |
 
 The quotes are needed: `{` means something in YAML.

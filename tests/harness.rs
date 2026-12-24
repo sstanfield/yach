@@ -405,6 +405,7 @@ fn places_that_are_free() {
         dir(name);
     }
     fs::write(project.0.join("notes/.env"), "x").unwrap();
+    fs::write(project.0.join("lib/AGENTS.md"), "Be brief.").unwrap();
     let calls = |dir: &str| {
         // The rest of the repository, both lists of the configuration, a secret, and what
         // steers agents.
@@ -432,6 +433,10 @@ fn places_that_are_free() {
         "{results:?}"
     );
     assert!(results[2].starts_with("Changed"));
+    // The model knows of the one that it may change, and what its instructions are.
+    let first = &messages(&server.bodies()[0])[0];
+    let first = first["content"].as_str().unwrap();
+    assert!(first.contains("another project in") && first.contains("Be brief."));
     assert!(
         results[3..6]
             .iter()
@@ -2190,6 +2195,11 @@ fn room_when_the_user_wants_it() {
     });
     let mut settings = server.settings();
     settings.models[0].context = Some(100_000);
+    for name in ["kept", "gone"] {
+        fs::create_dir(project.0.join(name)).unwrap();
+        settings.write.push(format!("../{name}"));
+    }
+    fs::write(project.0.join("kept/AGENTS.md"), "Be brief.").unwrap();
     let mut agent = project.agent(settings);
     let say = |agent: &mut Agent, text: &str| {
         agent.prompt(text).unwrap();
@@ -2200,6 +2210,7 @@ fn room_when_the_user_wants_it() {
     assert!(server.bodies().is_empty());
     set_mode(&mut agent, "edit");
     work(&mut agent, "no");
+    say(&mut agent, "/project remove ../gone");
     say(&mut agent, &format!("{} end", "y ".repeat(35_000)));
     let same = |server: &ModelServer, agent: &mut Agent| {
         let before = messages(
@@ -2242,6 +2253,12 @@ fn room_when_the_user_wants_it() {
         body.contains("THE SUMMARY") && !body.contains(&file[..30_000])
             || results(&server).len() == 2
     );
+    // Of the projects in the configuration the instructions still speak, so only what has
+    // changed is said again.
+    let all = messages(&body);
+    let part = |at: usize| all[at]["content"].as_str().unwrap();
+    assert!(part(0).contains("Be brief.") && !part(1).contains("Be brief."));
+    assert!(part(1).contains("gone is no project any more") && !part(1).contains("kept is no"));
     // What it wanted to do is not up to the summary.
     assert!(body.contains("do completed (completed)\\n- do pending (pending)"));
     assert!(

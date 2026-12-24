@@ -61,7 +61,7 @@ and yach does not change it.
 | `sandboxes` | Names, each with a program of your own that is put in front of commands, see below | None |
 | `shell` | `on` or `off`, whether the model can run any command. `/shell` changes it for a session. | `on` |
 | `read` | A list of directories that may be read without a question | Only what [SANDBOX.md](SANDBOX.md) lists |
-| `write` | A list of directories that may be changed as the project, besides the one yach starts in. The model is not told about them, see [SANDBOX.md](SANDBOX.md#2-the-rules-for-places). | None |
+| `write` | A list of directories that may be changed as the project, besides the one yach starts in. The model gets their `AGENTS.md` and skills too. | None |
 | `tools` | Names, each with a command that the model can use as a tool, see below | None |
 | `helpers` | Names, each with a model that the main one can give tasks to, see below | One with the model of the session |
 | `mcpServers` | Names, each with a program that brings tools over MCP, see below | None |
@@ -82,7 +82,8 @@ Directories start with `/` or `~/`.
 
 **Instructions of a project** need no configuration: the model gets `AGENTS.md`, or `CLAUDE.md` if
 that is not there, of the project and of each directory above it in the same repository. At most
-64 KiB of each.
+64 KiB of each. One that is a link has to lead to a file that is free to read, see
+[SANDBOX.md](SANDBOX.md#links).
 
 ### The sandbox
 
@@ -95,6 +96,7 @@ system does not allow it, yach warns at the start and commands run without one.
 |---|---|---|---|
 | Change files in the project, `$TMPDIR`, and caches such as `~/.cache` and `~/.cargo/registry` | yes | yes | yes |
 | Change `.git/hooks` and `.git/config` of the project, except by a trick | no | no | yes |
+| Change `.agents` of the project | no | no | yes |
 | Change all other files, also `/tmp` | no | no | yes |
 | Use the network | yes | no | yes |
 | **Read all of your files, keys and passwords too** | yes | yes | yes |

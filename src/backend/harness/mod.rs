@@ -485,7 +485,7 @@ impl HarnessBackend {
                 Ok(cwd) => cwd,
                 Err(err) => return failed(format!("cannot work in {}: {err}", cwd.display())),
             };
-            let (system, mut warnings) = context::instructions(&cwd, &common.skills);
+            let mut warnings = Vec::new();
             let journal = match (&common.journals, is_old) {
                 (Some(dir), true) => load(dir, &id, &cwd, &mut warnings),
                 (dir, _) => Ok(Loaded {
@@ -528,21 +528,25 @@ impl HarnessBackend {
             let (others, readable) = open_directories(&common, &cwd, &mut warnings);
             let (commands, servers) = brought(&common, &cwd, &mut warnings);
             let tools = Tools::new(common.shell, &common.helpers, &commands);
+            let place = Place {
+                cwd,
+                is_home,
+                configured: others.clone(),
+                others,
+                readable,
+                outputs: common.outputs.clone(),
+                temp: common.temp.clone(),
+                hidden: common.hidden.clone(),
+                sandbox: Arc::clone(&common.sandbox),
+                sandboxed: chosen.sandbox,
+                seen: Seen::default(),
+                jobs: Jobs::default(),
+                sees: None,
+            };
+            let (system, more) = context::instructions(&place, &common.skills);
+            warnings.extend(more);
             let mut turns = Turns {
-                place: Place {
-                    cwd,
-                    is_home,
-                    others,
-                    readable,
-                    outputs: common.outputs.clone(),
-                    temp: common.temp.clone(),
-                    hidden: common.hidden.clone(),
-                    sandbox: Arc::clone(&common.sandbox),
-                    sandboxed: chosen.sandbox,
-                    seen: Seen::default(),
-                    jobs: Jobs::default(),
-                    sees: None,
-                },
+                place,
                 context: Context::new(system, tools.declared()),
                 journal,
                 rules: Rules::default(),
@@ -731,13 +735,15 @@ fn open_directories(
                 Ok(dir) if !may_be_home && places::has_home(&dir) => warnings.push(format!(
                     "{text} in \"{name}\" is not used, it has your home directory"
                 )),
+                Ok(dir) if dirs.contains(&dir) => {}
                 Ok(dir) => dirs.push(dir),
                 Err(why) => warnings.push(format!("in \"{name}\": {why}")),
             }
         }
         dirs
     };
-    let others = open("write", &common.write, false);
+    let mut others = open("write", &common.write, false);
+    others.retain(|dir| dir != cwd);
     let mut readable = open("read", &common.read, true);
     readable.extend(places::readable());
     let skills = skills::real_places(&common.skills).into_iter();

@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 
 use super::model::Model;
 use super::session::{Call, Entry};
-use super::skills;
+use super::tools::{Place, files};
+use super::{places, skills};
 
 const INSTRUCTIONS: &str = include_str!("prompt.md");
 
@@ -592,26 +593,54 @@ fn cleared(message: &Value) -> Option<Value> {
 }
 
 /// The instructions for a project, and what the user should know about them.
-pub fn instructions(cwd: &Path, skills: &[PathBuf]) -> (String, Vec<String>) {
+pub fn instructions(place: &Place, skills: &[PathBuf]) -> (String, Vec<String>) {
     let mut out = INSTRUCTIONS.to_string();
     out.push_str(&format!(
         "\nThe project is in {}. The system is {}.\n",
-        cwd.display(),
+        place.cwd.display(),
         std::env::consts::OS
     ));
-    let (texts, mut warnings) = of_project(cwd);
+    let (texts, mut warnings) = of_project(&place.cwd, place);
     out.push_str(&texts);
+    for dir in &place.configured {
+        out.push_str(&format!(
+            "\nThere is another project in {}. You may work in it as in the first one. Commands \
+             start in the first one.\n",
+            dir.display()
+        ));
+        let (texts, more) = of_project(dir, place);
+        out.push_str(&texts);
+        warnings.extend(more);
+    }
     let (list, more) = skills::list(skills);
     out.push_str(&list);
     warnings.extend(more);
     (out, warnings)
 }
 
-/// What the files with instructions of a project say, its skills, and what the user should know.
-pub fn of_project(cwd: &Path) -> (String, Vec<String>) {
+/// What the files with instructions of a project say, its skills, and what the user should
+/// know. Not what the model has from a project before it, in the same repository.
+pub fn of_project(project: &Path, place: &Place) -> (String, Vec<String>) {
     let mut out = String::new();
     let mut warnings = Vec::new();
-    for path in project_files(cwd) {
+    let all = std::iter::once(&place.cwd).chain(&place.others);
+    let known: HashSet<&Path> = all
+        .take_while(|dir| *dir != project)
+        .flat_map(|dir| project_dirs(dir))
+        .collect();
+    let dirs: Vec<&Path> = project_dirs(project)
+        .filter(|dir| !known.contains(dir))
+        .collect();
+    for path in project_files(&dirs) {
+        if let Some(real) = leads_out(&path, project, place) {
+            warnings.push(format!(
+                "{} is not used: it is a link to {}, which is not free to read. A directory in \
+                 \"read\" of the configuration is",
+                path.display(),
+                real.display()
+            ));
+            continue;
+        }
         let mut text = Vec::new();
         let read = fs::File::open(&path).and_then(|file| {
             // One more, to see that there is more.
@@ -635,10 +664,24 @@ pub fn of_project(cwd: &Path) -> (String, Vec<String>) {
             String::from_utf8_lossy(&text).trim()
         ));
     }
-    let (list, more) = skills::list(&skill_dirs(cwd));
+    let skills: Vec<_> = dirs.iter().map(|dir| dir.join(skills::DIR)).collect();
+    let (list, more) = skills::list(&skills);
     out.push_str(&list);
     warnings.extend(more);
     (out, warnings)
+}
+
+/// Where a link leads, if `read` would ask before it reads that. Nobody is asked here, and
+/// who made the project may have made the link.
+fn leads_out(path: &Path, project: &Path, place: &Place) -> Option<PathBuf> {
+    let real = path.canonicalize().ok().filter(|real| real != path)?;
+    let is_ours = places::repository(project).is_some_and(|root| real.starts_with(root));
+    let is_free = if is_ours {
+        !files::is_secret(&real)
+    } else {
+        files::why_not_read("", &real, place).is_none()
+    };
+    (!is_free).then_some(real)
 }
 
 /// Where the skills of a project are.
@@ -655,12 +698,12 @@ fn project_dirs(cwd: &Path) -> impl Iterator<Item = &Path> {
 }
 
 /// From the root of the repository down to the directory: the last one counts most.
-fn project_files(cwd: &Path) -> Vec<PathBuf> {
+fn project_files(dirs: &[&Path]) -> Vec<PathBuf> {
     let file = |dir: &Path| {
         let mut files = PROJECT_FILES.iter().map(|name| dir.join(name));
         files.find(|path| path.is_file())
     };
-    let mut files: Vec<PathBuf> = project_dirs(cwd).filter_map(file).collect();
+    let mut files: Vec<PathBuf> = dirs.iter().copied().filter_map(file).collect();
     files.reverse();
     files
 }
@@ -815,15 +858,17 @@ mod tests {
         let p = Project::new();
         let dir = p.place.cwd.join("a/b");
         fs::create_dir_all(&dir).unwrap();
+        let mut place = p.place.apart();
+        place.cwd = dir.clone();
         fs::write(p.base.join("AGENTS.md"), "not ours").unwrap();
         fs::write(p.place.cwd.join("CLAUDE.md"), "top").unwrap();
         fs::write(dir.join("CLAUDE.md"), "hidden").unwrap();
         fs::write(dir.join("AGENTS.md"), "deep").unwrap();
         // Without a repository only the directory itself.
-        let (text, _) = instructions(&dir, &[]);
+        let (text, _) = instructions(&place, &[]);
         assert!(text.contains("deep") && !text.contains("top"), "{text}");
         fs::create_dir(p.place.cwd.join(".git")).unwrap();
-        let (text, _) = instructions(&dir, &[]);
+        let (text, _) = instructions(&place, &[]);
         let at = |part| text.find(part);
         assert!(at("top").unwrap() < at("deep").unwrap(), "{text}");
         // Skills of the project and of the user.
@@ -836,13 +881,13 @@ mod tests {
         };
         skill(&p.place.cwd.join(skills::DIR), "theirs");
         skill(&p.base.join("home"), "mine");
-        let (text, _) = instructions(&dir, &[p.base.join("home")]);
+        let (text, _) = instructions(&place, &[p.base.join("home")]);
         let at_skill = |part| text.find(part).unwrap();
         assert!(
             at_skill("what theirs does") < at_skill("what mine does"),
             "{text}"
         );
-        let (text, warnings) = instructions(&dir, &[]);
+        let (text, warnings) = instructions(&place, &[]);
         let at = |part| text.find(part);
         assert!(
             at("what mine").is_none()
@@ -852,8 +897,52 @@ mod tests {
         );
 
         fs::write(dir.join("AGENTS.md"), "x".repeat(100_000)).unwrap();
-        let (text, warnings) = instructions(&dir, &[]);
+        let (text, warnings) = instructions(&place, &[]);
         assert!(text.len() < 70_000 && warnings.len() == 1);
+    }
+
+    /// A link gives the model only what `read` would give it without a question.
+    #[test]
+    fn instructions_that_are_a_link() {
+        let mut p = Project::new();
+        let file = p.place.cwd.join("AGENTS.md");
+        let link = |to: &Path| {
+            let _ = fs::remove_file(&file);
+            std::os::unix::fs::symlink(to, &file).unwrap();
+        };
+        fs::write(p.base.join("private"), "a secret").unwrap();
+        fs::create_dir(p.place.cwd.join(".git")).unwrap();
+        fs::write(p.place.cwd.join("CLAUDE.md"), "be kind").unwrap();
+        fs::write(p.place.cwd.join(".env"), "a secret").unwrap();
+        link(Path::new("CLAUDE.md"));
+        let (text, warnings) = instructions(&p.place, &[]);
+        assert!(text.contains("be kind") && warnings.is_empty());
+        for to in ["../private", ".env"] {
+            link(Path::new(to));
+            let (text, warnings) = instructions(&p.place, &[]);
+            assert!(!text.contains("a secret"), "{to}: {text}");
+            assert!(warnings[0].contains("is a link to"), "{warnings:?}");
+        }
+        link(Path::new("../private"));
+        p.place.readable = vec![p.base.clone()];
+        let (text, warnings) = instructions(&p.place, &[]);
+        assert!(text.contains("a secret") && warnings.is_empty());
+    }
+
+    /// Of two directories in one repository the model gets what they share once.
+    #[test]
+    fn instructions_of_more_projects() {
+        let mut p = Project::new();
+        fs::create_dir(p.base.join(".git")).unwrap();
+        fs::create_dir(p.base.join("other")).unwrap();
+        fs::write(p.base.join("AGENTS.md"), "for both").unwrap();
+        fs::write(p.base.join("other/AGENTS.md"), "for one").unwrap();
+        p.place.others = vec![p.base.join("other")];
+        p.place.configured = p.place.others.clone();
+        let (text, _) = instructions(&p.place, &[]);
+        assert_eq!(text.matches("for both").count(), 1, "{text}");
+        let at = |part: &str| text.find(part).unwrap();
+        assert!(at("another project in") < at("for one"));
     }
 
     /// H2 and H11: whatever is left out and when, the history stays right, and a session that

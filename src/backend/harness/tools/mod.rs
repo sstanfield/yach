@@ -77,6 +77,8 @@ pub struct Place {
     pub is_home: bool,
     /// Projects that the user added. As the first one, but commands do not start there.
     pub others: Vec<PathBuf>,
+    /// Those of them that the configuration has. The instructions say so from the start.
+    pub configured: Vec<PathBuf>,
     /// More that may be read.
     pub readable: Vec<PathBuf>,
     /// For output that is too long for the model. `None` keeps nothing.
@@ -105,6 +107,7 @@ impl Place {
             cwd: self.cwd.clone(),
             is_home: self.is_home,
             others: self.others.clone(),
+            configured: self.configured.clone(),
             readable: self.readable.clone(),
             outputs: self.outputs.clone(),
             temp: self.temp.clone(),
@@ -384,6 +387,7 @@ pub mod tests {
                     cwd: base.join("project"),
                     is_home: false,
                     others: Vec::new(),
+                    configured: Vec::new(),
                     readable: Vec::new(),
                     outputs: Some(base.join("outputs")),
                     temp: Some(base.join("temp")),

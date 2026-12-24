@@ -228,7 +228,7 @@ pub fn hint(state: State, output: &str) -> Option<&'static str> {
         State::Own(_) => None,
         _ if files => Some(
             "commands run in a sandbox: they can change files only in the project, $TMPDIR and \
-             caches, and not .git/config and .git/hooks. If this needs more, tell the user",
+             caches, and not .git/config, .git/hooks and .agents. If this needs more, tell the user",
         ),
         State::Offline if network => {
             Some("commands run in a sandbox without network. If this needs it, tell the user")
@@ -246,7 +246,7 @@ struct Access {
     /// Can be made again. Not all of them have to be there.
     caches: Vec<PathBuf>,
     /// In the others, but not to change: git runs what is in there or named there, and later
-    /// that is outside of the sandbox.
+    /// that is outside of the sandbox. And `.agents` tells later sessions what to do.
     fixed: Vec<PathBuf>,
 }
 
@@ -256,6 +256,7 @@ impl Access {
         let git: Vec<_> = work.iter().flat_map(|dir| git_directories(dir)).collect();
         let names = ["hooks", "config", "config.worktree"];
         let fixed = git.iter().flat_map(|dir| names.map(|name| dir.join(name)));
+        let fixed = fixed.chain(work.iter().flat_map(|dir| for_agents(dir)));
         let fixed = fixed.collect();
         for dir in git {
             if !work.iter().any(|known| dir.starts_with(known)) {
@@ -269,6 +270,15 @@ impl Access {
             fixed,
         }
     }
+}
+
+/// Where a project tells agents what to do. If that is a link, then where it leads to. bwrap
+/// cannot mount over a link, on macOS the link itself is forbidden too.
+fn for_agents(project: &Path) -> Vec<PathBuf> {
+    let dir = project.join(".agents");
+    let real = dir.canonicalize().ok().filter(|real| *real != dir);
+    let itself = (cfg!(target_os = "macos") || !dir.is_symlink()).then_some(dir);
+    itself.into_iter().chain(real).collect()
 }
 
 /// Where git keeps the repository of a directory. That is outside of it in a directory
@@ -603,6 +613,8 @@ mod tests {
                 let _ = stream.write_all(b"HTTP/1.0 200 OK\r\n\r\nhi");
             }
         });
+        fs::create_dir_all(p.place.cwd.join(".agents/skills")).unwrap();
+        fs::write(p.place.cwd.join(".agents/f"), "text").unwrap();
         let sh = |place: &Place, command: &str| {
             run("shell", json!({"command": command}), place)
                 .unwrap()
@@ -633,6 +645,9 @@ mod tests {
             "echo a >> .git/config".into(),
             "git config core.fsmonitor ./f".into(),
             "git config --worktree core.fsmonitor ./f".into(),
+            "echo a >> .agents/f".into(),
+            "echo a > .agents/skills/f".into(),
+            "rm -r .agents".into(),
             "echo a > ~/.yach-test-no".into(),
             "echo a > /tmp/yach-test-no".into(),
         ] {
@@ -644,6 +659,8 @@ mod tests {
         }
         let config = fs::read_to_string(p.place.cwd.join(".git/config")).unwrap();
         assert!(!config.contains("fsmonitor"), "{config}");
+        sh(&p.place, "mv .agents x");
+        assert_eq!(fs::read(p.place.cwd.join(".agents/f")).unwrap(), b"text");
         // What git does each day still works.
         let daily = format!("git switch -qc b && {git} commit -q --allow-empty -m y && git gc -q");
         assert_eq!(sh(&p.place, &daily).trim(), "[no output]");
@@ -680,6 +697,27 @@ mod tests {
         );
         p.place.is_home = true;
         assert_eq!(work(&p.place), [p.base.join("other")]);
+    }
+
+    /// A link in place of `.agents` neither breaks the sandbox nor opens what it leads to.
+    #[test]
+    fn a_link_for_agents() {
+        if let Err(why) = builtin::probe() {
+            assert!(std::env::var_os("CI").is_none(), "{why}");
+            return;
+        }
+        let mut p = Project::new();
+        p.place.sandbox = Sandbox::new(Setting::On, Vec::new()).into();
+        p.place.sandboxed = State::On;
+        fs::create_dir(p.place.cwd.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", p.place.cwd.join(".agents")).unwrap();
+        let sh = |command: &str| {
+            let args = json!({"command": command});
+            run("shell", args, &p.place).unwrap().text
+        };
+        assert_eq!(sh("echo a > f; cat f").trim(), "a");
+        assert!(sh("echo a > .agents/f").contains("exit code"));
+        assert!(sh("echo a > real/f").contains("exit code"));
     }
 
     #[test]

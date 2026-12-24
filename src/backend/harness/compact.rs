@@ -182,11 +182,19 @@ impl Turns {
                 "\n\nWhat the user asked before, word for word, the last one at the end:\n{prompts}"
             ));
         }
-        for dir in &self.place.others {
-            let (texts, _) = context::of_project(dir);
+        let (others, configured) = (&self.place.others, &self.place.configured);
+        // The instructions have those of the configuration, and they stay.
+        for dir in others.iter().filter(|dir| !configured.contains(dir)) {
+            let (texts, _) = context::of_project(dir, &self.place);
             let dir = dir.display();
             text.push_str(&format!(
                 "\n\n[yach: the user has added the project {dir}, you may work in it.]\n{texts}"
+            ));
+        }
+        for dir in configured.iter().filter(|dir| !others.contains(dir)) {
+            let dir = dir.display();
+            text.push_str(&format!(
+                "\n\n[yach: {dir} is no project any more. Its files need a yes of the user.]"
             ));
         }
         if plan::open(&self.plan) > 0 {
