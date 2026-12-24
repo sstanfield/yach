@@ -278,6 +278,7 @@ fn compose(block: &Block, text: &mut String, marks: &mut Marks, look: Look) {
         }
         Kind::Prompt => marks.style(0, Style::BOLD),
         Kind::Notice(Level::Error) => marks.style(0, Style::color(Color::Red)),
+        Kind::Notice(Level::Quiet) => marks.style(0, Style::DIM),
         Kind::Notice(Level::Info) => marks.style(0, Style::color(Color::Yellow)),
         // Markdown, or done above.
         Kind::Answer | Kind::Thought | Kind::Tool(_) => {}
@@ -768,7 +769,7 @@ impl Transcript {
             (Kind::Tool(_) | Kind::Thought, Part::Header) if folded => look.symbol("▸", "+"),
             (Kind::Tool(_) | Kind::Thought, Part::Header) => look.symbol("▾", "-"),
             (Kind::Prompt, Part::Body(0)) => look.symbol("❯", ">"),
-            (Kind::Notice(_), Part::Body(0)) => "!",
+            (Kind::Notice(Level::Info | Level::Error), Part::Body(0)) => "!",
             _ if chosen => look.symbol("▎", "|"),
             (Kind::Answer, Part::Body(0)) => turning.unwrap_or(" "),
             _ => " ",

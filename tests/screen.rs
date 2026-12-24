@@ -1081,3 +1081,13 @@ fn no_agent() {
     let screen = t.wait_for("code 1");
     assert!(screen.contains("cannot start the agent"), "{screen}");
 }
+
+/// The version is the first thing that is said, and it is no warning.
+#[test]
+fn starts_with_the_version() {
+    skip_without_tmux!();
+    let t = Tmux::demo(SIZE);
+    let screen = t.settled();
+    let first = screen.lines().next().unwrap().trim();
+    assert_eq!(first, format!("yach {}", yach::cli::VERSION));
+}

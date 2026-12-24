@@ -101,6 +101,8 @@ pub struct Ended {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
+    /// Good to know, but nothing to look at.
+    Quiet,
     Info,
     Error,
 }

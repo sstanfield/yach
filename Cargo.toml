@@ -1,10 +1,10 @@
 [package]
 name = "yach"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # About six months behind stable. Keep in sync with .github/workflows/ci.yml.
 rust-version = "1.97"
-description = "A terminal interface for coding agents."
+description = "A coding agent for the terminal that works with the model you choose."
 license = "MIT"
 readme = "README.md"
 # sl-liner and sl-console are git dependencies until their releases.

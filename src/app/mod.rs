@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::backend::{Backend, BackendError, EventSink};
+use crate::cli::VERSION;
 use crate::clock;
 use crate::config;
 use crate::log::{self, Log};
@@ -111,6 +112,7 @@ pub fn run(start: Start, options: Options) -> Result<(), String> {
     if let Some(id) = options.resume.clone() {
         state.want(Open::Load(id, options.cwd.clone(), None));
     }
+    state.notice(Level::Quiet, &format!("yach {VERSION}"));
     for warning in warnings {
         state.notice(Level::Error, &warning);
     }
@@ -133,7 +135,7 @@ pub fn run(start: Start, options: Options) -> Result<(), String> {
     };
     app.ui.hide_thoughts(options.hide_thinking);
     app.ui.set_commands(commands::names());
-    app.log.line("started");
+    app.log.line(&format!("yach {VERSION} started"));
     let started = Instant::now();
     let ended = panic::catch_unwind(AssertUnwindSafe(|| app.run(&mut parts)));
 
@@ -175,7 +177,9 @@ pub fn run(start: Start, options: Options) -> Result<(), String> {
         (_, message) => {
             let message = message.unwrap_or_default();
             log.line(&format!("panic: {message}"));
-            Err(format!("internal error, please report it: {message}"))
+            Err(format!(
+                "internal error in yach {VERSION}, please report it: {message}"
+            ))
         }
     }
 }

@@ -11,12 +11,33 @@ fn yach(args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn commit() -> Option<String> {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let is_ours = std::path::Path::new(dir).join(".git").exists();
+    let git = Command::new("git")
+        .args(["-C", dir, "log", "-1", "--format=%h"])
+        .output()
+        .ok()?;
+    let commit = String::from_utf8(git.stdout).ok()?;
+    (is_ours && git.status.success()).then(|| commit.trim().to_string())
+}
+
 #[test]
 fn version_and_help_go_to_stdout() {
     let version = yach(&["--version"]);
     assert!(version.status.success());
-    let expected = format!("yach {}\n", env!("CARGO_PKG_VERSION"));
-    assert_eq!(String::from_utf8(version.stdout).unwrap(), expected);
+    let version = String::from_utf8(version.stdout).unwrap();
+    let expected = concat!("yach ", env!("CARGO_PKG_VERSION"), " (");
+    assert!(version.starts_with(expected), "{version}");
+    assert!(version.contains(std::env::consts::OS) && version.contains("[rustc "));
+    assert_eq!(version.lines().count(), 1);
+    assert!(yach::cli::VERSION.starts_with(env!("CARGO_PKG_VERSION")));
+    // Built from a checkout it names the commit, elsewhere it does not guess.
+    if let Some(commit) = commit() {
+        assert!(yach::cli::VERSION.contains(&commit) && version.contains(&commit));
+    } else {
+        assert_eq!(yach::cli::VERSION, env!("CARGO_PKG_VERSION"));
+    }
 
     let help = yach(&["--help"]);
     assert!(help.status.success());

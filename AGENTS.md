@@ -1,7 +1,8 @@
 # yach: instructions for agents
 
-yach is a terminal interface for coding agents, in Rust. It drives other agents such
-as goose over ACP, and has a small harness of its own. Read `docs/DESIGN.md` before
+yach is a coding agent for the terminal, in Rust, with a harness of its own that works
+with any model. That is the main feature. It can also drive other agents such as goose
+over ACP. Read `docs/DESIGN.md` before
 changing structure or behavior; it has the requirements and their ids.
 `docs/HARNESS.md` and `docs/SANDBOX.md` are about the harness, `docs/CONFIG.md`,
 `docs/config.yaml` and `docs/TOOLS.md` are for users.
@@ -113,6 +114,19 @@ A task is finished only when all of these are true:
 
 If something cannot be finished, stop and say so. Do not lower a requirement to
 make it pass.
+
+## Version
+
+`version` in `Cargo.toml` goes up with the work, and the major number stays 0:
+
+- **minor** (0.2.0 to 0.3.0): something new, or something that works in another way,
+  also in the configuration or on the command line;
+- **patch** (0.2.0 to 0.2.1): fixes only. Documentation, tests and refactoring alone
+  need no new version.
+
+Raise it once for the commits that are pushed together, by the largest of their changes,
+in one of these commits and with `Cargo.lock` (`git show origin/main:Cargo.toml` has the
+last one). `build.rs` adds the commit, so two builds of a version can be told apart.
 
 ## Style
 

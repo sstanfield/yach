@@ -4,10 +4,10 @@ Status, 2026-12-23: milestones 0, 1 and 4 are done. 2 and 3 are built and tested
 a look at 2 in Terminal.app, and a day of real work with 3. Of what came after, 6 (MCP) and 7
 (an agent of its own) are built, see [HARNESS.md](HARNESS.md).
 
-yach is a terminal interface for coding agents, written in Rust (MIT license). It drives an
-external agent such as goose over the
-[Agent Client Protocol](https://agentclientprotocol.com), or its own small harness. Both sit
-behind one interface. For users there are
+yach is a coding agent for the terminal, written in Rust (MIT license). Its own harness is the
+main feature. It also drives external agents such as goose over the
+[Agent Client Protocol](https://agentclientprotocol.com), which came first, so much of this
+document is about them. Both sit behind one interface. For users there are
 [CONFIG.md](CONFIG.md), [TOOLS.md](TOOLS.md) and [SANDBOX.md](SANDBOX.md).
 
 Contents: [Goals](#1-goals) · [Decisions](#2-decisions) ·
@@ -66,6 +66,7 @@ terminal. Other threads never touch that state, they send events. What a backend
 shares between its own threads stays inside of it.
 
 ```
+build.rs           the version with the commit
 src/
   main.rs          wiring, exit codes
   cli.rs           command line arguments
@@ -605,6 +606,14 @@ suggests `/restart`. Each agent has a number, and events of an old one are ignor
 It is stopped on another thread, which yach waits for before it exits (A4).
 
 Updates for a session that is not the current one are ignored.
+
+### Version
+
+`build.rs` puts the branch, the commit and a `+` for changes that are not committed behind the
+version of `Cargo.toml`. The first line of the transcript, the log and a panic have that, for example
+`0.2.0 (main:1a2b3c4)`, and `--version` also the build, the system, the date and the compiler.
+Without git, or if the sources are only somewhere inside of another repository, it is the version
+alone. The handshakes of ACP and MCP get the plain number.
 
 ### Configuration
 

@@ -3,14 +3,17 @@
 use std::ffi::OsString;
 use std::fmt;
 
+/// The version and the commit, as `build.rs` found them.
+pub const VERSION: &str = env!("YACH_VERSION");
+
+/// What `yach --version` prints: also how, when and with what it was built.
+pub const VERSION_LONG: &str = env!("YACH_VERSION_LONG");
+
 /// What `yach --help` prints.
 pub const HELP: &str = "\
-yach, a terminal interface for coding agents
+yach, a coding agent for the terminal
 
 Usage: yach [OPTIONS] [-- AGENT [ARGUMENTS]]
-
-AGENT is a program that speaks the Agent Client Protocol on stdin and stdout.
-Without one it is the agent of the configuration file, or else: goose acp
 
 Options:
   -p, --print PROMPT  Send one prompt, print the answer and exit. Everything the
@@ -21,20 +24,11 @@ Options:
   --log-protocol      Write every message to and from the agent to a new file in
                       the state directory. It contains everything that is said.
   -h, --help          Print this help
-  -V, --version       Print the version
+  -V, --version       Print the version, with the commit it was built from
 
 The configuration file is $XDG_CONFIG_HOME/yach/config.yaml, by default
-~/.config/yach/config.yaml, or config.json there. All of it can be left out:
-
-  agent: goose                  # the one to start, \"yach\" is built in
-  agents:
-    goose: [goose, acp]
-    other: [other-agent, --its-argument]
-  editor: emacs                 # or vi
-  thinking: true                # show what the model thinks
-
-The agent \"yach\" reads and changes files and runs commands. It needs a model on a
-server with an OpenAI chat API:
+~/.config/yach/config.yaml, or config.json there. The agent \"yach\" needs a model
+on a server with an OpenAI chat API:
 
   agent: yach
   model: local                  # the one to start with
@@ -49,6 +43,10 @@ Its commands run in a sandbox of the system if there is one: they can read your
 files, but change only the project, temporary files and caches. /sandbox changes
 that, and \"sandboxes\" in the file can have programs of your own. All keys, with
 examples: https://github.com/sstanfield/yach/blob/main/docs/CONFIG.md
+
+AGENT is another agent to use instead, a program that speaks the Agent Client
+Protocol on stdin and stdout. Without one, and without \"agent\" in the file, yach
+runs: goose acp
 
 Files: the history of prompts, a log, and the sessions and long output of the
 agent \"yach\" are in $XDG_STATE_HOME/yach, by default ~/.local/state/yach. Only

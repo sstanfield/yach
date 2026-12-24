@@ -35,7 +35,7 @@ fn main() -> ExitCode {
     };
     let result = match action {
         Action::Help => print(cli::HELP),
-        Action::Version => print(concat!("yach ", env!("CARGO_PKG_VERSION"), "\n")),
+        Action::Version => print(&format!("yach {}\n", cli::VERSION_LONG)),
         Action::Run {
             agent,
             resume,
