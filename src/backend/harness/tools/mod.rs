@@ -422,6 +422,42 @@ pub mod tests {
         tool.run(&args, &intent, &job)
     }
 
+    /// docs/TOOLS.md has each tool with its arguments, no more and no less.
+    #[test]
+    fn the_documentation() {
+        let docs = include_str!("../../../../docs/TOOLS.md");
+        let helper = agent::Entry {
+            name: "h".into(),
+            model: "m".into(),
+            description: "d".into(),
+        };
+        let tools = Tools::new(true, &[helper], &[]).all;
+        let sections: Vec<_> = docs.split("\n### `").skip(1).collect();
+        assert_eq!(sections.len(), tools.len());
+        for tool in tools {
+            let spec = tool.spec();
+            let name = &spec.name;
+            assert!(
+                docs.contains(&format!("\n| [`{name}`](#{name}) |")),
+                "{name}"
+            );
+            let start = format!("{name}`\n");
+            let section = sections.iter().find(|text| text.starts_with(&start));
+            let section = section.unwrap_or_else(|| panic!("no section for {name}"));
+            let section = section.split("\n## ").next().unwrap();
+            let rows = section.lines().filter_map(|line| line.strip_prefix("| `"));
+            let mut described: Vec<_> = rows.filter_map(|row| row.split('`').next()).collect();
+            described.sort_unstable();
+            let mut known: Vec<_> = spec.input["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect();
+            known.sort_unstable();
+            assert_eq!(described, known, "{name}");
+        }
+    }
+
     #[test]
     fn specs_are_complete() {
         for tool in Tools::new(true, &[], &[]).all {

@@ -1,7 +1,8 @@
-# yach: plan for the built-in harness and its tools
+# yach: the built-in harness and its tools
 
-Status, 2026-12-24: steps 0 to 7 of section 7 are built, with several models, helpers at the same
-time, `/btw` and `/skills`. Step 8 is a plan. How to use it is in [CONFIG.md](CONFIG.md). This expands milestones 6 (MCP) and 7 (built-in
+Status, 2026-12-23: steps 0 to 7 of section 7 are built, with several models, helpers at the same
+time, `/btw` and `/skills`. Step 8 is a plan. How to use it is in
+[CONFIG.md](CONFIG.md) and [TOOLS.md](TOOLS.md). This expands milestones 6 (MCP) and 7 (built-in
 harness) of [DESIGN.md](DESIGN.md), section 9. Requirement ids here start with H.
 
 Facts about other programs come from reading their source on 2026-12-22 and 23, at the
@@ -10,20 +11,21 @@ says so.
 
 ## 1. Summary
 
-1. **Four tools are enough to start:** `read`, `write`, `edit`, `shell`. That is pi's
+1. **Four tools were enough to start:** `read`, `write`, `edit`, `shell`. That is pi's
    default set. goose has the same without a text `read` (it uses the shell).
 2. **The tools are the small part.** The larger part is around them: the loop, model
    streaming, repairing bad calls, limits on output, permissions, compaction, and stopping
-   processes. It has to be there from the first version.
+   processes. It was there from the first version.
 3. **Use standards at every edge:** OpenAI chat completions to the model, MCP for tools
    from outside, JSON Schema for arguments, `AGENTS.md` for instructions, Agent Skills for
    knowledge, and ACP's kinds of tools towards our own interface, which has them already.
 4. **A new tool should rarely be Rust.** In this order: a program that the shell can run,
    described by a skill; a command in the configuration; an MCP server; a built-in tool.
-5. **`rustls` is the one new dependency**, for hosted models. Search and other helpers run
+5. **`rustls` is the one new thing in the program**, with `rustls-graviola` and `webpki-roots`, for
+   hosted models. Search and other helpers run
    programs that are installed. The state of the decisions is in section 8.
-6. **`ui` does not change** for the first version. Everything needed is in `AgentEvent`:
-   tools, diffs, plans, permissions, options, usage, steering.
+6. **`ui` hardly changed.** Nearly everything needed was in `AgentEvent`: tools, diffs, plans,
+   permissions, options, usage, steering. H1 lists what was added, for any agent.
 
 ## 2. What others have
 
@@ -72,8 +74,8 @@ What this shows:
 | nowa/ri | 114,000 | 221 |
 | Dicklesworthstone/pi_agent_rust | 1,740,000 | 824 |
 
-Lines include tests and generated code. None is something to build on: yach has 14,000
-lines and 16 crates. They are useful for cases to test. qhkm/pi-rs is the readable one, its
+Lines include tests and generated code. None is something to build on: yach had 14,000
+lines and 16 crates then. They are useful for cases to test. qhkm/pi-rs is the readable one, its
 file tools are 80 to 730 lines each.
 
 ### Details worth copying
@@ -82,14 +84,14 @@ file tools are 80 to 730 lines each.
 |---|---|---|
 | Output limit | pi and opencode: 2,000 lines or 50 KiB. crush: 30,000 characters. codex: 10,000 tokens. pi keeps the start of files and the end of commands, crush both ends. A note says how to get the rest. | 2,000 lines or 50 KiB |
 | Cut output | Saved to a file whose path is in the note (pi, opencode, goose, crush) | Same, in the state directory |
-| Edit | Exact text that must be there once. `\r\n`, BOM, typographic quotes and spaces at line ends are forgiven, in that order. | Same |
+| Edit | Exact text that must be there once. `\r\n`, BOM, typographic quotes and spaces at line ends are forgiven, in that order. | Line ends, BOM, and copied line numbers. For other spaces the error names the line. |
 | Failed edit | goose adds a similar place from the file, and the lines of the matches when there are several | Same: the next try costs less |
 | Two edits of one file | pi, opencode: a queue or lock for each file | Run them one after another |
 | Several calls at once | pi: at the same time, unless one of them says it must be alone | In order. Only helpers run at the same time. |
 | Long commands | opencode: 2 min, then background. crush: 60 s, then background. pi: no limit. | 2 min, then stopped. `background` is there for longer ones. |
 | Bad arguments | opencode repairs them with the schema: `"20"` for 20, a list as a string, null for a missing field. crush repairs broken JSON and names of tools. | Both, see 4.3 |
 | Call written as text | crush finds an answer that is only a call in text, and asks again | Same: local models do this |
-| Loops | crush stops when more than 5 of the last 10 steps are the same call with the same result | Same |
+| Loops | crush stops when more than 5 of the last 10 steps are the same call with the same result | Told at 4 of the last 10, ended at 7 |
 | Full context | pi keeps 16,384 tokens free and the last 20,000 as they are, the rest becomes a summary with fixed headings. opencode: 15% free, at least 16,000. | As pi, for windows that are large enough |
 | Secrets | opencode's search agent asks before reading `*.env` | Same, for all |
 | Tools by model | opencode gives GPT-5 `patch` and all others `edit` and `write` | `edit` and `write` for all |
@@ -106,8 +108,8 @@ This is the choice with the most opinions and little data for our models:
 - In that test the forgiving match was never what made an edit succeed. Most failed edits
   had line numbers in the text to find, or text that was not in the file.
 
-**Decision:** exact replacement. **Consequence:** `read` shows no line numbers inside the
-text, since models copy them into edits. The note at the end says which lines were shown.
+**Decision:** exact replacement. At first `read` showed no line numbers, since models copy them into
+edits. Now it does, and `edit` accepts copied ones: section 9 has the numbers.
 
 ### Safety
 
@@ -127,6 +129,9 @@ programs for it exist (4.5).
 
 ## 3. Tools
 
+[TOOLS.md](TOOLS.md) has all ten tools with their arguments and limits, for users. Here is why they
+are so.
+
 ### Layer 1: the core
 
 Names are short and the most common ones, since models know them. Wrong names from other
@@ -134,10 +139,10 @@ harnesses (`bash`, `read_file`, `str_replace`) are mapped.
 
 | Tool | Arguments | Result | ACP kind | Permission |
 |---|---|---|---|---|
-| `read` | `path`, `offset?`, `limit?` | Text from that line, each with its number. The list of names for a directory. | read | free in the project, ask outside and for `.env` |
-| `write` | `path`, `content` | "Created src/a.rs (12 lines)" | edit | ask, or free in mode `edit` |
-| `edit` | `path`, `edits: [{old, new}]`, all or none | "Changed 2 places in src/a.rs, lines 10 and 40" | edit | as `write` |
-| `shell` | `command`, `timeout?` (seconds) | Output of both streams in order, exit code | execute | ask, or free in mode `auto` |
+| `read` | `path`, `offset?`, `limit?` | Text from that line, each with its number. The names in a directory. An image, if the model can see. | read | free in the project and the places of [SANDBOX.md](SANDBOX.md), section 2; ask elsewhere and for `.env` |
+| `write` | `path`, `content` | "Created src/a.rs (12 lines)" | edit | ask, free in `edit` and `auto`, refused in `plan` |
+| `edit` | `path`, `edits: [{old, new}]`, all or none | "Changed src/a.rs at lines 10, 40." | edit | as `write` |
+| `shell` | `command`, `timeout?` (seconds), `background?` | Output of both streams in order, exit code | execute | ask, or free in mode `auto` |
 | `grep` | `pattern`, `path?`, `glob?`, `ignore_case?`, `literal?` | Files, each with its lines and their numbers | search | as `read` |
 | `find` | `pattern`, `path?` | Names of files, sorted | search | as `read` |
 | `plan` | `steps: [{step, status}]`, all of them each time | "Noted, 1 of 3 steps done." | think | free |
@@ -152,7 +157,7 @@ Rules:
 - **read** puts the number and a tab before each line. `edit` accepts a text that was copied
   with them.
 - **read:** at most 2,000 lines or 50 KiB, the note gives the next `offset`. One line that
-  is longer is cut. Files that are not text give their size and type.
+  is longer is cut. A file that is not text is an error with its size.
 - **write** makes directories. It writes a temporary file next to the real one and renames
   it, keeps the mode, and follows a symbolic link to its target.
 - **edit** compares every `old` with the file as it was, not with the result of the edit
@@ -165,12 +170,13 @@ Rules:
   `old` shows that it knows the file, from a command maybe.
 - **Paths** are resolved with their links, also of files that do not exist yet, before the
   question. Before the change they are resolved again. `.git` is never written.
-- **`.env`** and its kind ask before a change as they do before reading, in every mode.
-- **What is wrong with an `edit`** tells something about the text of the file. For a file that
-  asks, the model learns it only after a yes.
+- **`.env`** and its kind ask before reading and before a change, also in `edit` and `auto`. So does a
+  change below `.agents`. In `plan` every change but in `$TMPDIR` is refused.
+- **What is wrong with an `edit`** tells something about the text of the file. For a file outside of
+  the project, a `.env` or one in `.agents` the model learns it only after a yes.
 - **Temporary files:** yach makes one directory when it starts, `yach-<pid>-<n>` in the
   directory of the system for them, with mode 0700. In there nothing asks, in any mode. Commands
-  have it as `TMPDIR`, and `read`, `write` and `edit` understand `$TMPDIR/name` too. So the
+  have it as `TMPDIR`, and all tools with a path understand `$TMPDIR/name` too. So the
   instructions need no path: it is another one after `--resume`, and the server would have to
   read the whole session again (H11). The rest of `/tmp` is outside as everything else. yach removes the directory at
   its end only if it is empty: the user may want what is in there.
@@ -180,16 +186,16 @@ Rules:
   when it ends. `process.rs` does this for a whole session already.
 - `edits` is a list, but one edit without a list is accepted too.
 
-**Without the shell.** `shell: off` in the configuration, or `/shell off` for a session, takes the
-tool `shell` away. The model is told, and the request does not have the tool any more. What is
-left are tools whose paths yach checks, so this gives some safety on a system without a sandbox.
+**Without the shell.** `shell: off` in the configuration, or `/shell off` for a session, takes the tools `shell` and `job`
+away. The model is told, and the request does not have the tool any more. What is left are tools whose paths yach checks, and what the user has configured: commands and MCP
+servers. So this gives some safety on a system without a sandbox.
 It is a command and no setting in the status line, since the interface has no field for it (H1).
 A session that is opened again still has it off. The list of tools is at the start of a request,
 so after a change the server reads all of it again.
 
 ### Layer 2: the next step up
 
-In the order of what they give for the work, by my judgement:
+All of it is built. This was the order, by what they give for the work, by my judgement:
 
 | | What | Why | Size |
 |---|---|---|---|
@@ -199,9 +205,9 @@ In the order of what they give for the work, by my judgement:
 | 4 | Commands from the configuration as tools | A tool without Rust and without a server | small |
 | 5 | MCP client over stdio | All other tools of the world. `rpc.rs` and `process.rs` are used again. | medium |
 | 6 | Background commands: `shell` with `background`, and `job` to read, wait and stop | Servers, watchers, long builds. Rules below. | medium |
-| 7 | `ask` | A question with up to 6 choices, or an answer in own words. The event and the panel of a permission do it with one more field: **the first change in `ui`**. Rules below. | medium |
+| 7 | `ask` | A question with up to 6 choices, or an answer in own words. The event and the panel of a permission do it with one more field. Rules below. | medium |
 | 8 | Images in `read` | Screenshots, for models that can see. Base64 by hand is short. Rules below. | small |
-| 9 | `agent` | A helper with an empty context, for searches. It can only read. The local server may do one request at a time, so it saves context and not time. Rules below. | medium |
+| 9 | `agent` | A helper with an empty context, for searches. It can only read. It saves context, and time too if the server can do several things at once. Rules below. | medium |
 
 **Rules for `grep` and `find`**, since they walk through directories and start other programs:
 
@@ -243,7 +249,7 @@ In the order of what they give for the work, by my judgement:
 **Rules for `ask`:**
 
 - It allows nothing. A permission is asked by yach and only by yach, and has another title.
-- In `auto` it waits as long as any question (10 min by default). Then, and for each one after it
+- In `auto` it waits as long as any question (10 minutes). Then, and for each one after it
   until the user is back, the model is told to decide itself and to say what it assumed (H15). The
   same with `--print`.
 - The description says when not to ask, since small models ask a lot.
@@ -263,9 +269,9 @@ In the order of what they give for the work, by my judgement:
 - **With `background` the model goes on over several steps.** The answer comes as a message with the
   next request. If the model has nothing else to do the turn waits for all of them, and goes on. A
   prompt of the user does not wait.
-- **The limit is per model**, `parallel` in the configuration, 4 without it: the server is the
-  bottleneck. With 1 the model waits for a helper on its own server, also if it wanted to go on.
-  Two entries of one server share the count.
+- **The limit is `parallel`** of the helper's model, 4 without it. All helpers of the session on the
+  same server count, also those of another entry: the server is the bottleneck. With 1 the model
+  waits for a helper on its own server, also if it wanted to go on.
 - They belong to the turn. When it ends in any other way they are stopped, and the model is told.
   After a crash too.
 - Only its last text comes back, and only that is in the file of the session. The user sees each
@@ -294,8 +300,9 @@ In the order of what they give for the work, by my judgement:
 **Rules for images:**
 
 - Only with `images: true` for the model. Nothing in the API says whether a model can see.
-- The kind comes from the first bytes, not from the name. PNG, JPEG, GIF and WebP up to 4 MiB, all
-  of them together 20 MiB in a request.
+- The kind comes from the first bytes, not from the name. PNG, JPEG, GIF and WebP
+  up to 4 MiB, from `read` and from MCP tools. All together 20 MiB as base64 in a request, about
+  15 MiB of files.
 - A result can only be text in this API. So the image is in a message of the user after the results
   of all calls, with its path. The file of the session has it too (H11).
 - It counts as 1,600 tokens, whatever its size. When room is made they go with the old results.
@@ -334,11 +341,11 @@ prompt -> context -> model stream -> text and thought events
   same feature that goose and opencode needed methods of their own for.
 - **Every call gets a result**, also when cancelled, refused or lost in a crash. Model
   servers refuse a history in which one is missing.
-- A turn stops after 100 steps, and sooner in a loop. When 4 of the last 10 calls were the
+- A turn stops after 100 steps, except in `auto`, and sooner in a loop. When 4 of the last 10 calls were the
   same with the same result, the model is told. At 7 the turn ends.
   Section 4.6 has what happens then.
-- What an answer that was cut off has in it as calls is not run. The model is told, twice in
-  a row at most.
+- Calls in an answer that was cut off do not run, each gets an error as its result. If such an answer
+  is empty the model is told, twice in a row at most. With only text the turn ends.
 - Prompts that nobody has read when a turn ends with an error go back to the interface, which
   sends them as the next prompt.
 
@@ -393,7 +400,7 @@ model this is the difference between an instant and many seconds for each step.
 
 ### 4.3 Calls that are not right
 
-Local models make more of these mistakes, so this belongs to the first version:
+Local models make more of these mistakes, so yach repairs some of them:
 
 1. Text that is not JSON: close what is open, remove a comma at the end. Nothing else.
 2. A wrong name: other case, or a known name from another harness.
@@ -408,7 +415,8 @@ command or a path is never repaired.**
 ### 4.4 Context
 
 - **The size** comes from the usage that the server reports, plus an estimate for what is new:
-  one token for 3 bytes. The window is `context` of the model in the configuration.
+  one token for 3 bytes. The window is `context` of the model in the configuration,
+  or else what the server's list says.
 - **Above the limit** yach makes room before the next request. The limit is the window minus
   16,384 tokens, or minus a quarter for small windows.
   1. Old results of tools are replaced by one line each, the oldest first, until two thirds of
@@ -420,7 +428,8 @@ command or a path is never repaired.**
 - **What always stays word for word:** the last 20,000 tokens, or a quarter of a small window. Never cut
   between a call and its result. Instructions are never part of a summary.
 - **What yach adds to a summary,** since models do not always copy well: the last prompts of the
-  user (up to 8 KiB), a plan with open steps, that the shell is off, the added projects with their instructions, and that a plan is wanted.
+  user (up to 8 KiB), a plan with open steps, that the shell is off, the added projects with
+  their instructions, that a plan is wanted, and what runs in the background: commands and helpers.
 - After it `write` does not replace a file that the model has not read again.
 - **If the server says that it is too long,** the window is smaller than we were told, or nobody
   told us. Then the same, once for each request. Every server has other words for this, so yach
@@ -452,7 +461,7 @@ The sandbox is what protects. The modes only say how often yach asks. They are o
   user allows can still change files.
 - The variables with keys are taken out of the environment of commands. That is no protection
   from a command that looks at yach's own process, a sandbox can be.
-- **`auto` asks about files outside of the project and `.env`,** as the other modes do. To
+- **`auto` asks about files outside of the project, `.env` and `.agents`,** as the other modes do. To
   refuse would surprise a user who is there and wants just that. It happens rarely.
   **A question waits for 10 minutes, then it counts as a no,** and the model goes on without it.
   After one without an answer the next ones are refused at once, until the user gives a prompt
@@ -460,12 +469,15 @@ The sandbox is what protects. The modes only say how often yach asks. They are o
   question waits for ever.
 - `auto` is allowed without the setting `sandbox` too: yach may be in a container or a virtual machine already. The status line
   shows the state.
-- Our own tools check paths, after links and `..` are resolved: the project, and more
-  directories from the configuration. `.git` is not written by them. They run inside of yach
-  and not in the sandbox, so this check is what limits them.
+- Our own tools check paths, after links and `..` are resolved: the
+  project, directories from the configuration, and places that yach knows. `.git` is not written by
+  them. `read`, `write` and `edit` run inside of yach and not in the sandbox, so this check is what
+  limits them.
 - **No lists of commands.** "Always" is for the session, and covers either exactly this
   command or file, or all commands, or all files of the project for `write` and `edit`
-  together. Outside of the project only one file at a time.
+  together. Outside of the project: to read this, its directory or
+  everything; to change this file, or to add its directory as a project. For an MCP tool: every use
+  of it.
 - **Project files that run something** (commands, MCP servers) load only after the user has
   trusted the directory. `AGENTS.md` loads always, as in all of them.
 
@@ -495,7 +507,8 @@ but the network cannot be off then, since the model is reached through it.
 
 Work should go on without the user as far as it can. In every mode:
 
-- A server that is away or busy: try again with growing pauses, for up to an hour.
+- A server that is away or busy: try again with growing pauses, for up to an hour. One
+  that has never answered gets 3 tries: its address may be wrong.
 - A full context: compact and go on.
 - A loop: first tell the model, stop only if it goes on.
 
@@ -517,7 +530,8 @@ of the model.
 
 One file for each session with one JSON object on a line, only ever appended to: `meta`,
 `prompt`, `note` (what yach told the model), `answer` with its calls, `result`, `project`,
-`cleared` and `summary` (4.4). An answer is written before its calls run. A line that is cut off by a crash is
+`cleared` and `summary` (4.4), `image` and `unseen` (one that the server did not take), and `helper`,
+the answer of one in the background. An answer is written before its calls run. A line that is cut off by a crash is
 ignored, and a call without a result gets one that says that nobody knows whether it ran.
 Loading sends the usual events, so `/sessions` and `--resume` work as they are. Mode 0600, as
 the log.
@@ -578,33 +592,34 @@ those of MCP, so moving to a server later is easy.
 
 - **A path outside is refused** and not asked about: there is one question for a call, and a yes to
   the path would be one to the command too.
-- **`ask: false` and `sandbox: false` count only in the user's own file.** The model can write the
+- **`ask: false` and `sandbox: false` can be only in the user's own file.** With one of them in the
+  file of a project nothing in it is used, and yach says so. The model can write the
   one of the project from a command, and would be free in the next session.
 - **Trust** is a list in the configuration. A question would be nicer, but needs a place to keep
   the answer.
 
 **C. MCP.** `mcpServers` in the form that all clients share (`command`, `args`, `env`). Tools
-are named `mcp__server__tool`. They always ask, unless allowed by name: what a server says
+are named `mcp__server__tool`. They ask, except in `auto`, unless allowed by name: what a server says
 about its own tools is only a hint. Output goes through the same limits.
 
 The protocol **changed a lot on 2026-07-28**: no handshake and no session, the version is in
 every request, a server never sends requests, and Roots, Sampling and Logging are deprecated.
 So:
 
-- Support both. Most servers will speak the older one (2025-11-25 and before) for a long time.
+- yach supports both. Most servers will speak the older one (2025-11-25 and before) for a long time.
 - The specification says to try `server/discover` first and fall back. pi does it the other
   way round: `initialize` first, because older Python servers stop answering after a request
-  they do not know. **Do as pi**, with a field in the configuration for the new one only.
-- Tools only: no resources, prompts, Sampling or Roots. A result `input_required` becomes an
-  error. `ask` could show it now, but that is a step of its own: a server sends a form with a
+  they do not know. **yach does as pi**, with a field in the configuration for the new one only.
+- Tools only: no resources, prompts, Sampling or Roots. A result `input_required` that wants something
+  from the user becomes an error, one that only gives a `requestState` is sent again. `ask` could show it now, but that is a step of its own: a server sends a form with a
   schema.
 - With more than about 20 tools their schemas fill a small context. Others load them on
-  demand through a search. First version: a field for the tools to use, and a warning with
-  the estimated tokens, from 5,000 on.
+  demand through a search. yach has a field for the tools to use, and warns with the estimated
+  tokens from 5,000 on.
 - **"Always" is for one tool**, with any arguments. "All commands" does not cover it, since a
   server can do things that no sandbox limits, such as closing a ticket.
 - **The tools are fixed when the session has started** (H11): the first request waits for the
-  servers. `/project` and `/shell` do not wait. News of a server about its list are ignored.
+  servers. `/project`, `/shell`, `/jobs` and `/skills` do not wait. News of a server about its list are ignored.
 - Sessions in the same directory share a server. It starts again if it has ended, and if the
   sandbox or the projects of the session change, since a sandbox cannot be changed from outside.
 - A server that hangs costs one call its time limit. One that floods is stopped after 64 MiB
@@ -618,10 +633,10 @@ So:
 pub trait Tool: Send + Sync {
     fn spec(&self) -> &Spec;                       // name, description, JSON Schema, kind
     /// How to show a call without a look at the files: also one of an old session.
-    fn view(&self, args: &Value, at: &Place) -> Intent;
+    fn view(&self, args: &Value, place: &Place) -> Intent;
     /// What it would do, for the question and the title. No side effects.
-    fn plan(&self, args: &Value, at: &Place) -> Result<Intent, ToolError>;
-    /// Do it. Looks at `job.cancelled()` and sends output while it runs.
+    fn plan(&self, args: &Value, place: &Place) -> Result<Intent, ToolError>;
+    /// Do it. Looks at `job.cancel` and sends output while it runs.
     fn run(&self, args: &Value, intent: &Intent, job: &Job) -> Result<Output, ToolError>;
 }
 ```
@@ -629,9 +644,11 @@ pub trait Tool: Send + Sync {
 - What a call needs has no default, so a tool that does not say it does not compile. (It was
   "nothing" at first: a check that was forgotten would have been a yes.)
 - `plan` is called right before a call runs, since the calls before it may have changed things.
-- `Intent` has the title, places, diffs, what it needs (nothing, run, write, read or write outside),
+- `Intent` has the title, places, diffs, what it needs (nothing, run, use a tool
+  of a server, write, read or write outside),
   and the file without links: what was allowed is what is opened. **Only the loop decides about permission**, never the tool.
-- `Output` has the text for the model, and content for the interface (diffs) apart from it.
+- `Output` has the text for the model, images, and whether it was stopped. The diffs for the interface
+  are in `Intent`.
 - `ToolError` is text for the model, and says what to do next.
 - Commands from the configuration and MCP tools implement it too: three real users of the
   trait, as the rule about abstractions wants.
@@ -639,7 +656,8 @@ pub trait Tool: Send + Sync {
 
 Checklist for a built-in tool: description of at most three sentences; the schema refuses
 unknown fields; limits; cancel within a second; a test for each error that a model can cause;
-a row in section 3; the size of all specs in tokens has a limit in a test (H12).
+a row and a section in
+[TOOLS.md](TOOLS.md), which a test compares with the code; the size of all specs in tokens has a limit in a test (H12).
 
 ## 6. Where it goes
 
@@ -649,7 +667,7 @@ backend/
     mod.rs        Backend: commands in, events out
     turn.rs       the loop
     context.rs    messages, their size, what is left out, prompt
-    compact.rs    when room is made, and the summary
+    compact.rs    when room is made, and the summary. summary.md is the question for it
     agent.rs      helpers: threads, limits and their loop. agent.md are their instructions
     client.rs     asks a model, for the session and each helper
     image.rs      kinds and limits of images
@@ -664,6 +682,7 @@ backend/
     model/
       http.rs     HTTP/1.1 and its stream, over TCP, rustls or curl
       chat.rs     OpenAI chat completions
+      mod.rs      what a model is
     tools/
       mod.rs      Tool, registry, limits
       read.rs write.rs edit.rs shell.rs plan.rs, and files.rs for what they share
@@ -682,9 +701,7 @@ harness only sends old and new text, as goose does.
 **Used again as it is:** `Backend`, the events, `process.rs` (stopping everything a command
 started), `rpc.rs` (framing for MCP), `config.rs`, the contract tests, `examples/demo.rs`.
 
-**Estimate:** 4,500 to 6,000 lines with tests for steps 1 to 4, against 14,000 now. This is
-a guess from the sizes above. pi's file
-and shell tools with their helpers are about 4,000 lines of TypeScript, its loop 950.
+
 
 ## 7. Steps
 
@@ -705,7 +722,7 @@ tested by the local model. Killed in the middle, the session loads and goes on.
 without a question, and nothing is written outside of the project.
 *Done on 2026-12-23*, with the rules for places and `/project add` and `remove` of
 [SANDBOX.md](SANDBOX.md). On by default, not only as an example. `/project switch` and `back`
-come next, as a small step of their own.
+were planned with them and are not built.
 
 **Step 4. Context.** Compaction, `/compact`, loop detection. Exit: a task that needs three times
 the window ends well. *From here it can be used for daily work.*
@@ -726,14 +743,14 @@ its own, when missed in daily use. *Done on 2026-12-23*, see section 9. The owne
 step 7. An ACP agent as a helper was in this plan and is out: it has tools of its own, so "can only
 read" cannot be promised, and nothing needs it. Open:
 
-- **Helpers that change files.** Two at once in one directory get in each other's way. Each one needs
-  a git worktree, or only one may write.
+- **Helpers that change files.** Two at once in one directory get in each other's way. Each one needs a git worktree, or only one may write.
+- **`/project switch` and `back`**, from step 3: SANDBOX.md, section 3.
 
 ### Requirements
 
 | ID | Requirement | Check |
 |---|---|---|
-| H1 | No change in `ui` or `model` up to step 6. Two were made, for any agent: a question goes when its tool has ended, and an option of the category `sandbox` is in the status line. Step 7 adds the question of `ask`, and the event for the conversation of a helper, also for any agent. | `git diff` over the milestones |
+| H1 | No change in `ui` or `model` up to step 6. Two were made, for any agent: a question goes when its tool has ended, and an option of the category `sandbox` is in the status line. Step 7 adds the question of `ask`, and the event for the conversation of a helper, and `/btw` a conversation on the side, also for any agent. | `git diff` over the milestones |
 | H2 | Every call in the history has exactly one result, whatever happens. | random test: cancel, crash, refusal and bad calls at every step |
 | H3 | Cancel ends the turn within 1 s, and no process of a command is left. Those in the background end with the session, in the same way. | test with a command that ignores `SIGTERM`, for both |
 | H4 | A tool that needs permission does nothing before the answer. Not by a repair, a link, `..`, or a second call in the same step. | tests for each |
@@ -741,9 +758,9 @@ read" cannot be promised, and nothing needs it. Open:
 | H6 | `edit` changes nothing but the places it names: line ends, BOM, mode and the last newline stay. | random test against a simple reference |
 | H7 | A file that changed after it was read is not overwritten. | test |
 | H8 | Any bytes from the model or a tool give an error for the model or the user, never a panic or endless memory. | random bytes at the stream, the arguments and the output |
-| H9 | A result is at most 50 KiB in the context, and all of it is in a file. | test with 100 MB of output |
+| H9 | A result is at most 50 KiB in the context, and a short note. All output of a command or an MCP tool is in a file, up to 256 MiB. | test with 100 MB of output |
 | H10 | The key of a server is never in arguments of a process, the log, the session or the environment of a tool. | test that looks for it |
-| H11 | The start of the request stays the same bytes for the whole session, except where room is made (4.4). | test that compares requests, also after a session was opened again |
+| H11 | The start of the request stays the same bytes for the whole session, except where room is made (4.4) and when the shell is turned on or off. | test that compares requests, also after a session was opened again |
 | H12 | The instructions and all built-in tools, of both layers, are at most 1,500 tokens (estimated as bytes / 4). | test |
 | H13 | A project that is not trusted starts nothing by itself. | test |
 | H14 | A session loads after a crash at any byte of its file. | test that cuts the file at every byte |
@@ -757,9 +774,9 @@ read" cannot be promised, and nothing needs it. Open:
 |---|---|---|
 | 1 | HTTPS for hosted models | **Decided: `rustls` with `graviola`,** as the feature `tls`, on by default. Without it, yach runs `curl` for `https` addresses. |
 | 2 | Local server | **Decided: the same client** over plain TCP |
-| 3 | Search in layer 2 | **Decided: run `rg`**, else `git grep` |
+| 3 | Search in layer 2 | **Decided: run `rg`**, else `git`, else `grep` and `find` |
 | 4 | Sandbox | **Decided: programs that exist,** as a prefix. Ours is on by default, and the user can define others by name, with examples that a test runs. No setuid program and no sandbox of our own. The network is part of it. |
-| 5 | Default mode | **Decided: `ask` at first.** The aim is to work on without questions, inside a sandbox, and no lists of commands. The modes are in 4.5 and the rules for `auto` in 4.6. |
+| 5 | Default mode | **Decided: `ask`.** The aim is to work on without questions, inside a sandbox, and no lists of commands. The modes are in 4.5 and the rules for `auto` in 4.6. |
 | 6 | Order | **Decided: steps 0 to 4 before MCP** |
 
 **One HTTP client, three ways to connect.** Plain TCP, `rustls`, or `curl -i --raw --http1.1`,

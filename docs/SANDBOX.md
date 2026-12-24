@@ -32,7 +32,7 @@ file really is. The first line that fits counts:
 | `.env`, `.env.*` (not `.example`, `.sample`, `.template`) | asks | refused | asks | asks |
 | `.agents` in a project | free | refused | asks | asks |
 | In a project | free | refused | asks | free |
-| The directory for temporary files, `$TMPDIR` | free | refused | free | free |
+| The directory for temporary files, `$TMPDIR` | free | free | free | free |
 | Places of section 2, and yach's files with long output | free | refused | asks | asks |
 | Everything else, also the rest of `/tmp` | asks | refused | asks | asks |
 
@@ -40,19 +40,21 @@ file really is. The first line that fits counts:
 counts as a no and the work goes on. After one without an answer the next ones are refused at
 once, until the user does something in the session.
 
-An answer can be for once, or for more until yach ends: reading a directory or everything, one
-file, or all files of the projects. For changes outside of them there is no "all".
+An answer can be for once, or for more in this session: reading a directory or everything, one file,
+or all files of the projects. "Everything" includes `.env` files. `/new`, a restart or opening the
+session again ends that. For changes outside of them there is no "all".
 
 `grep` and `find` ask as `read` does for the place where they start. They do not follow links, and
-`grep` leaves out `.env` and its kind. They run `rg`, `git` or `grep` with arguments that yach
+`grep` leaves out `.env` and its kind. They run `rg`, `git`, or `grep` and `find` with arguments that yach
 makes, in the sandbox if there is one.
 
 Accepted for now: `read`, `write` and `edit` say whether a file outside exists, before you are
 asked. A question for each file that is not there would be worse.
 
 **Without a sandbox** there is `/shell off`, or `shell: off` in the configuration. Then the model
-has only the built-in tools, and this table is all that it can do. Commands that are tools in your
-configuration stay, see [CONFIG.md](CONFIG.md). Commands that run in the background already go on,
+has the built-in tools without `shell` and `job`, and for those this table is all that they can do.
+Your own `tools` and MCP servers stay, and mostly yach cannot check what they do, see
+[CONFIG.md](CONFIG.md). Commands that run in the background already go on,
 `/jobs` shows them. They also keep the sandbox that they were started with.
 
 ## 2. The rules for places
@@ -91,7 +93,10 @@ read: [~/notes]
 write: [~/work/sl-liner]
 ```
 
-A directory in `write` is a project as the first one is. It cannot be the home directory or above
+A directory in `write` has the rules of a project, for the tools and for the sandbox. **The model is
+not told about it**, and does not get its `AGENTS.md` and skills: name it in a prompt or in your
+instructions. `/project add` tells it, for a directory that is not in
+`write` already. One in `write` cannot be the home directory or above
 it.
 
 `.env` asks in these places too.
@@ -115,14 +120,15 @@ it as `TMPDIR`, the built-in tools understand `$TMPDIR/name`, and nothing in it 
 ### Inside of the project
 
 - `.git` stays refused for changes.
-- `.agents` asks before a change, in every mode. What is in there tells later sessions what to
+- `write` and `edit` ask before a change in `.agents`, also in `edit` and `auto`, and refuse it in
+  `plan`. **Commands can change it**, the sandbox does not protect it. What is in there tells later sessions what to
   do, and can start programs (`.agents/yach.yaml`). Free to read.
 - `AGENTS.md` is a file like others: to change it is normal work.
 
 ### Starting in the home directory
 
-If the project is the home directory or above it, nothing is free: every file asks. yach says
-so at the start.
+If the project is the home directory or above it, it does not count as one: its files ask. The places
+above, `$TMPDIR` and directories of the configuration stay free. yach says so at the start.
 
 ### Links
 
@@ -130,10 +136,13 @@ A place is free by where a file really is. A skill in `~/.agents/skills` or `~/.
 be a link to somewhere else: when a session starts, the real directory of each one becomes free to
 read as well. Not for the skills of a project: with a link it could open anything.
 
+`AGENTS.md` or `CLAUDE.md` of a project is given to the model at the start without a question, **also
+if it is a link to a file outside**. Look at that in a project that you do not trust.
+
 ### Answers for a directory
 
 **Decided:** a question about reading outside has the answer "Allow to read all of DIR",
-until yach ends. The directory is the root of the repository that the file is in, or else the
+for this session. The directory is the root of the repository that the file is in, or else the
 one with the file. It is never the home directory or above it: then there is no such answer, and
 none for a file with passwords either.
 
@@ -168,7 +177,7 @@ Two needs, and both are wanted:
   to a question. The model cannot.
 - Its `AGENTS.md` comes as a new message, with the directory it is for. The start of the prompt
   stays the same, so the server keeps what it has read (H11).
-- Commands start in the first project, as now. The model is told to use `cd` for the other.
+- Commands start in the first project, and the model is told so.
 - **Decided:** it is kept in the session, and there again after `--resume`, until it is removed.
   yach names the added projects at the start. The mode and other answers are not kept. If the
   directory is gone, yach says so and goes on without it.
@@ -240,7 +249,7 @@ configuration gets no command without it.
 
 | A command can | `on` | `offline` | `off` |
 |---|---|---|---|
-| change the projects, and the git repositories that they are in | yes | yes | yes |
+| change the projects, and the `.git` of the repository that they are in | yes | yes | yes |
 | change `$TMPDIR` and caches | yes | yes | yes |
 | change `.git/hooks` and `.git/config`: git runs what is there later, outside | no | no | yes |
 | change anything else, also `/tmp` | no | no | yes |
@@ -272,6 +281,12 @@ Known limits:
 
 - Only the repository of a project itself has its hooks and `config` protected. Submodules, and
   repositories that commands make or that are further down, do not.
+- **`.git/hooks` and `.git/config` are protected from accidents, not from a trick.** A command can
+  rename `.git`, change what is in it, and put it back: tried, on macOS that works, on Linux with a
+  copy. On Linux only what exists is protected: without a `hooks` directory a command can make one.
+- **`.agents` is not protected**, see section 2.
+- On Linux a cache can be changed only if its directory is there. The first `npm install` for example
+  cannot make `~/.npm`.
 - **Reading secrets.** To hide `~/.ssh` would break `git push` over ssh, so it is not hidden. The
   examples below do that.
 - **Unix sockets are a way out.** With the socket of docker a command can start programs outside.
@@ -298,14 +313,15 @@ directory where it was started, with the same environment, and give back its exi
 | `{cwd}` | The directory of the session |
 | `{tmp}` | The directory for temporary files, `$TMPDIR` |
 | `{home}`, or `~/` at the start of a word | Your home directory |
-| `[..., "{project}", ...]` | A list inside of the list is there once for each directory. `{project}`: all projects, and git repositories that they are in |
+| `[..., "{project}", ...]` | A list inside of the list is there once for each directory. `{project}`: all projects, and the `.git` of their repository if that is outside of them |
 | `[..., "{cache}", ...]` | The caches from above. Not all of them have to exist. |
 | `[..., "{protected}", ...]` | `hooks`, `config` and `config.worktree` of these git repositories. Not all of them have to exist. |
 | `{n}` | In such a list: the number of the directory, from 1 |
 
 The quotes are needed: `{` means something in YAML.
 
-**Example for Linux.** The same as `on`, but commands cannot see `~/.ssh`:
+**Example for Linux.** The same as `on`, but commands cannot see `~/.ssh`. That directory has to be
+there, else `bwrap` refuses and nothing runs:
 
 ```yaml
 # Linux
@@ -366,8 +382,8 @@ sandboxes:
   is there and `.git/config` is protected is up to you.
 - It does not try the program when it starts, only whether it is there. If it is not, yach says so
   and no command runs. If it fails later, the command fails.
-- `grep`, `find`, your `tools` and MCP servers start with it too. In a container the image needs
-  `rg`, `git` or `grep` at the same path as your machine. For a tool or a server there is
+- `grep`, `find`, your `tools` and MCP servers start with it too. In a container the image needs `rg`
+  or `git` at the same path as your machine, if you have them. For a tool or a server there is
   `sandbox: false`.
 - `read`, `write` and `edit` do not go through it. They are part of yach, and section 1 holds.
 
@@ -381,21 +397,3 @@ outside, git, the network with and without, exit codes, and that nothing stays b
 limit. The two examples for your own program are taken from this document and run by
 `the_examples_of_sandboxes` in `tests/harness.rs`, each on its system. By hand on 2026-12-23, macOS 15: a local model ran `cargo test` of yach in it, with all
 tests and without a question, and could not write to the home directory.
-
-### A shell of our own, with limits
-
-An idea of the owner: the POSIX shell from sl-sh, with restrictions. Looked at on 2026-12-23. **It
-cannot be the sandbox:**
-
-- A shell decides what it opens itself, for `>` and `cd`, and which programs it starts. What a
-  program does then, it does not see. `rm`, `cargo`, `python` and `git` are all programs, and
-  they do nearly all of the work.
-- To limit which programs start would be a list of names, which was decided against. And
-  `python -c` or a build script does everything else anyway.
-- Only the kernel can limit a program and what it starts. That is what both programs use, and it
-  does not matter which shell runs in it.
-
-What it could be good for, later and apart from this: it **reads** a command as a shell does.
-So a question could show which programs start and which files `>` replaces, also in a long
-command. That needs its parser alone (`posix/parse.rs` and `ast.rs`, 4,700 lines), and is a help
-for the user, not a limit.

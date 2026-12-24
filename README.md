@@ -40,7 +40,7 @@ several models, tools of your own, MCP servers and skills.
 | Ctrl-O | Fold, copy and select with the keyboard |
 | Ctrl-C, or Esc twice | Stop the agent |
 | Ctrl-D | Quit |
-| `/btw question` | Ask something on the side while the agent works. Esc closes it. |
+| `/btw question` | Ask something on the side while the agent works. Esc closes it. Only with yach's own agent. |
 | `/agents` | Watch a subagent |
 | `/sessions` | Go back to an old session |
 
@@ -51,11 +51,13 @@ terminal selects by itself.
 ## yach's own agent
 
 It reads and changes files, runs commands, gives searches to subagents and keeps its sessions.
+[docs/TOOLS.md](docs/TOOLS.md) lists its tools.
 
 - **Modes:** `/mode plan`, `ask` (the default), `edit` and `auto` say what needs a question.
 - **Sandbox:** commands run in one by default, with `sandbox-exec` on macOS and `bwrap` (package
   `bubblewrap`) on Linux. They can change only the project, temporary files and caches, but read
-  all of your files. `/sandbox` shows and changes it, and you can define your own.
+  all of your files. If there is none, yach warns and commands run without one.
+  `/sandbox` shows and changes it, and you can define your own.
   [docs/SANDBOX.md](docs/SANDBOX.md) says what it does and what it does not.
 - **Skills:** `/skills` lists them, from `.agents/skills` in the project, `~/.agents/skills` and
   `~/.claude/skills`.

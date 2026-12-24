@@ -81,7 +81,7 @@ tools:
         file: {type: string}
         count: {type: integer}
       required: [file]
-    paths: [file]         # checked: only files of the project
+    paths: [file]         # checked: what "read" may read without a question
     kind: search
     ask: false            # no question
     sandbox: true

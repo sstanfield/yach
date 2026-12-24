@@ -1,0 +1,189 @@
+# The tools of yach's own agent
+
+What the model can do when the agent is `yach`. Other agents, such as goose, bring their own tools,
+and yach only shows them.
+
+You do not call these yourself: you say what you want, and the model picks. Each call is a line in
+the transcript. A click on it, or Ctrl-O and Enter, shows its arguments and its result.
+
+| Tool | What it does | Needs a yes |
+|---|---|---|
+| [`read`](#read) | Shows a file, an image or the names in a directory | outside of the project |
+| [`write`](#write) | Creates a file, or replaces all of it | yes |
+| [`edit`](#edit) | Changes places in a file | yes |
+| [`grep`](#grep) | Searches for text in files | outside of the project |
+| [`find`](#find) | Finds files by name | outside of the project |
+| [`plan`](#plan) | Writes down the steps of longer work | no |
+| [`ask`](#ask) | Asks you something | no |
+| [`agent`](#agent) | Gives a search to a helper | no |
+| [`shell`](#shell) | Runs a command | yes |
+| [`job`](#job) | Looks after a command in the background | no |
+
+More of them come from [you or a project](#more-tools).
+
+## When you are asked
+
+The last column is about the mode `ask`, where a session starts. `/mode` changes it:
+
+| | `plan` | `ask` | `edit` | `auto` |
+|---|---|---|---|---|
+| `read`, `grep`, `find` in the project | free | free | free | free |
+| The same in other places | asks | asks | asks | asks |
+| `write`, `edit` in the project | refused | asks | free | free |
+| The same in other places | refused | asks | asks | asks |
+| `shell`, your own tools, MCP | asks | asks | asks | free |
+
+- A file such as `.env` always asks, also in the project, and `.agents` asks before a change. `.git`
+  is never changed by `write` and `edit`. In `$TMPDIR` nothing else asks, also in `plan`.
+- Some other places are free to read, such as the source of libraries. [SANDBOX.md](SANDBOX.md) has
+  the exact rules.
+- An answer can be for once, or for longer. The longer ones are for this session and end with yach.
+- In `auto` a question waits for 10 minutes and counts as a no then. In the other modes it waits.
+- **Commands run in a sandbox**, and yach checks the paths of the other tools itself.
+
+## Files
+
+`path` starts at the project, or is absolute. `$TMPDIR/name` is a file in the directory for temporary
+files. `~` is not known.
+
+### `read`
+
+| Argument | |
+|---|---|
+| `path` | The file or directory |
+| `offset` | The first line to read, from 1 |
+| `limit` | How many lines |
+
+- At most 2,000 lines or 50 KiB at once. The end says where to go on.
+- Each line has its number and a tab in front. Other files than text give an error with their size.
+- **Images** only for a model with `images: true` in the [configuration](CONFIG.md#a-model): PNG,
+  JPEG, GIF and WebP up to 4 MiB.
+
+### `write`
+
+| Argument | |
+|---|---|
+| `path` | The file. Directories that are missing are made. |
+| `content` | All of its text |
+
+A file that is there is only replaced if the model has read it, and if it did not change since. So
+it does not overwrite what you type in an editor at the same time.
+
+### `edit`
+
+| Argument | |
+|---|---|
+| `path` | The file |
+| `edits` | A list of `old` and `new`: a text that is in the file, and what takes its place |
+
+- Each `old` has to be there exactly once. If one does not fit, nothing is changed.
+- Line ends stay as they are in the file.
+- It refuses a file that changed since the model read it, and one over 16 MiB.
+
+### `grep`
+
+| Argument | |
+|---|---|
+| `pattern` | A regular expression |
+| `path` | A directory or a file, else the project |
+| `glob` | Only files with such a name: `*.rs`, `src/**/*.{c,h}` |
+| `ignore_case` | Capitals do not matter |
+| `literal` | `pattern` is plain text |
+
+- At most 200 lines, 400 bytes of each, and 60 seconds.
+- `.git` and files such as `.env` are left out, and what `.gitignore` names. A `path` in an ignored
+  directory searches there. Links are not followed.
+- It runs `rg` if that is installed, else `git grep`, else `grep`. With `rg` it is faster and knows
+  more expressions, such as `\d`.
+
+### `find`
+
+| Argument | |
+|---|---|
+| `pattern` | `*.rs`, or with a slash about the path: `src/**/test_*` |
+| `path` | The directory, else the project |
+
+At most 500 names of files, no directories. What is left out is as for `grep`, but names such as
+`.env` are shown.
+
+## Work
+
+### `plan`
+
+| Argument | |
+|---|---|
+| `steps` | A list of at most 50, each with `step` and `status`: `pending`, `in_progress` or `completed` |
+
+It is in the transcript, and the status line counts the steps. In `auto` the model is reminded if it
+stops while steps are open. This is not the mode `plan`.
+
+### `ask`
+
+| Argument | |
+|---|---|
+| `question` | What it wants to know |
+| `choices` | Up to 6 answers |
+
+You choose one or write your own. It allows nothing: a permission is always asked by yach. If nobody
+answers in `auto`, and with `--print`, the model decides and says what it assumed.
+
+### `agent`
+
+| Argument | |
+|---|---|
+| `task` | What to find out. The helper knows nothing else. |
+| `background` | The model goes on meanwhile |
+| `helper` | Which one, only there if the configuration has some |
+
+- A helper has a context of its own and only `read`, `grep` and `find`. It asks nothing: what would
+  need a yes is refused. Only its answer comes back.
+- Several work at the same time. How many, and with which models, is in
+  [CONFIG.md](CONFIG.md#helpers).
+- `/agents` lists them, to watch one.
+
+## Commands
+
+### `shell`
+
+| Argument | |
+|---|---|
+| `command` | What `sh -c` runs, in the directory of the session |
+| `timeout` | Seconds until it is stopped, 120 without it, at most 3600 |
+| `background` | It goes on, and `job` looks after it |
+
+- Each call is a new shell: `cd` and variables are gone after it. There is no input and no terminal,
+  so a program that asks for something fails or ends.
+- The model gets the last 2,000 lines or 50 KiB, and the exit code. All of a long output is in a file
+  in `~/.local/state/yach/outputs`, for 7 days.
+- What a command leaves running is stopped when it ends, except in the background.
+- It does not see the variables with the keys of your models (`key_env`).
+- **`/shell off`** takes `shell` and `job` away for a session, `shell: off` in the configuration for
+  all of them.
+
+### `job`
+
+| Argument | |
+|---|---|
+| `id` | The number from `shell` |
+| `action` | `read`: what is new. `wait`: the same when it ends. `stop`: end it. |
+| `timeout` | Seconds for `wait`, 60 without it, at most 3600 |
+
+At most 8 run at once. They belong to the session and end with it. The model is told when one ends,
+with its next request. You see them with `/jobs`, and `/jobs stop NUMBER` stops one.
+
+## More tools
+
+| | What to do | Where it is described |
+|---|---|---|
+| A command as a tool | `tools` in the configuration | [CONFIG.md](CONFIG.md#tools-of-your-own) |
+| MCP servers | `mcpServers`. Their tools are `mcp__SERVER__TOOL`, and `/mcp` lists them. | [CONFIG.md](CONFIG.md#mcp-servers) |
+| A project with its own | `.agents/yach.yaml`, only if you trust it | [CONFIG.md](CONFIG.md#what-a-project-brings) |
+| Knowledge, not a tool | A skill. `/skills` lists them. | [CONFIG.md](CONFIG.md#skills) |
+
+There is no tool for the web: the model can use `curl` in the shell, and an MCP server can search.
+
+In a question on the side (`/btw`) only `read`, `grep` and `find` work, and nothing asks.
+
+Small models get calls wrong. yach repairs the form where only one meaning is left, such as `"20"`
+for a number or `bash` for `shell`, before you are asked. It never changes a command or a path.
+[HARNESS.md](HARNESS.md) says why the tools are as they are.

@@ -3,8 +3,8 @@
 yach is a terminal interface for coding agents, in Rust. It drives other agents such
 as goose over ACP, and has a small harness of its own. Read `docs/DESIGN.md` before
 changing structure or behavior; it has the requirements and their ids.
-`docs/HARNESS.md` and `docs/SANDBOX.md` are about the harness, `docs/CONFIG.md` and
-`docs/config.yaml` are for users.
+`docs/HARNESS.md` and `docs/SANDBOX.md` are about the harness, `docs/CONFIG.md`,
+`docs/config.yaml` and `docs/TOOLS.md` are for users.
 
 ## Preferences
 
@@ -49,7 +49,7 @@ existing output and key handling must stay the same.
 ## Structure
 
 - `model` does no I/O and imports nothing else from the crate.
-- `ui` knows only `model`. It must never learn which agent is running.
+- `ui` knows only `model` (and `base64`). It must never learn which agent is running.
 - Nothing specific to goose outside `backend/acp` and configuration. Nothing specific to
   one model or server in `backend/harness`: that is a field in the configuration.
 - `serde_json` types stay in `rpc`, `backend`, `config` and `log`; sl-liner and
@@ -85,6 +85,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --no-default-features -- -D warnings
 cargo test
+cargo test --no-default-features --lib --test harness --test contract
 cargo +1.97 check --all-targets
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```

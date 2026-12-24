@@ -50,8 +50,9 @@ files, but change only the project, temporary files and caches. /sandbox changes
 that, and \"sandboxes\" in the file can have programs of your own. All keys, with
 examples: https://github.com/sstanfield/yach/blob/main/docs/CONFIG.md
 
-Files: the history of prompts and a log are in $XDG_STATE_HOME/yach, by default
-~/.local/state/yach. Only you can read them.
+Files: the history of prompts, a log, and the sessions and long output of the
+agent \"yach\" are in $XDG_STATE_HOME/yach, by default ~/.local/state/yach. Only
+you can read them.
 ";
 
 /// Which agent to run.

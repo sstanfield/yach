@@ -61,21 +61,28 @@ and yach does not change it.
 | `sandboxes` | Names, each with a program of your own that is put in front of commands, see below | None |
 | `shell` | `on` or `off`, whether the model can run any command. `/shell` changes it for a session. | `on` |
 | `read` | A list of directories that may be read without a question | Only what [SANDBOX.md](SANDBOX.md) lists |
-| `write` | A list of directories that count as projects, besides the one yach starts in | None |
+| `write` | A list of directories that may be changed as the project, besides the one yach starts in. The model is not told about them, see [SANDBOX.md](SANDBOX.md#2-the-rules-for-places). | None |
 | `tools` | Names, each with a command that the model can use as a tool, see below | None |
 | `helpers` | Names, each with a model that the main one can give tasks to, see below | One with the model of the session |
 | `mcpServers` | Names, each with a program that brings tools over MCP, see below | None |
 | `trusted` | A list of directories. Projects in them may bring tools and MCP servers of their own. | None |
-| `auto` | `steps` and `minutes`, limits of a turn in the mode `auto` | No limits |
+| `auto` | `steps` and `minutes`, limits of a turn in the mode `auto`. In the other modes a turn ends after 100 steps, and you can say to go on. | No limits |
 
 What a session starts with can be changed in it: `/model`, `/mode`, `/effort`, `/sandbox`, `/shell`
 and `/project add DIR`. `/skills` and `/mcp` show what the model has, `/jobs` the commands that run
-in the background, and `/jobs stop NUMBER` stops one. `/help` lists all commands. A session that goes on with `--resume` keeps its model, the rest is as in
-the file.
+in the background, and `/jobs stop NUMBER` stops one. `/help` lists all commands. A session that goes on with
+`--resume` keeps its model and added projects, and a shell that was turned off stays off. The rest is
+as in the file.
 
 With `mode: auto`, `yach --print` runs commands without a question too.
 
 Directories start with `/` or `~/`.
+
+[TOOLS.md](TOOLS.md) has the tools of the model, and what needs a yes in which mode.
+
+**Instructions of a project** need no configuration: the model gets `AGENTS.md`, or `CLAUDE.md` if
+that is not there, of the project and of each directory above it in the same repository. At most
+64 KiB of each.
 
 ### The sandbox
 
@@ -87,7 +94,7 @@ system does not allow it, yach warns at the start and commands run without one.
 | | `on` | `offline` | `off` |
 |---|---|---|---|
 | Change files in the project, `$TMPDIR`, and caches such as `~/.cache` and `~/.cargo/registry` | yes | yes | yes |
-| Change `.git/hooks` and `.git/config` of the project | no | no | yes |
+| Change `.git/hooks` and `.git/config` of the project, except by a trick | no | no | yes |
 | Change all other files, also `/tmp` | no | no | yes |
 | Use the network | yes | no | yes |
 | **Read all of your files, keys and passwords too** | yes | yes | yes |
@@ -143,7 +150,7 @@ description: How to make a release of this project. Use it for a new version.
 - With `disable-model-invocation: true` it is not in the list of the model. To use it, name its file
   in a prompt.
 - Only directories right in these places count, not deeper ones. A link to a skill somewhere else
-  works.
+  works. For one of a project that leads outside, reading it asks.
 - All of the user's together have at most 16 KiB of names and descriptions, and so do those of a
   project. What is too much is left out, with a warning.
 - Other agents, such as goose, have their own rules for skills. `/skills` is only for `yach`.
@@ -156,23 +163,25 @@ description: How to make a release of this project. Use it for a new version.
 | `model` | The server's name for the model | You choose from the list of the server |
 | `key` | The key for the server, if it needs one | None is sent |
 | `key_env` | The environment variable with the key. Only one of `key` and `key_env` can be there. | |
-| `context` | How many tokens fit | What the server's list says |
+| `context` | How many tokens fit | What the server's list says, else yach makes room only when the server says that a request is too long |
 | `efforts` | What `/effort` offers, see below | `[none, low, medium, high, xhigh]` |
 | `images` | `true` if the model can see images. Then `read` shows it PNG, JPEG, GIF and WebP files up to 4 MiB, and images from MCP servers. | `false` |
-| `parallel` | How many helpers may work with this model at the same time, 1 to 16. `off` is 1: for a server that does one thing at a time. | `4` |
+| `parallel` | How many helpers may work with this model at the same time, 1 to 16. All of the session that use the same server count. `off` is 1: for a server that does one thing at a time. | `4` |
 | `thoughts` | `true` or `false`, whether the model gets its own thoughts back | `true` |
 | `request` | Fields that are added to every request. `null` removes one that yach sends. | Nothing |
 
 **Other models of the same server.** `/model` lists the names in `models`, and everything else
-that their servers have. Another model of a server gets the same `key`, `efforts`, `thoughts` and
-`request`. It does not get `context`, if the entry names a `model`.
+that their servers have. Another model of a server gets everything
+else from the entry, such as `key`, `efforts`, `images` and `parallel`. It does not get `context`, if
+the entry names a `model`.
 
 **`context` matters.** yach makes room before it is full. Many servers say how much fits, in
 `max_model_len` or `context_length` of their list, and then you do not need it. If yours does not,
 write it down. Ollama cuts off the start of a conversation without an error.
 
 **The key in the file** is fine for a server on your own machine. Otherwise use `key_env`: yach
-hides that variable from the commands of the agent. It cannot hide the file from them, they may
+hides that variable from the commands of the agent. If it is not set, yach does not start with a model
+that needs it, and leaves others with it out of `/model`. It cannot hide the file from them, they may
 read what you may read. If the file has a key: `chmod 600 ~/.config/yach/config.yaml`.
 
 ### Helpers
@@ -270,7 +279,10 @@ tools:
   it is only for the model to know.
 - With `paths` the command gets the whole path, without links. For the kinds `read` and `search`
   it can be where the tool `read` may read without a question, else it has to be in a project or in
-  `$TMPDIR`. `.env` files are refused. A path without `paths` is only a text.
+  `$TMPDIR`. `.env` files are refused, and for the
+  other kinds `.git` and `.agents` too. A path without `paths` is only a text.
+- A name has up to 64 letters, digits, `_` and `-`, and is none of the built-in tools. For an MCP
+  server it is up to 32.
 - The tools stay when the shell is off, with `/shell off`. Think about what they run: a test runs
   code that the model has written.
 
@@ -302,7 +314,7 @@ mcpServers:
 
 - `/mcp` shows the servers and their tools. The model sees them as `mcp__SERVER__TOOL`.
 - A server starts with the session, in the directory of the project. The first prompt waits for
-  it, up to a minute. One that does not work gives a warning, and the rest goes on without it.
+  it: up to a minute for its first answer, and 30 seconds for the list of its tools. One that does not work gives a warning, and the rest goes on without it.
 - yach checks no paths in the arguments, since it cannot know what they mean. What limits a server
   is the sandbox: it can change files only in the project, `$TMPDIR` and caches. One that keeps
   its data elsewhere needs that directory in `write`, or `sandbox: false`.
@@ -313,10 +325,11 @@ mcpServers:
 
 ### What a project brings
 
-**Tools of a project** are in its `.agents/yach.yaml` (or `.yml`, `.json`), in the same form under
+**Tools of a project** are in its `.agents/yach.yaml` (or `.yml`, `.json`), or in
+that of a directory above it in the same repository, in the same form under
 `tools:` and `mcpServers:`. yach uses them only if the directory, or one above it, is in `trusted`. Without that it
-says that there are some. There `ask` and `sandbox` cannot be `false`, since the model could change
-this file for the next session. For the same reason a server cannot have `allow` there, and runs
+says that there are some. There `ask` and `sandbox` cannot be `false`, since the model could change this
+file for the next session. With one of them nothing in the file is used, and yach says so. For the same reason a server cannot have `allow` there, and runs
 only in a sandbox, never without one. If a name is in both files, yours counts. Tools of a project that
 came with `/project add` are not used.
 

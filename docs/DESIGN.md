@@ -1,13 +1,14 @@
 # yach design
 
-Status, 2026-12-24: milestones 0, 1 and 4 are done. 2 and 3 are built and tested. Missing are
+Status, 2026-12-23: milestones 0, 1 and 4 are done. 2 and 3 are built and tested. Missing are
 a look at 2 in Terminal.app, and a day of real work with 3. Of what came after, 6 (MCP) and 7
 (an agent of its own) are built, see [HARNESS.md](HARNESS.md).
 
 yach is a terminal interface for coding agents, written in Rust (MIT license). It drives an
 external agent such as goose over the
 [Agent Client Protocol](https://agentclientprotocol.com), or its own small harness. Both sit
-behind one interface. For users there are [CONFIG.md](CONFIG.md) and [SANDBOX.md](SANDBOX.md).
+behind one interface. For users there are
+[CONFIG.md](CONFIG.md), [TOOLS.md](TOOLS.md) and [SANDBOX.md](SANDBOX.md).
 
 Contents: [Goals](#1-goals) · [Decisions](#2-decisions) ·
 [Architecture](#3-architecture) · [Backend interface](#4-backend-interface) ·
@@ -61,7 +62,8 @@ Contents: [Goals](#1-goals) · [Decisions](#2-decisions) ·
 ```
 
 The main thread owns all state and is the only thread that writes to the
-terminal. Every other thread moves bytes or events and holds no shared state.
+terminal. Other threads never touch that state, they send events. What a backend
+shares between its own threads stays inside of it.
 
 ```
 src/
@@ -80,7 +82,8 @@ src/
   ui/mod.rs        layout, frames, and what keys and the mouse do
   ui/              transcript (view, folding, selection), text (wrapping), line,
                    editor, status, permission, picker, sanitize, clipboard, terminal
-                   (modes, features, keys), markdown, diff, transcript/find
+                   (modes, features, keys), markdown (and markdown/table), diff, numbers,
+                   transcript/find
   config.rs        the configuration file, and where files go
   config/yaml.rs   the part of YAML that it is written in
   log.rs           log and protocol log
@@ -105,7 +108,7 @@ One backend does not use another. `serde_json` types stay inside `rpc`, `backend
 `config` and `log`, those of `rustls` inside `backend`.
 sl-liner and sl-console types stay inside `ui`.
 
-**Signals.** `SIGWINCH`, `SIGTERM` and `SIGHUP` handlers write one byte to a
+**Signals.** `SIGWINCH`, `SIGTERM`, `SIGHUP` and `SIGINT` handlers write one byte to a
 pipe, and a small thread turns it into an event. Do not block signals and use
 `sigwait` instead: a test showed that child processes inherit the block, so the
 agent would ignore `SIGTERM`. macOS also drops `SIGWINCH` without a handler.
@@ -145,7 +148,7 @@ pub enum AgentEvent {
     Options { .. }, Commands { .. }, Usage { .. }, Tokens { .. }, Title { .. },
     Helper { session: SessionId, tool: ToolId, event: Box<AgentEvent> }, // of a subagent
     Steered { session: SessionId, id: SteerId, fate: Fate }, // Refused | Kept | Taken
-    Failed { request: Request, message: String },    // all but prompts
+    Failed { request: Request, message: String },    // sessions, their list, options
     Warning(String),
     Log(String),                                     // no message contents
     Closed(CloseReason),
@@ -155,7 +158,8 @@ pub enum AgentEvent {
 A backend is given an event sender when it is built. The rules every backend
 must follow:
 
-- `Ready` comes first and `Closed` last. `Closed` is sent exactly once, however
+- `Ready` comes before everything but a `Log`, unless the agent does not get that far.
+  `Closed` comes last. `Closed` is sent exactly once, however
   the backend ends.
 - Every accepted `Prompt` leads to one `Turn::Idle`, including on error, cancel
   or crash. The UI never has to guess whether work is still going on.
@@ -202,7 +206,8 @@ The recording is in `tests/fixtures`.
   with `GOOSE_PATH_ROOT` set to a directory of its own.
 - It does not report subagents, also when the client supports them. There is a
   tool call `delegate` with the id of the other session in `_meta`, and nothing
-  about the work in it. So "agents running" can only count these for now.
+  about the work in it. yach shows such a
+  call as a task and does not count it as an agent.
 - It ends by itself when stdin is closed.
 
 ### A prompt while the agent works
@@ -239,7 +244,8 @@ turn. To cancel and then send works with both agents: they know what was interru
 - **Not signed in** (`-32000`): show the agent's own instructions. For goose that
   is "Run `goose configure`".
 - **stderr** goes to the log. The last 20 lines are shown if the agent dies.
-- **Shutdown:** close stdin, wait 2 s, `SIGTERM`, wait 1 s, `SIGKILL`. The signals
+- **Shutdown:** close stdin, wait 2 s, `SIGTERM`, wait 1 s, `SIGKILL`. An agent that broke the
+  protocol or does not answer gets `SIGTERM` at once, and `SIGKILL` 0.25 s later. The signals
   go to every process in the agent's *session*, which `setsid` gives it: goose's
   tools leave the process group, but keep the session id even when orphaned. A
   process that starts a session of its own gets away. Without a terminal of its
@@ -279,7 +285,8 @@ shown: folded or not, and its wrapped lines for the current width.
   screen, for `/find`, for the keys and in what is copied. `/save` still writes them.
   This is only about what yach shows; how much the model thinks is `/effort`.
 - Prompts that the agent has not read are dim rows below the transcript, at most three,
-  and say what they wait for: `(queued)` in yach, `(for the next step)` with the agent.
+  and say what they wait for: `(queued)` in yach, `(for the next step)` with the
+  agent, `(read with the next prompt)` when the agent kept it after a cancelled turn.
   They become part of the transcript, where the model read them.
 - A line separates the transcript from the prompt, a list or a question. It is left out
   when fewer than 4 rows are above the prompt.
@@ -542,9 +549,9 @@ with `i` or `n`, for insert and normal mode.
 | `/effort [name]` | Change how much the model thinks, if the agent has an option of ACP's category `thought_level` |
 | `/thinking [on\|off]` | Show thoughts or hide them; without a word the other way round |
 | `/options` | Change any setting the agent has |
-| `/btw [question]` | Ask something on the side, see below. Without a question it opens the place for one. It may have several lines. |
+| `/btw [question]` | Ask something on the side, see above. Without a question it opens the place for one. It may have several lines. |
 | `/agents` | Lists the agents of this session, to watch one |
-| `/status` | The status line as a list with whole values. Choosing one does what a click does. |
+| `/status` | What can be clicked in the status line, as a list with whole values. Choosing one does what a click does. |
 | `/copy [code]` | Copy the last answer, or the last code block |
 | `/save [file]` | Write the whole transcript as Markdown, unfolded, with mode 0600. Asks before it overwrites a file. |
 | `/restart` | Stop the agent, start another one and load the session |
@@ -553,7 +560,7 @@ with `i` or `n`, for insert and normal mode.
 
 **Commands of the agent** come from it, and `/help` and Tab show them too. Our own one has `/project`,
 `/compact`, `/shell`, `/jobs`, `/mcp` and `/skills` (HARNESS.md, SANDBOX.md). Their answers are in
-the transcript, and no model is asked for them.
+the transcript. Only `/compact` asks the model, for the summary.
 
 Our own commands do not write to the transcript: that is for the work. They use the place of the
 editor or the message in the status line.
@@ -622,7 +629,7 @@ the state directory and its path is printed. Nothing is printed if nothing was s
 
 | Field | Meaning | A click |
 |---|---|---|
-| state | `starting`, `no session`, `idle`, `working`, `needs approval`, `cancelling` or `disconnected`, with time spent | |
+| state | `starting`, `no session`, `idle`, `working`, `needs approval`, `has a question`, `cancelling` or `disconnected`, with the time while a turn runs | |
 | agents | 1 if the main turn is running, plus the agents that work for it | lists all of this session, to watch one |
 | viewing | a subagent, a task or a side question, when the screen shows one and not the session | |
 | tasks | tool calls that are in progress or wait for their turn | lists them, to watch one |
@@ -630,12 +637,13 @@ the state directory and its path is printed. Nothing is printed if nothing was s
 | plan | finished/total steps, when the agent sends a plan | goes to it |
 | ctx | how full the context is, from the agent's usage updates | shows or hides the numbers |
 | cost | of the session, from the same updates | |
-| mode, model, effort | current values; effort only if there is a choice | lists the choices |
+| mode, sandbox, model, effort | current values, as far as the agent has them; effort only if there is a choice | lists the choices |
 | directory | session directory | copies the whole path |
 | message | "copied 214 characters" and the like, for a few seconds | |
 
 Empty fields are hidden. On narrow terminals fields are dropped from the right;
-state is never dropped, and a message is cut off instead. `/status` has them all.
+state is never dropped, and a message is cut off instead. `/status` lists all
+that can be clicked, with whole values.
 Fields that do nothing are dim. While a permission request waits only ctx can be
 clicked, so nothing comes between. An agent that works for
 another is a tool call of the kind `Agent`: the built-in one reports them, goose does not.
@@ -661,7 +669,8 @@ somebody types a prompt, and the number in it was taken as an answer.
 the options are its suggestions. Its title says so and never "Allow". There is always one answer
 more, "Write an answer": then the editor takes the place of the panel, with the question above it.
 Enter sends the text, Esc goes back. A text is refused as the answer to a permission. The two rules
-above hold here too, and a prompt that was half typed stays and is not sent by the question.
+above hold here too, and a prompt that was half typed stays when an option
+is chosen. With "Write an answer" it is in the editor as the start of the answer, and Enter sends it.
 
 In a small window the panel may take all rows. An option that still is not on the
 screen cannot be chosen.
@@ -672,12 +681,11 @@ for all sessions in its own `permission.yaml`.
 
 ### Untrusted text
 
-All agent text goes through one `sanitize` function before it is drawn. It
-removes terminal control sequences, C0/C1 controls (except newline and tab), and
-makes bidirectional, zero-width and tag characters visible in commands, paths,
-diffs and permission requests. Joiners inside emoji and scripts that need them
-are kept in ordinary text. This function returns a distinct type, `SafeText`,
-and the drawing code accepts nothing else.
+All agent text becomes `SafeText` (`ui/sanitize.rs`) before it is drawn. C0/C1 controls (except
+newline and tab) and changes of direction become a visible sign, so what is left of a control
+sequence is plain text. In commands, paths, output, diffs and permission requests zero-width and
+tag characters are made visible too. In ordinary text they stay, since emoji and some scripts need
+joiners. The functions that draw take a plain `&str`, so the callers have to see to it.
 
 ## 7. Dependencies
 
@@ -743,7 +751,7 @@ Rules for adding a dependency are in `AGENTS.md`.
 |---|---|---|
 | M1 | Copied text is exactly the source text: wrapped lines joined, no marks or padding, wide characters and combining marks whole. | unit tests; tmux test through OSC 52 |
 | M2 | Every mouse action has a keyboard equivalent. | review against the tables, one test each |
-| M3 | Mouse input that is split, flooded or malformed never types into the prompt. | pty test: 3,000 events in 100 byte chunks, and events in slow pieces |
+| M3 | Mouse input that is split, flooded or malformed never types into the prompt. | tmux test: 3,000 events in 100 byte chunks, and events in slow pieces |
 | M4 | Mouse capture stays on through redraws, and yach never uses Shift with the mouse, so that the terminal's own selection works with it. | tmux flag test; by hand in patter and pitter |
 | M5 | With no optional feature at all, every action still works. | tmux test with a terminal that answers no queries |
 | M6 | With the kitty flag on, shortcuts work with Caps Lock and Num Lock on. | input test |
@@ -876,6 +884,8 @@ harnesses do, is in [HARNESS.md](HARNESS.md).
   script: send this, wait, flood, stop reading, exit, ignore `SIGTERM`.
 - **Fixtures:** real goose traffic with personal data removed. When goose
   changes, record again and review the difference.
+- **Our own agent:** a scripted model server (`tests/common/model_server.rs`) and
+  `examples/mcp_server.rs`. `examples/probe.rs` records what a real server sends.
 - **Demo agent:** `examples/demo.rs`, the interface with a scripted agent, to try
   it by hand and for the tmux tests.
 - **tmux tests** for anything about what is on screen. tmux is required; a
@@ -885,7 +895,7 @@ harnesses do, is in [HARNESS.md](HARNESS.md).
   pull request.
 
 Tests run in parallel and need no network. The full suite should take under a
-minute; longer runs of A5 are separate.
+minute.
 
 ## 11. Risks
 
