@@ -24,7 +24,8 @@ use super::places;
 use super::repair;
 use super::session::{self, Call, Entry, Journal};
 use super::tools::{
-    self, Cancel, Intent, Job, Known, Output, Place, TICK, ToolError, Tools, ask, plan, shell,
+    self, Cancel, Intent, Job, Known, Output, Place, TICK, ToolError, Tools, agent, ask, plan,
+    shell,
 };
 use super::{Answered, Common, Open, Prompt, Session};
 use crate::backend::Way;
@@ -61,6 +62,8 @@ const MAX_CUT: u32 = 2;
 
 const CUT: &str = "[yach: your answer reached the limit of tokens before anything in it was \
                    complete, so nothing happened. Do it in smaller steps.]";
+pub const CUT_CALL: &str = "Not run: your answer reached the limit of tokens, this call may not be \
+                            complete. Do it in smaller steps.";
 const IN_TEXT: &str = "[yach: you wrote a tool call as text, nothing ran. Call the tool itself.]";
 const LOOP: &str = "[yach: this call gave the same result several times. Do something else.]";
 
@@ -121,6 +124,8 @@ pub struct Turns {
     /// The last one that the model wrote, and whether that was in this turn.
     pub plan: Vec<PlanEntry>,
     pub has_planned: bool,
+    /// When this turn has to be over.
+    pub until: Option<Instant>,
     pub tools: Tools,
     /// The model thinks that it has the shell.
     pub knows_shell: bool,
@@ -723,7 +728,8 @@ impl Turns {
                 .common
                 .auto_time
                 .filter(|_| settings.mode == Mode::Auto);
-            if time.is_some_and(|time| start.elapsed() >= time) {
+            self.until = time.map(|time| start + time);
+            if self.until.is_some_and(|until| Instant::now() >= until) {
                 return StopReason::Other("the time for a turn in the mode auto is over".into());
             }
             if limit.is_some_and(|limit| steps >= limit) {
@@ -773,11 +779,11 @@ impl Turns {
             }
             cut = 0;
             (has_worked, reminders) = (true, 0);
-            self.calls(&reply, model, cancel, &mut last);
+            self.calls(&reply, model, cancel, tokens, &mut last);
             if cancel.is_cancelled() {
                 return StopReason::Cancelled;
             }
-            if last.iter().any(|call| same(&last, call) >= SAME_END) {
+            if repeats(&last) {
                 return StopReason::Other("the model repeats the same call".into());
             }
             self.take_steers();
@@ -1044,28 +1050,30 @@ impl Turns {
     }
 
     /// Run the calls of an answer, one after another. Each one gets a result.
-    fn calls(&mut self, reply: &Reply, model: &Model, cancel: &Cancel, last: &mut VecDeque<u64>) {
+    fn calls(
+        &mut self,
+        reply: &Reply,
+        model: &Model,
+        cancel: &Cancel,
+        tokens: &mut Tokens,
+        last: &mut VecDeque<u64>,
+    ) {
         let mut calls = Vec::new();
-        for RawCall {
-            id,
-            name,
-            arguments,
-        } in &reply.calls
-        {
+        for raw in &reply.calls {
+            let RawCall {
+                id,
+                name,
+                arguments,
+            } = raw;
             let known = if reply.is_cut() {
-                let text = "Not run: your answer reached the limit of tokens, this call may not \
-                            be complete. Do it in smaller steps.";
-                Err(ToolError(text.into()))
+                Err(ToolError(CUT_CALL.into()))
             } else {
                 self.tools.known(name, arguments)
             };
             let tool = self.tool_id();
             // All of them are shown before the first one runs.
             self.tool_event(&tool, self.announced(name, arguments, &known));
-            let (name, arguments) = match &known {
-                Ok((tool, args)) => (tool.spec().name.to_string(), args.to_string()),
-                Err(_) => (name.clone(), valid(arguments)),
-            };
+            let (name, arguments) = as_kept(raw, &known);
             let call = Call {
                 id: self.context.call_id(id),
                 name,
@@ -1085,7 +1093,7 @@ impl Turns {
                 let used = self.context.image_bytes() + waiting.sum::<usize>();
                 image::MAX_ALL.saturating_sub(used)
             });
-            let (failed, mut text) = match self.call(&id, known, cancel) {
+            let (failed, mut text) = match self.call(&id, known, model, cancel, tokens) {
                 Ok(Output {
                     text,
                     is_stopped,
@@ -1101,16 +1109,7 @@ impl Turns {
             if let Some(plan) = plan.filter(|_| !failed) {
                 self.set_plan(plan);
             }
-            let mut hasher = DefaultHasher::new();
-            (&call.name, &call.arguments, &text).hash(&mut hasher);
-            let hash = hasher.finish();
-            last.push_back(hash);
-            if last.len() > LAST_CALLS {
-                last.pop_front();
-            }
-            if same(last, &hash) >= SAME_TOLD {
-                text.push_str(&format!("\n{LOOP}"));
-            }
+            watch(last, &call, &mut text);
             let id = call.id;
             self.record(&Entry::Result { id, text, failed }, true);
         }
@@ -1167,7 +1166,9 @@ impl Turns {
         &mut self,
         id: &ToolId,
         known: Result<Known, ToolError>,
+        model: &Model,
         cancel: &Cancel,
+        tokens: &mut Tokens,
     ) -> Result<Output, ToolError> {
         let (tool, args) = known?;
         let stopped = || ToolError("Not run: the user stopped the turn.".into());
@@ -1233,6 +1234,9 @@ impl Turns {
         if tool.spec().name == ask::NAME {
             return self.question(id, &args, &intent, cancel);
         }
+        if tool.spec().name == agent::NAME {
+            return self.agent(id, agent::task(&args), model, cancel, tokens);
+        }
         // As it is now, also if the user changed it while the question was open.
         self.place.sandboxed = self.session.settings().sandbox;
         let live = |text| {
@@ -1265,7 +1269,7 @@ fn is_background(known: &Result<Known, ToolError>) -> bool {
 }
 
 /// What a session keeps of an answer.
-fn entry(reply: &Reply, calls: Vec<Call>, model: &Model) -> Entry {
+pub fn entry(reply: &Reply, calls: Vec<Call>, model: &Model) -> Entry {
     Entry::Answer {
         text: reply.text.clone(),
         thoughts: reply.thoughts.clone(),
@@ -1278,6 +1282,33 @@ fn entry(reply: &Reply, calls: Vec<Call>, model: &Model) -> Entry {
 
 fn same(last: &VecDeque<u64>, call: &u64) -> usize {
     last.iter().filter(|other| *other == call).count()
+}
+
+/// Remember a call with its result. If it was the same too often the model is told.
+pub fn watch(last: &mut VecDeque<u64>, call: &Call, text: &mut String) {
+    let mut hasher = DefaultHasher::new();
+    (&call.name, &call.arguments, &*text).hash(&mut hasher);
+    let hash = hasher.finish();
+    last.push_back(hash);
+    if last.len() > LAST_CALLS {
+        last.pop_front();
+    }
+    if same(last, &hash) >= SAME_TOLD {
+        text.push_str(&format!("\n{LOOP}"));
+    }
+}
+
+/// It does not listen to that.
+pub fn repeats(last: &VecDeque<u64>) -> bool {
+    last.iter().any(|call| same(last, call) >= SAME_END)
+}
+
+/// The name and the arguments of a call as they are kept.
+pub fn as_kept(raw: &RawCall, known: &Result<Known, ToolError>) -> (String, String) {
+    match known {
+        Ok((tool, args)) => (tool.spec().name.to_string(), args.to_string()),
+        Err(_) => (raw.name.clone(), valid(&raw.arguments)),
+    }
 }
 
 /// An error status, and whether another try can help.

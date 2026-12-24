@@ -84,6 +84,7 @@ src/
   config/yaml.rs   the part of YAML that it is written in
   log.rs           log and protocol log
   clock.rs         the time as text
+  base64.rs        for OSC 52 and images
   sys.rs           the only module with unsafe code
 ```
 
@@ -94,10 +95,10 @@ Allowed imports, checked by `tests/architecture.rs`:
 | `model` | nothing else in the crate |
 | `rpc`, `process` | `sys` |
 | `log` | `clock` |
-| `backend/*` | `model`, `rpc`, `process`, `clock` |
-| `ui` | `model` |
+| `backend/*` | `model`, `rpc`, `process`, `clock`, `base64` |
+| `ui` | `model`, `base64` |
 | `app`, `main` | everything |
-| `cli`, `clock`, `config`, `sys` | nothing else in the crate |
+| `cli`, `clock`, `config`, `sys`, `base64` | nothing else in the crate |
 
 One backend does not use another. `serde_json` types stay inside `rpc`, `backend`,
 `config` and `log`, those of `rustls` inside `backend`.

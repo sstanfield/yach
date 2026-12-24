@@ -7,6 +7,7 @@
 //! screen. What goes in is slow enough: a model writes little, and tools limit what they
 //! show.
 
+mod agent;
 mod compact;
 mod context;
 mod image;
@@ -527,6 +528,7 @@ impl HarnessBackend {
                 told_to_plan: false,
                 plan: Vec::new(),
                 has_planned: false,
+                until: None,
                 tools,
                 knows_shell: true,
                 starting: Vec::new(),

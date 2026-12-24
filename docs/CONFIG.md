@@ -67,7 +67,8 @@ and yach does not change it.
 | `auto` | `steps` and `minutes`, limits of a turn in the mode `auto` | No limits |
 
 What a session starts with can be changed in it: `/model`, `/mode`, `/effort`, `/sandbox` and
-`/project add DIR`. A session that goes on with `--resume` keeps its model, the rest is as in
+`/project add DIR`. `/jobs` shows the commands that run in the background, and `/jobs stop NUMBER`
+stops one. A session that goes on with `--resume` keeps its model, the rest is as in
 the file.
 
 With `mode: auto`, `yach --print` runs commands without a question too.

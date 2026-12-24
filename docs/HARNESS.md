@@ -1,6 +1,6 @@
 # yach: plan for the built-in harness and its tools
 
-Status: steps 0 to 6 of section 7 are built, the rest is a plan. It expands milestones 6 (MCP) and 7 (built-in
+Status: steps 0 to 7 of section 7 are built, the rest is a plan. It expands milestones 6 (MCP) and 7 (built-in
 harness) of [DESIGN.md](DESIGN.md), section 9. Requirement ids here start with H.
 
 Facts about other programs come from reading their source on 2026-12-22 and 23, at the
@@ -200,7 +200,7 @@ In the order of what they give for the work, by my judgement:
 | 6 | Background commands: `shell` with `background`, and `job` to read, wait and stop | Servers, watchers, long builds. Rules below. | medium |
 | 7 | `ask` | A question with up to 6 choices, or an answer in own words. The event and the panel of a permission do it with one more field: **the first change in `ui`**. Rules below. | medium |
 | 8 | Images in `read` | Screenshots, for models that can see. Base64 by hand is short. Rules below. | small |
-| 9 | `agent` | A subagent with an empty context, for searches. Read-only at first. The local server may do one request at a time, so it saves context and not time. | medium |
+| 9 | `agent` | A helper with an empty context, for searches. It can only read. The local server may do one request at a time, so it saves context and not time. Rules below. | medium |
 
 **Rules for `grep` and `find`**, since they walk through directories and start other programs:
 
@@ -246,6 +246,19 @@ In the order of what they give for the work, by my judgement:
   until the user is back, the model is told to decide itself and to say what it assumed (H15). The
   same with `--print`.
 - The description says when not to ask, since small models ask a lot.
+
+**Rules for `agent`:**
+
+- It gets the task, short instructions of its own and where the projects are. Not the conversation,
+  and not `AGENTS.md`. The model and the effort are the same.
+- It has `read`, `grep` and `find`, and no `agent`. **It never asks**: what would need a question is
+  refused, and it says in its answer what is missing. So the tool needs no permission.
+- Only its last text comes back, and only that is in the file of the session. The user sees each
+  call as the output of the tool while it works. Its tokens count for the turn.
+- What it has read does not count as read for `edit` and `write`: the model has not seen it (H7).
+- It ends after 40 steps, when it repeats itself, when its context is full and the old results are
+  gone already, on cancel, and with the time of the turn. A helper that fails is a failed call, and
+  the turn goes on.
 
 **Rules for images:**
 
@@ -602,6 +615,8 @@ backend/
     turn.rs       the loop
     context.rs    messages, their size, what is left out, prompt
     compact.rs    when room is made, and the summary
+    agent.rs      the helper, agent.md are its instructions
+    image.rs      kinds and limits of images
     models.rs     the models of the configuration and of their servers, effort
     session.rs    the file of a session
     skills.rs     the list of skills
@@ -614,6 +629,8 @@ backend/
     tools/
       mod.rs      Tool, registry, limits
       read.rs write.rs edit.rs shell.rs plan.rs
+      background.rs jobs, and the tool job
+      ask.rs agent.rs  only what the model sees: turn.rs and agent.rs do it
       search.rs     grep and find, and glob.rs for the patterns of names
       command.rs  from the configuration
       mcp.rs      tools of MCP servers
@@ -665,13 +682,13 @@ commands stay then. They can run code that the model has changed, so it is for a
 one that hangs, floods or dies. *Done on 2026-12-23*, see section 9.
 
 **Step 7. Layer 2, second half:** background commands, `ask`, images, `agent`. Each on
-its own, when missed in daily use.
+its own, when missed in daily use. *Done on 2026-12-23*, see section 9. The owner wanted all four.
 
 ### Requirements
 
 | ID | Requirement | Check |
 |---|---|---|
-| H1 | No change in `ui` or `model` up to step 6. Two were made, for any agent: a question goes when its tool has ended, and an option of the category `sandbox` is in the status line. | `git diff` over the milestones |
+| H1 | No change in `ui` or `model` up to step 6. Two were made, for any agent: a question goes when its tool has ended, and an option of the category `sandbox` is in the status line. Step 7 adds the question of `ask`, also for any agent. | `git diff` over the milestones |
 | H2 | Every call in the history has exactly one result, whatever happens. | random test: cancel, crash, refusal and bad calls at every step |
 | H3 | Cancel ends the turn within 1 s, and no process of a command is left. Those in the background end with the session, in the same way. | test with a command that ignores `SIGTERM`, for both |
 | H4 | A tool that needs permission does nothing before the answer. Not by a repair, a link, `..`, or a second call in the same step. | tests for each |
@@ -682,7 +699,7 @@ its own, when missed in daily use.
 | H9 | A result is at most 50 KiB in the context, and all of it is in a file. | test with 100 MB of output |
 | H10 | The key of a server is never in arguments of a process, the log, the session or the environment of a tool. | test that looks for it |
 | H11 | The start of the request stays the same bytes for the whole session, except where room is made (4.4). | test that compares requests, also after a session was opened again |
-| H12 | Tools and instructions of layer 1 are at most 1,500 tokens (estimated as bytes / 4). | test |
+| H12 | The instructions and all built-in tools, of both layers, are at most 1,500 tokens (estimated as bytes / 4). | test |
 | H13 | A project that is not trusted starts nothing by itself. | test |
 | H14 | A session loads after a crash at any byte of its file. | test that cuts the file at every byte |
 | H15 | In `auto` no command waits for the user, and a question about a file only for its time, once until the user is back. | test: everything that asks in `ask`; test without an answer |
@@ -853,6 +870,25 @@ version, and one with a child that ignores `SIGTERM`.
 
 Not tried: servers in other languages, those that `npx` or `uvx` download first, and one with many
 tools.
+
+### Step 7, on 2026-12-23
+
+With the same model at `low`:
+
+- **Images:** a picture, half red and half blue, was described right, so this model can see.
+- **`agent`:** found the constants in a directory of three source files. The conversation got only
+  the answer. Once the model read the main file again to be sure: a helper saves less than one
+  hopes with a model that does not trust it.
+- **`ask`:** with nobody there it took Markdown and said so. In the interface it repeated an answer
+  in own words.
+- **Background:** a small web server was started, asked with `curl`, its log read with `job`,
+  and stopped, all in 10 s.
+
+The instructions and all tools have 1,476 tokens now, and H12 allows 1,500. **The next built-in tool
+needs shorter texts elsewhere, or a decision about the limit.**
+
+Not tried: a server that refuses an image (only the one of the tests does), other models that see,
+and a helper in a large project.
 
 ## 10. Sources
 

@@ -1,6 +1,7 @@
 //! What the model can do. A tool says what it would do, and the loop decides whether it
 //! may: a tool never asks.
 
+pub mod agent;
 pub mod ask;
 pub mod background;
 mod command;
@@ -236,6 +237,7 @@ impl Tools {
                 Arc::new(search::Search::find()),
                 Arc::new(plan::Plan::new()),
                 Arc::new(ask::Ask::new()),
+                Arc::new(agent::Agent::new()),
                 Arc::new(shell::Shell::new()),
                 Arc::new(background::JobTool::new()),
             ],
@@ -253,6 +255,15 @@ impl Tools {
             .into_iter()
             .map(|tool| Arc::new(tool) as Arc<dyn Tool>);
         self.all.extend(tools);
+    }
+
+    /// Only these, and none of the shell.
+    pub fn only(&self, names: &[&str]) -> Self {
+        let is_one = |tool: &&Arc<dyn Tool>| names.contains(&tool.spec().name.as_str());
+        Self {
+            all: self.all.iter().filter(is_one).cloned().collect(),
+            has_shell: false,
+        }
     }
 
     /// The same with what is turned off.

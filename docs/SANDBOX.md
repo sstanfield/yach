@@ -42,7 +42,8 @@ asked. A question for each file that is not there would be worse.
 
 **Without a sandbox** there is `/shell off`, or `shell: off` in the configuration. Then the model
 has only the built-in tools, and this table is all that it can do. Commands that are tools in your
-configuration stay, see [CONFIG.md](CONFIG.md).
+configuration stay, see [CONFIG.md](CONFIG.md). Commands that run in the background already go on,
+`/jobs` shows them. They also keep the sandbox that they were started with.
 
 ## 2. The rules for places
 

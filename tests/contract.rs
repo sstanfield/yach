@@ -123,6 +123,16 @@ fn permission_answers(start: fn(EventSink) -> Box<dyn Backend>) {
     let request = agent.ask();
     let unknown = agent.answer(request, "maybe");
     assert_eq!(unknown, Err(BackendError::UnknownOption));
+    // Words are only for a question.
+    let text = PermissionAnswer::Text("yes".into());
+    let answer = Command::AnswerPermission {
+        request,
+        answer: text,
+    };
+    assert_eq!(
+        agent.backend.submit(answer),
+        Err(BackendError::UnknownOption)
+    );
     let other = agent.answer(PermissionId(request.0 + 1), "yes");
     assert_eq!(other, Err(BackendError::UnknownRequest));
     agent.answer(request, "yes").unwrap();

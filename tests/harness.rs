@@ -832,7 +832,9 @@ fn without_the_shell() {
     let bodies = server.bodies();
     assert_eq!(
         offered(&bodies[0]),
-        ["read", "write", "edit", "grep", "find", "plan", "ask"]
+        [
+            "read", "write", "edit", "grep", "find", "plan", "ask", "agent"
+        ]
     );
     let last = messages(&bodies[0]).pop().unwrap();
     assert!(
@@ -2525,4 +2527,118 @@ fn a_question_in_a_terminal() {
     t.keys(&["1"]);
     t.wait_for("idle");
     assert_eq!(results(&server)[1], "The user answers: stop");
+}
+
+/// Whether a request is one of a helper.
+fn is_helper(body: &str) -> bool {
+    offered(body) == ["read", "grep", "find"]
+}
+
+fn helper(task: &str) -> Say {
+    Say::call("agent", &json!({"task": task}).to_string())
+}
+
+/// A helper has a context of its own. Only its answer comes back, it asks nothing and
+/// changes nothing, and what it has read does not count as read.
+#[test]
+fn a_helper_for_searches() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a.txt"), "needle\n").unwrap();
+    fs::write(project.0.join("secret"), "password").unwrap();
+    fs::write(project.cwd().join("AGENTS.md"), "Be kind.").unwrap();
+    let next = AtomicUsize::new(0);
+    let server = ModelServer::start(move |request| {
+        let body = request.to_string();
+        let has_result = body.contains("\"tool_call_id\"");
+        match (is_helper(&body), has_result) {
+            (true, false) => vec![
+                read("a.txt"),
+                read("../secret"),
+                shell("touch ran"),
+                write("new", "x"),
+                Say::call("agent", r#"{"task": "deeper"}"#),
+            ],
+            (true, true) => vec![Say::Text("It is in a.txt:1.")],
+            _ if next.fetch_add(1, Ordering::Relaxed) == 0 => {
+                vec![helper("Find the needle."), write("a.txt", "x\n")]
+            }
+            _ => vec![Say::Text("end")],
+        }
+    });
+    let mut agent = project.agent(server.settings());
+    set_mode(&mut agent, "edit");
+    let (events, reason) = work(&mut agent, "yes");
+    assert_eq!((count(&events, is_question), reason), (0, StopReason::Done));
+    let results = results(&server);
+    assert_eq!(results[0], "It is in a.txt:1.");
+    assert!(results[1].contains("Read it"), "{}", results[1]);
+    assert_eq!(fs::read_dir(project.cwd()).unwrap().count(), 2);
+
+    let bodies = server.bodies();
+    let (helpers, own): (Vec<_>, Vec<_>) = bodies.iter().partition(|body| is_helper(body));
+    assert_eq!((helpers.len(), own.len()), (2, 2));
+    own.iter()
+        .for_each(|body| assert!(!body.contains("needle\\n")));
+    helpers.iter().for_each(|body| check_history(body));
+    let said = messages(helpers[1]);
+    assert_eq!(
+        said[1],
+        json!({"role": "user", "content": "Find the needle."})
+    );
+    let told: Vec<_> = said.iter().filter(|m| m["role"] == "tool").collect();
+    let told = |at: usize| told[at]["content"].as_str().unwrap();
+    assert_eq!(told(0), "1\tneedle\n");
+    assert!(told(1).starts_with("Not allowed for you"));
+    (2..5).for_each(|at| assert!(told(at).contains("There is no tool"), "{}", told(at)));
+    // The user sees what it does, and all tokens are counted: 110 for each answer.
+    let shown = format!("{events:?}");
+    assert!(shown.contains("read a.txt\\n") && shown.contains("Helper: Find the needle."));
+    let tokens = events.iter().find_map(|event| match event {
+        AgentEvent::Tokens { tokens, .. } => Some(tokens.total),
+        _ => None,
+    });
+    assert_eq!(tokens, Some(440));
+}
+
+/// One that does not come to an end, or goes wrong, costs one call.
+#[test]
+fn a_helper_that_fails() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a.txt"), "x\n").unwrap();
+    type Script = fn(usize) -> Vec<Say>;
+    let scripts: [(Script, &str); 4] = [
+        (|_| vec![read("a.txt")], "repeats the same call"),
+        (|n| vec![read(&n.to_string())], "did not come to an end"),
+        (|_| Vec::new(), "it said nothing"),
+        (|_| vec![Say::Status(400, "{}")], "refuses the request"),
+    ];
+    for (script, part) in scripts {
+        let next = AtomicUsize::new(0);
+        let server = ModelServer::start(move |request| {
+            let body = request.to_string();
+            match is_helper(&body) {
+                true => script(next.fetch_add(1, Ordering::Relaxed)),
+                false if body.contains("tool_call_id") => vec![Say::Text("end")],
+                false => vec![helper("Look.")],
+            }
+        });
+        let mut agent = project.agent(server.settings());
+        let (_, reason) = work(&mut agent, "yes");
+        assert_eq!(reason, StopReason::Done);
+        let results = results(&server);
+        assert!(results[0].contains(part), "{part}: {results:?}");
+        assert!(server.bodies().len() <= 42);
+    }
+    // H3
+    let server = ModelServer::start(|request| match is_helper(&request.to_string()) {
+        true => vec![Say::Text("I look"), Say::Hang],
+        false => vec![helper("Look.")],
+    });
+    let mut agent = project.agent(server.settings());
+    agent.prompt("go").unwrap();
+    agent.wait_for(|event| format!("{event:?}").contains("I look"));
+    let start = Instant::now();
+    agent.cancel();
+    agent.wait_for(is_idle);
+    assert!(start.elapsed() < Duration::from_secs(1));
 }
