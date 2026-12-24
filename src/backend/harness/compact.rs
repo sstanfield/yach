@@ -6,7 +6,7 @@ use super::context::{self, Room};
 use super::model::Model;
 use super::session::Entry;
 use super::tools::Cancel;
-use super::turn::{Failure, PLAN, Turns};
+use super::turn::{Failure, NO_SHELL, PLAN, Turns};
 use crate::model::{AgentEvent, Tokens, ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus};
 
 const QUESTION: &str = include_str!("summary.md");
@@ -190,6 +190,9 @@ impl Turns {
         }
         if self.told_to_plan {
             text.push_str(&format!("\n\n{PLAN}"));
+        }
+        if !self.knows_shell {
+            text.push_str(&format!("\n\n{NO_SHELL}"));
         }
         text
     }

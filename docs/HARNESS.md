@@ -178,6 +178,13 @@ Rules:
   when it ends. `process.rs` does this for a whole session already.
 - `edits` is a list, but one edit without a list is accepted too.
 
+**Without the shell.** `shell: off` in the configuration, or `/shell off` for a session, takes the
+tool `shell` away. The model is told, and the request does not have the tool any more. What is
+left are tools whose paths yach checks, so this gives some safety on a system without a sandbox.
+It is a command and no setting in the status line, since the interface has no field for it (H1).
+A session that is opened again still has it off. The list of tools is at the start of a request,
+so after a change the server reads all of it again.
+
 ### Layer 2: the next step up
 
 In the order of what they give for the work, by my judgement:

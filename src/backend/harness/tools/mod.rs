@@ -10,13 +10,14 @@ mod shell;
 mod write;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 pub use self::files::Seen;
+use super::repair;
 use super::sandbox::{Sandbox, State};
 use crate::model::{Diff, Location, ToolKind};
 
@@ -175,20 +176,67 @@ pub trait Tool: Send + Sync {
     fn run(&self, args: &Value, intent: &Intent, job: &Job) -> Result<Output, ToolError>;
 }
 
-/// All tools, always in this order: the server keeps the start of a request.
-pub fn all() -> &'static [Box<dyn Tool>] {
-    static TOOLS: LazyLock<Vec<Box<dyn Tool>>> = LazyLock::new(|| {
-        vec![
-            Box::new(read::Read::new()),
-            Box::new(write::Write::new()),
-            Box::new(edit::Edit::new()),
-            Box::new(search::Search::grep()),
-            Box::new(search::Search::find()),
-            Box::new(shell::Shell::new()),
-        ]
-    });
-    &TOOLS
+/// The tools of a session, always in this order: the server keeps the start of a request.
+pub struct Tools {
+    all: Vec<Arc<dyn Tool>>,
+    /// Without it the model can only do what the other tools allow, and yach checks the
+    /// paths of those.
+    pub has_shell: bool,
 }
+
+const SHELL: &str = "shell";
+
+impl Tools {
+    pub fn new(has_shell: bool) -> Self {
+        Self {
+            all: vec![
+                Arc::new(read::Read::new()),
+                Arc::new(write::Write::new()),
+                Arc::new(edit::Edit::new()),
+                Arc::new(search::Search::grep()),
+                Arc::new(search::Search::find()),
+                Arc::new(shell::Shell::new()),
+            ],
+            has_shell,
+        }
+    }
+
+    /// Those that the model can use now.
+    fn offered(&self) -> impl Iterator<Item = &Arc<dyn Tool>> {
+        let is_offered = |tool: &&Arc<dyn Tool>| self.has_shell || tool.spec().name != SHELL;
+        self.all.iter().filter(is_offered)
+    }
+
+    pub fn names(&self) -> Vec<&str> {
+        self.offered().map(|tool| tool.spec().name).collect()
+    }
+
+    /// The tools as a request has them.
+    pub fn declared(&self) -> Value {
+        let tools = self.offered().map(|tool| {
+            let spec = tool.spec();
+            json!({"type": "function", "function": {
+                "name": spec.name, "description": spec.description, "parameters": spec.input}})
+        });
+        tools.collect()
+    }
+
+    /// Find the tool that a call means, and repair the arguments.
+    pub fn known(&self, name: &str, arguments: &str) -> Result<Known, ToolError> {
+        let names = self.names();
+        let tool = repair::tool_name(name, &names)
+            .and_then(|name| self.offered().find(|tool| tool.spec().name == name));
+        let tool = tool.ok_or_else(|| {
+            let names = names.join(", ");
+            ToolError(format!("There is no tool {name:?}, only: {names}."))
+        })?;
+        let args = repair::arguments(arguments, &tool.spec().input).map_err(ToolError)?;
+        Ok((Arc::clone(tool), args))
+    }
+}
+
+/// A call that is understood: the tool and its arguments.
+pub type Known = (Arc<dyn Tool>, Value);
 
 /// Cut a result that is too long, or larger than `room`. Tools do it better, with a way to
 /// get the rest.
@@ -206,20 +254,6 @@ pub fn limit(text: &mut String, room: usize) {
 /// An argument that is a text. The schema was checked before.
 fn text_of<'a>(args: &'a Value, name: &str) -> &'a str {
     args.get(name).and_then(Value::as_str).unwrap_or_default()
-}
-
-pub fn names() -> Vec<&'static str> {
-    all().iter().map(|tool| tool.spec().name).collect()
-}
-
-/// The tools as a request has them.
-pub fn declared() -> Value {
-    let tools = all().iter().map(|tool| {
-        let spec = tool.spec();
-        json!({"type": "function", "function": {
-            "name": spec.name, "description": spec.description, "parameters": spec.input}})
-    });
-    tools.collect()
 }
 
 #[cfg(test)]
@@ -266,9 +300,9 @@ pub mod tests {
         }
     }
 
-    pub fn tool(name: &str) -> &'static dyn Tool {
-        let found = all().iter().find(|tool| tool.spec().name == name);
-        found.unwrap().as_ref()
+    pub fn tool(name: &str) -> Arc<dyn Tool> {
+        let mut tools = Tools::new(true).all.into_iter();
+        tools.find(|tool| tool.spec().name == name).unwrap()
     }
 
     /// Plan and run, as if it was allowed.
@@ -285,7 +319,7 @@ pub mod tests {
 
     #[test]
     fn specs_are_complete() {
-        for tool in all() {
+        for tool in Tools::new(true).all {
             let spec = tool.spec();
             assert_eq!(spec.input["type"], "object", "{}", spec.name);
             assert_eq!(spec.input["additionalProperties"], false, "{}", spec.name);

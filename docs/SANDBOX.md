@@ -40,6 +40,9 @@ makes, in the sandbox if there is one.
 Accepted for now: `read`, `write` and `edit` say whether a file outside exists, before you are
 asked. A question for each file that is not there would be worse.
 
+**Without a sandbox** there is `/shell off`, or `shell: off` in the configuration. Then the model
+has only the built-in tools, and this table is all that it can do.
+
 ## 2. The rules for places
 
 ### Places that are free to read, and ask before a change

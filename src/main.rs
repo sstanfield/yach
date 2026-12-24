@@ -168,6 +168,7 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
             sandbox::Setting::Own(words.iter().map(word).collect())
         }
     };
+    settings.shell = config.shell;
     settings.read.clone_from(&config.read);
     settings.write.clone_from(&config.write);
     settings.auto_steps = config.auto_steps;

@@ -20,7 +20,7 @@ use super::permission::{self, Decision, Mode, Rules};
 use super::places;
 use super::repair;
 use super::session::{self, Call, Entry, Journal};
-use super::tools::{self, Cancel, Intent, Job, Output, Place, TICK, Tool, ToolError};
+use super::tools::{self, Cancel, Intent, Job, Known, Output, Place, TICK, ToolError, Tools};
 use super::{Answered, Common, Prompt, Session};
 use crate::backend::Way;
 use crate::model::{
@@ -56,6 +56,10 @@ pub const PLAN: &str = "[yach: the user wants a plan first. Look at what you nee
                     end with the plan.]";
 const PLAN_ENDS: &str = "[yach: files can be changed again.]";
 
+pub const NO_SHELL: &str = "[yach: the user has turned the tool shell off. Do what you can with \
+                            the other tools, and say which commands the user should run.]";
+const SHELL_AGAIN: &str = "[yach: the tool shell is there again.]";
+
 /// Why there is no answer.
 pub enum Failure {
     Cancelled,
@@ -77,9 +81,6 @@ impl From<Failure> for StopReason {
     }
 }
 
-/// A call that is understood: the tool and its arguments.
-type Known = (&'static dyn Tool, Value);
-
 pub struct Turns {
     pub id: SessionId,
     pub session: Arc<Session>,
@@ -95,6 +96,9 @@ pub struct Turns {
     pub has_worked: bool,
     /// The model knows that nothing may be changed.
     pub told_to_plan: bool,
+    pub tools: Tools,
+    /// The model thinks that it has the shell.
+    pub knows_shell: bool,
     /// Entries that wait until they can follow a prompt or the results of all calls.
     pub pending: Vec<Entry>,
     /// Where an answer is shown that is not for the user.
@@ -105,6 +109,7 @@ pub struct Turns {
 pub enum Own<'a> {
     Project(&'a str),
     Compact(&'a str),
+    Shell(&'a str),
 }
 
 /// The command in a prompt, if it is one. In the transcript it is the user's.
@@ -116,6 +121,7 @@ pub fn own_command(prompt: &str) -> Option<Own<'_>> {
         _ if rest.contains('\n') => None,
         super::PROJECT => Some(Own::Project(rest)),
         super::COMPACT => Some(Own::Compact(rest)),
+        super::SHELL => Some(Own::Shell(rest)),
         _ => None,
     }
 }
@@ -141,8 +147,13 @@ impl Turns {
         self.record(&Entry::Prompt(text), true);
     }
 
-    /// Tell the model when it may change files, if that is news.
+    /// Tell the model when it may change files and run commands, if that is news.
     fn tell_mode(&mut self) {
+        let has_shell = self.tools.has_shell;
+        if has_shell != self.knows_shell {
+            self.knows_shell = has_shell;
+            self.note(if has_shell { SHELL_AGAIN } else { NO_SHELL });
+        }
         let is_plan = self.session.settings().mode == Mode::Plan;
         if is_plan != self.told_to_plan {
             self.told_to_plan = is_plan;
@@ -165,6 +176,8 @@ impl Turns {
     pub fn replay(&mut self, entries: Vec<Entry>, keep_thoughts: bool) -> Vec<String> {
         let mut warnings = Vec::new();
         let configured = self.place.others.clone();
+        // Also what is turned off now.
+        let everything = Tools::new(true);
         let mut tools = HashMap::new();
         let mut used = None;
         for entry in entries {
@@ -177,6 +190,8 @@ impl Turns {
                 // The user has not seen it then either.
                 Entry::Note(text) if text == PLAN => self.told_to_plan = true,
                 Entry::Note(text) if text == PLAN_ENDS => self.told_to_plan = false,
+                Entry::Note(text) if text == NO_SHELL => self.knows_shell = false,
+                Entry::Note(text) if text == SHELL_AGAIN => self.knows_shell = true,
                 Entry::Note(_) => {}
                 Entry::Cleared { .. } => {
                     used = Some(self.context.size());
@@ -206,7 +221,7 @@ impl Turns {
                     self.text(Role::Agent, text);
                     for call in calls {
                         let id = self.tool_id();
-                        let known = known(&call.name, &call.arguments);
+                        let known = everything.known(&call.name, &call.arguments);
                         self.tool_event(&id, self.announced(&call.name, &call.arguments, &known));
                         tools.insert(call.id, id);
                     }
@@ -218,6 +233,9 @@ impl Turns {
                 }
             }
         }
+        // What is turned off stays off. To turn it on is up to the user each time, as with
+        // the mode.
+        self.set_shell(self.tools.has_shell && self.knows_shell);
         for id in self.context.open().to_vec() {
             let entry = Entry::Result {
                 id: id.clone(),
@@ -300,6 +318,7 @@ impl Turns {
             let reason = if let Some(command) = own_command(&text) {
                 let (said, reason) = match command {
                     Own::Project(rest) => (self.project(rest), StopReason::Done),
+                    Own::Shell(what) => (self.shell(what), StopReason::Done),
                     Own::Compact(focus) => self.compact_now(focus, &cancel, &mut tokens),
                 };
                 self.text(Role::Agent, said);
@@ -360,6 +379,36 @@ impl Turns {
                 (text, StopReason::Done)
             }
             Err(why) => (String::new(), why.into()),
+        }
+    }
+
+    // ----- the shell -----
+
+    /// The answer to `/shell`.
+    fn shell(&mut self, what: &str) -> String {
+        let is = match (what, self.tools.has_shell) {
+            ("on" | "off", now) if now == (what == "on") => "The shell is already",
+            ("on" | "off", _) => {
+                self.set_shell(what == "on");
+                "The shell is now"
+            }
+            ("", _) => "The shell is",
+            _ => return "Nothing was changed: use /shell, /shell on or /shell off.".into(),
+        };
+        if self.tools.has_shell {
+            format!("{is} on: the model can run any command that you or the mode allow.")
+        } else {
+            format!(
+                "{is} off: the model has only tools whose paths yach checks, and no commands of \
+                 its own."
+            )
+        }
+    }
+
+    fn set_shell(&mut self, is_on: bool) {
+        if self.tools.has_shell != is_on {
+            self.tools.has_shell = is_on;
+            self.context.set_tools(self.tools.declared());
         }
     }
 
@@ -529,7 +578,8 @@ impl Turns {
                         return StopReason::MaxTokens;
                     }
                     self.note(CUT);
-                } else if !told_in_text && repair::is_call_in_text(&reply.text, &tools::names()) {
+                } else if !told_in_text && repair::is_call_in_text(&reply.text, &self.tools.names())
+                {
                     told_in_text = true;
                     self.note(IN_TEXT);
                 } else if reply.finish.as_deref() == Some("content_filter") {
@@ -795,7 +845,7 @@ impl Turns {
                             be complete. Do it in smaller steps.";
                 Err(ToolError(text.into()))
             } else {
-                known(name, arguments)
+                self.tools.known(name, arguments)
             };
             let tool = self.tool_id();
             // All of them are shown before the first one runs.
@@ -967,19 +1017,6 @@ fn refused(model: &Model, status: u16, later: Option<Duration>, body: &[u8]) -> 
         )),
         _ => Failure::Final(format!("{server} refuses the request: {said}")),
     }
-}
-
-/// Find the tool, and repair the arguments.
-fn known(name: &str, arguments: &str) -> Result<Known, ToolError> {
-    let names = tools::names();
-    let known = repair::tool_name(name, &names);
-    let tool = known.and_then(|name| tools::all().iter().find(|tool| tool.spec().name == name));
-    let tool = tool.ok_or_else(|| {
-        let names = names.join(", ");
-        ToolError(format!("There is no tool {name:?}, only: {names}."))
-    })?;
-    let args = repair::arguments(arguments, &tool.spec().input).map_err(ToolError)?;
-    Ok((tool.as_ref(), args))
 }
 
 /// Arguments that could not be used, in a form that servers accept.

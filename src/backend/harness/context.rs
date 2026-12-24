@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 
 use super::model::Model;
 use super::session::{Call, Entry};
-use super::tools;
 
 const INSTRUCTIONS: &str = include_str!("prompt.md");
 
@@ -28,6 +27,8 @@ pub const LOST: &str = "yach was stopped before this ended. Nobody knows whether
 
 pub struct Context {
     system: String,
+    /// The declarations.
+    tools: Value,
     messages: Vec<Value>,
     /// Of all calls. A server may use one twice, and then no longer knows which is meant.
     ids: HashSet<String>,
@@ -85,10 +86,11 @@ impl Room {
 }
 
 impl Context {
-    pub fn new(system: String) -> Self {
+    pub fn new(system: String, tools: Value) -> Self {
         Self {
-            fixed: system.len() + tools::declared().to_string().len(),
+            fixed: system.len() + tools.to_string().len(),
             system,
+            tools,
             messages: Vec::new(),
             ids: HashSet::new(),
             open: Vec::new(),
@@ -96,6 +98,12 @@ impl Context {
             bytes: 0,
             counted: None,
         }
+    }
+
+    /// Other tools from now on. The server has to read everything again.
+    pub fn set_tools(&mut self, tools: Value) {
+        self.fixed = self.system.len() + tools.to_string().len();
+        self.tools = tools;
     }
 
     /// Add what comes next, while it happens or from the file of a session. Whatever that
@@ -282,6 +290,7 @@ impl Context {
     fn copy(&self) -> Self {
         Self {
             system: self.system.clone(),
+            tools: self.tools.clone(),
             messages: self.messages.clone(),
             ids: HashSet::new(),
             open: Vec::new(),
@@ -387,7 +396,7 @@ impl Context {
         let mut body = json!({
             "model": model.id,
             "messages": messages,
-            "tools": tools::declared(),
+            "tools": self.tools,
             "stream": true,
             "stream_options": {"include_usage": true},
         });
@@ -489,6 +498,7 @@ fn project_files(cwd: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::harness::tools::Tools;
     use crate::backend::harness::tools::tests::Project;
 
     fn model() -> Model {
@@ -525,7 +535,7 @@ mod tests {
 
     #[test]
     fn requests_only_grow() {
-        let mut context = Context::new("system".into());
+        let mut context = Context::new("system".into(), json!([]));
         let mut model = model();
         context.add(&prompt("hello"), true);
         let messages = |context: &Context, model: &Model| {
@@ -563,7 +573,7 @@ mod tests {
 
     #[test]
     fn users_and_the_model_take_turns() {
-        let mut context = Context::new(String::new());
+        let mut context = Context::new(String::new(), json!([]));
         context.add(&prompt("a"), true);
         context.add(&Entry::Note("b".into()), true);
         assert_eq!(
@@ -595,7 +605,7 @@ mod tests {
             ),
             (vec![result("a"), prompt("p"), result("b")], "U"),
         ] {
-            let mut context = Context::new(String::new());
+            let mut context = Context::new(String::new(), json!([]));
             entries.iter().for_each(|entry| context.add(entry, true));
             let role = |m: &Value| m["role"].as_str().unwrap()[..1].to_uppercase();
             let found: String = context.messages.iter().map(role).collect();
@@ -606,7 +616,7 @@ mod tests {
 
     #[test]
     fn ids_are_used_once() {
-        let mut context = Context::new(String::new());
+        let mut context = Context::new(String::new(), json!([]));
         let ids: Vec<_> = ["a", "call_2", "a", "", "call_1", "b"]
             .map(|id| context.call_id(id))
             .into();
@@ -619,7 +629,7 @@ mod tests {
 
     #[test]
     fn nothing_and_no_thoughts() {
-        let mut context = Context::new(String::new());
+        let mut context = Context::new(String::new(), json!([]));
         context.add(&answer("", &[]), true);
         assert!(context.messages.is_empty());
         context.add(&answer("a", &[]), false);
@@ -670,7 +680,7 @@ mod tests {
             let room = Room {
                 window: 1000 + random(20_000),
             };
-            let mut context = Context::new("system".into());
+            let mut context = Context::new("system".into(), json!([]));
             let mut entries = Vec::new();
             for step in 0..60 {
                 let ids: Vec<_> = (0..random(4)).map(|n| format!("{step}-{n}")).collect();
@@ -728,7 +738,7 @@ mod tests {
                     Some(&json!("tool"))
                 );
             }
-            let mut loaded = Context::new("system".into());
+            let mut loaded = Context::new("system".into(), json!([]));
             entries.iter().for_each(|entry| loaded.add(entry, true));
             assert_eq!(loaded.request(&model()), context.request(&model()));
             // The question for a summary fits as well.
@@ -742,7 +752,7 @@ mod tests {
     /// The server knows better how many tokens a text has, also after room was made.
     #[test]
     fn counts_as_the_server_does() {
-        let mut context = Context::new(String::new());
+        let mut context = Context::new(String::new(), json!([]));
         for step in 0..20 {
             let id = step.to_string();
             context.add(&answer("", &[&id]), true);
@@ -786,7 +796,7 @@ mod tests {
 
     #[test]
     fn what_the_user_said_stays() {
-        let mut context = Context::new(String::new());
+        let mut context = Context::new(String::new(), json!([]));
         let long = "\u{e4}".repeat(MAX_PROMPTS);
         for text in ["first", &long, "third", "fourth"] {
             context.add(&prompt(text), true);
@@ -805,7 +815,7 @@ mod tests {
     /// H12
     #[test]
     fn instructions_and_tools_are_short() {
-        let size = INSTRUCTIONS.len() + tools::declared().to_string().len();
+        let size = INSTRUCTIONS.len() + Tools::new(true).declared().to_string().len();
         assert!(size / 4 <= 1500, "{} tokens", size / 4);
     }
 }

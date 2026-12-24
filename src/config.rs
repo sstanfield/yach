@@ -84,6 +84,8 @@ pub struct Config {
     pub effort: Option<String>,
     /// `None` if the file says nothing about it.
     pub sandbox: Option<Sandbox>,
+    /// Whether its model can run any command.
+    pub shell: bool,
     /// Directories that the agent that is built in may read, and those it works in too.
     pub read: Vec<String>,
     pub write: Vec<String>,
@@ -108,6 +110,7 @@ impl Default for Config {
             mode: None,
             effort: None,
             sandbox: None,
+            shell: true,
             read: Vec::new(),
             write: Vec::new(),
             auto_steps: None,
@@ -243,6 +246,9 @@ impl Config {
                         }
                     }
                 }
+                "shell" => {
+                    config.shell = value.bool().ok_or_else(|| wrong("on or off"))?;
+                }
                 "thinking" => {
                     config.thinking = value.bool().ok_or_else(|| wrong("true or false"))?;
                 }
@@ -287,9 +293,9 @@ impl Config {
 }
 
 /// All keys of the file, and those of a model.
-const KEYS: [&str; 12] = [
+const KEYS: [&str; 13] = [
     "agent", "agents", "auto", "editor", "effort", "mode", "model", "models", "read", "sandbox",
-    "thinking", "write",
+    "shell", "thinking", "write",
 ];
 const MODEL_KEYS: [&str; 8] = [
     "context", "efforts", "key", "key_env", "model", "request", "thoughts", "url",

@@ -55,6 +55,15 @@ fn shell(command: &str) -> Say {
     Say::call("shell", &json!({"command": command}).to_string())
 }
 
+/// The tools that a request offers.
+fn offered(body: &str) -> Vec<String> {
+    let body: Value = serde_json::from_str(body).unwrap();
+    let tools = body["tools"].as_array().unwrap().iter();
+    tools
+        .map(|tool| tool["function"]["name"].as_str().unwrap().into())
+        .collect()
+}
+
 /// The model answers each request with the next of these, then with "end".
 fn steps(steps: Vec<Vec<Say>>) -> ModelServer {
     let steps = Mutex::new(steps.into_iter());
@@ -764,6 +773,110 @@ impl Random {
             .wrapping_add(1);
         (self.0 >> 33) % n
     }
+}
+
+/// What the model searches needs no question, also in a sandbox that has to be there (H5).
+#[test]
+fn searches_without_a_question() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a.rs"), "needle\n").unwrap();
+    let search = |path: &str| {
+        let args = json!({"pattern": "needle", "path": path});
+        Say::call("grep", &args.to_string())
+    };
+    let server = steps(vec![vec![
+        search("."),
+        Say::call("glob", r#"{"pattern": "*.rs"}"#),
+        search("/usr/share"),
+        search(".."),
+    ]]);
+    let log = project.0.join("log");
+    let program = format!("echo \"$@\" >> {}; exec \"$@\"", log.display());
+    let words = ["sh", "-c", &program, "box"].map(|word| Word::One(word.into()));
+    let mut settings = server.settings();
+    settings.sandbox = Setting::Own(words.into());
+    let mut agent = project.agent(settings);
+    agent.prompt("go").unwrap();
+    let events = agent.wait_for(is_question);
+    assert_eq!(count(&events, is_question), 1);
+    agent.submit(Command::Cancel {
+        session: agent.session.clone(),
+    });
+    agent.wait_for(is_idle);
+    let log = fs::read_to_string(log).unwrap();
+    assert!(log.lines().count() >= 3, "{log}");
+    agent.prompt("go").unwrap();
+    agent.wait_for(is_idle);
+    let results = results(&server);
+    assert_eq!(results[..2], ["a.rs\n1\tneedle", "a.rs"]);
+}
+
+/// Without the shell the model has only what yach checks.
+#[test]
+fn without_the_shell() {
+    let project = Project::new();
+    let server = steps(vec![
+        vec![shell("touch bad")],
+        vec![],
+        vec![shell("touch bad")],
+    ]);
+    let settings = |has_shell| {
+        let mut settings = server.settings();
+        settings.sessions = Some(project.0.join("sessions"));
+        settings.shell = has_shell;
+        settings
+    };
+    let mut agent = project.agent(settings(false));
+    set_mode(&mut agent, "auto");
+    work(&mut agent, "yes");
+    let bodies = server.bodies();
+    assert_eq!(
+        offered(&bodies[0]),
+        ["read", "write", "edit", "grep", "find"]
+    );
+    let last = messages(&bodies[0]).pop().unwrap();
+    assert!(
+        last["content"]
+            .as_str()
+            .unwrap()
+            .contains("turned the tool shell off")
+    );
+    assert!(results(&server)[0].contains("There is no tool \"shell\""));
+
+    // On and off again, only the last one counts.
+    let say = |agent: &mut Agent, text: &str| {
+        agent.prompt(text).unwrap();
+        shown(&agent.wait_for(is_idle)).pop().unwrap()
+    };
+    assert!(say(&mut agent, "/shell").contains("is off"));
+    assert!(say(&mut agent, "/shell on").contains("now on"));
+    assert!(say(&mut agent, "/shell off").contains("now off"));
+    assert!(say(&mut agent, "/shell of").contains("Nothing was changed"));
+    work(&mut agent, "yes");
+    assert!(!project.cwd().join("bad").exists());
+    let id = agent.session.clone();
+    let before = server.bodies().pop().unwrap();
+    agent.shutdown();
+
+    // H11, and it stays off where a new session has it.
+    let mut agent = project.agent(settings(true));
+    load(&mut agent, &id, project.cwd());
+    agent.session = id;
+    work(&mut agent, "yes");
+    let after = server.bodies().pop().unwrap();
+    assert!(messages(&after).starts_with(&messages(&before)));
+    assert_eq!(offered(&after), offered(&before));
+    say(&mut agent, "/shell on");
+    work(&mut agent, "yes");
+    let after = server.bodies().pop().unwrap();
+    assert!(offered(&after).contains(&"shell".into()));
+    let last = messages(&after).pop().unwrap();
+    assert!(
+        last["content"]
+            .as_str()
+            .unwrap()
+            .contains("shell is there again")
+    );
 }
 
 /// H2: whatever happens at any step. The history is checked with every request.

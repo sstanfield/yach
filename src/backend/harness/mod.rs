@@ -37,7 +37,7 @@ pub use self::permission::Mode;
 use self::permission::Rules;
 use self::sandbox::Sandbox;
 use self::session::{Entry, Journal, Loaded};
-use self::tools::{Cancel, Place, Seen, TICK};
+use self::tools::{Cancel, Place, Seen, TICK, Tools};
 use self::turn::Turns;
 use super::{Backend, BackendError, EventSink, Tap};
 use crate::model::{
@@ -72,6 +72,8 @@ pub struct Settings {
     pub write: Vec<String>,
     /// What limits commands. Off if nobody says something else.
     pub sandbox: sandbox::Setting,
+    /// Whether a session starts with the tool `shell`.
+    pub shell: bool,
     /// Requests to the model in a turn, while the user is there to go on.
     pub max_steps: u32,
     /// The same for the mode `auto`, and how long a turn may take. `None` is no limit.
@@ -99,6 +101,7 @@ impl Settings {
             read: Vec::new(),
             write: Vec::new(),
             sandbox: sandbox::Setting::Off,
+            shell: true,
             max_steps: 100,
             auto_steps: None,
             auto_time: None,
@@ -122,6 +125,7 @@ struct Common {
     read: Vec<String>,
     write: Vec<String>,
     sandbox: Arc<Sandbox>,
+    shell: bool,
     max_steps: u32,
     auto_steps: Option<u32>,
     auto_time: Option<Duration>,
@@ -299,6 +303,7 @@ impl HarnessBackend {
             read,
             write,
             sandbox,
+            shell,
             max_steps,
             auto_steps,
             auto_time,
@@ -353,6 +358,7 @@ impl HarnessBackend {
                 read,
                 write,
                 sandbox: Arc::new(Sandbox::new(sandbox)),
+                shell,
                 max_steps,
                 auto_steps,
                 auto_time,
@@ -443,6 +449,7 @@ impl HarnessBackend {
                 ));
             }
             let (others, readable) = open_directories(&common, &cwd, &mut warnings);
+            let tools = Tools::new(common.shell);
             let mut turns = Turns {
                 place: Place {
                     cwd,
@@ -456,13 +463,15 @@ impl HarnessBackend {
                     sandboxed: chosen.sandbox,
                     seen: Seen::default(),
                 },
-                context: Context::new(system),
+                context: Context::new(system, tools.declared()),
                 journal,
                 rules: Rules::default(),
                 next_message: 0,
                 next_tool: 0,
                 has_worked: false,
                 told_to_plan: false,
+                tools,
+                knows_shell: true,
                 pending: Vec::new(),
                 aside: None,
                 id: id.clone(),
@@ -487,6 +496,11 @@ impl HarnessBackend {
                         name: COMPACT.into(),
                         description: "replace the older conversation with a summary".into(),
                         hint: Some("[what matters most]".into()),
+                    },
+                    AgentCommand {
+                        name: SHELL.into(),
+                        description: "whether the model can run commands".into(),
+                        hint: Some("[on|off]".into()),
                     },
                 ],
             });
@@ -517,6 +531,7 @@ impl HarnessBackend {
 /// The commands that a session does itself.
 const PROJECT: &str = "project";
 const COMPACT: &str = "compact";
+const SHELL: &str = "shell";
 
 /// The other projects and what may be read: from the configuration, and what yach knows.
 fn open_directories(

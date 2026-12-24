@@ -47,6 +47,9 @@ models:
 # Commands run in a sandbox: on, offline (no network), off, or a program.
 sandbox: on
 
+# Whether the model can run commands at all. /shell changes it for a session.
+shell: on
+
 # Directories that may be read without a question, and those to work in.
 read: [~/notes]
 write:

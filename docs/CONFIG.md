@@ -58,6 +58,7 @@ and yach does not change it.
 | `mode` | `plan`, `ask`, `edit` or `auto`, what may happen without a question | `ask` |
 | `effort` | How much the model thinks, one of its `efforts` | `default` |
 | `sandbox` | `on`, `offline` (no network), `off`, or a list with a program | `on` if the system has one, else `off` with a warning |
+| `shell` | `on` or `off`, whether the model can run any command. `/shell` changes it for a session. | `on` |
 | `read` | A list of directories that may be read without a question | Only what [SANDBOX.md](SANDBOX.md) lists |
 | `write` | A list of directories that count as projects, besides the one yach starts in | None |
 | `auto` | `steps` and `minutes`, limits of a turn in the mode `auto` | No limits |
