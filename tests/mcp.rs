@@ -211,6 +211,8 @@ fn both_protocols() {
             };
             assert!(has(json!("p"), "result") && has(json!(1), "error"));
         }
+        let events = format!("{:?}", work(&mut agent, "/shell off", ""));
+        assert!(events.contains("the MCP servers stay"), "{events}");
         agent.shutdown();
     }
 }

@@ -274,15 +274,25 @@ impl Journal {
         &self.day
     }
 
+    /// Have a file, also without an entry. The error is for the user, as in `add`.
+    pub fn keep(&mut self) -> Result<(), String> {
+        self.write(None)
+    }
+
     /// Add an entry. The error is for the user, and comes once: nothing is written after.
     pub fn add(&mut self, entry: &Entry) -> Result<(), String> {
+        self.write(Some(entry))
+    }
+
+    fn write(&mut self, entry: Option<&Entry>) -> Result<(), String> {
         let Some(dir) = &self.dir else {
             return Ok(());
         };
+        let write = |file: &mut File| entry.map_or(Ok(()), |e| write_line(file, &e.to_json()));
         let written = match &mut self.file {
-            Some(file) => write_line(file, &entry.to_json()),
+            Some(file) => write(file),
             None => create(dir, &self.id, &self.cwd, &self.day).and_then(|mut file| {
-                write_line(&mut file, &entry.to_json())?;
+                write(&mut file)?;
                 self.file = Some(file);
                 Ok(())
             }),
@@ -421,7 +431,8 @@ fn head(path: &Path) -> Option<(PathBuf, Option<String>)> {
     loop {
         let mut line = Vec::new();
         if reader.read_until(b'\n', &mut line).ok()? == 0 {
-            return Some((cwd, ran));
+            // Without a title nothing was said in it.
+            return ran.map(|ran| (cwd, Some(ran)));
         }
         match parse(&line).as_ref().and_then(Entry::from_json) {
             Some(Entry::Prompt(text)) => return Some((cwd, Some(title(&text)))),

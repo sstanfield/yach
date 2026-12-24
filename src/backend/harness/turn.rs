@@ -271,7 +271,14 @@ impl Turns {
                 }
                 _ => {}
             }
-            self.context.add(&entry, keep_thoughts);
+            // As it was when the answer came.
+            let known = match &entry {
+                Entry::Answer { model, .. } => self.common.models.find(model),
+                _ => None,
+            };
+            let known = known.and_then(|at| self.common.models.get(at));
+            let keeps = known.map_or(keep_thoughts, |model| model.thoughts);
+            self.context.add(&entry, keeps);
             match entry {
                 Entry::Prompt(text) => self.text(Role::User, text),
                 // The user has not seen it then either.
@@ -471,6 +478,10 @@ impl Turns {
                     Own::Compact(focus) => self.compact_now(focus, &cancel, &mut tokens),
                 };
                 self.text(Role::Agent, said);
+                // The user has seen something in this session, so it can be opened again.
+                if let Err(why) = self.journal.keep() {
+                    self.send(AgentEvent::Warning(why));
+                }
                 Some(reason)
             } else {
                 self.user(text);
@@ -493,6 +504,8 @@ impl Turns {
                         let reason = self.turn(&cancel, &mut tokens);
                         // After a good end none runs. But the next turn has another cancel.
                         self.stop_helpers();
+                        // Their answers are not lost if this was the last turn.
+                        self.flush();
                         let more = std::mem::take(&mut self.helpers.tokens);
                         tokens.total += more.total;
                         tokens.written += more.written;
@@ -638,7 +651,7 @@ impl Turns {
                 && !self.pending.iter().any(waits)
         };
         let files: Vec<_> = files.into_iter().filter(is_new).collect();
-        let most = most / files.len().max(1);
+        let mut texts = Vec::new();
         for file in files {
             let job = Job {
                 cancel,
@@ -654,10 +667,20 @@ impl Turns {
                     self.send(AgentEvent::Warning(text));
                 }
             }
-            let Some(mut text) = text else {
-                self.skipped.insert(file);
-                continue;
-            };
+            match text {
+                Some(text) => texts.push((file, text)),
+                None => drop(self.skipped.insert(file)),
+            }
+        }
+        // What a short one does not need is for the others.
+        let mut sizes: Vec<_> = texts.iter().map(|(_, text)| text.len()).collect();
+        sizes.sort_unstable();
+        let (mut left, mut most) = (most, 0);
+        for (at, size) in sizes.iter().enumerate() {
+            most = left / (sizes.len() - at);
+            left -= most.min(*size);
+        }
+        for (file, mut text) in texts {
             if text.len() > most {
                 text.truncate(text.floor_char_boundary(most));
                 text.push_str("\n[The rest does not fit here. Read it in the file.]");
@@ -849,9 +872,14 @@ impl Turns {
                 0 => "",
                 _ => " What runs in the background goes on, /jobs can stop it.",
             };
+            // Of the configuration. yach does not know what they do.
+            let others = match self.tools.has_others() {
+                true => " Your own tools and the MCP servers stay, and can run programs.",
+                false => "",
+            };
             format!(
                 "{is} off: the model has only tools whose paths yach checks, and no commands of \
-                 its own.{jobs}"
+                 its own.{others}{jobs}"
             )
         }
     }
@@ -1082,7 +1110,11 @@ impl Turns {
             if repeats(&last) {
                 return StopReason::Other("the model repeats the same call".into());
             }
-            self.take_steers();
+            if self.session.has_steers() {
+                self.take_steers();
+                self.tell_mode();
+                self.flush();
+            }
         }
     }
 

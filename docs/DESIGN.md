@@ -517,7 +517,7 @@ side question`.
 | Enter, Enter | Nothing typed, and prompts wait: stop the agent and send them now |
 | Esc | When watching another agent or a task: back to the main one. In a side question: close it. |
 | Esc, Esc | Stop the agent, as Ctrl-C does. With the keys of vi only in normal mode. |
-| Up, Down | Old prompts. One that yach still holds is taken out of the queue while it is in the editor. It goes back if the user moves on without a change. |
+| Up, Down | Old prompts. One that yach still holds is taken out of the queue while it is in the editor. It goes back if the user moves on without a change. If the work has ended meanwhile it is not sent, and yach says so. |
 | Ctrl-J, Alt+Enter, Shift+Enter | New line. Ctrl-J works in every terminal. |
 | Ctrl-C | Working: cancel the turn, and put queued prompts back into the editor. Text typed: clear it. Otherwise: press twice to quit. |
 | Ctrl-D | Quit, on an empty prompt |

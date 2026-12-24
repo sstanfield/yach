@@ -412,6 +412,7 @@ impl HarnessBackend {
                     list_sessions: keeps_sessions,
                     steer: true,
                     side: true,
+                    all_tokens: true,
                     run: true,
                 },
             });

@@ -216,6 +216,8 @@ pub struct Features {
     pub side: bool,
     /// It takes `Run`.
     pub run: bool,
+    /// Its `Tokens` are those of all requests of a turn, not only of the last one.
+    pub all_tokens: bool,
 }
 
 /// What an agent does with a prompt that came while it works.

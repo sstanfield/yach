@@ -73,8 +73,15 @@ fn details(ask: &Ask, title: Option<&str>) -> (String, Marks) {
         ToolContent::Text(_) => None,
     });
     let diffs: Vec<_> = details.edits.iter().flatten().chain(diffs).collect();
+    let is_input = |path: &str| {
+        details
+            .input
+            .iter()
+            .flatten()
+            .any(|(_, value)| value == path)
+    };
     for location in details.locations.iter().flatten() {
-        if diffs.iter().all(|diff| diff.path != location.path) {
+        if diffs.iter().all(|diff| diff.path != location.path) && !is_input(&location.path) {
             add(&format!("path: {}", location.path), Style::PLAIN);
         }
     }
@@ -241,7 +248,9 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Diff, PermissionAsk, PermissionKind, PermissionOption, ToolId, ToolPatch};
+    use crate::model::{
+        Diff, Location, PermissionAsk, PermissionKind, PermissionOption, ToolId, ToolPatch,
+    };
 
     const LOOK: Look = Look {
         color: false,
@@ -314,6 +323,23 @@ mod tests {
         let expected = ["  path: a\u{fffd}", "    x", "  - y", "  + z\u{fffd}"];
         let shown: Vec<&str> = rows.iter().map(|r| r.trim_end_matches("\x1b[K")).collect();
         assert_eq!(shown[1..5], expected);
+    }
+
+    #[test]
+    fn a_path_is_shown_once() {
+        let mut ask = ask(1, "");
+        ask.ask.details.input = Some(vec![("path".into(), "/a".into())]);
+        let location = |path: &str| Location {
+            path: path.into(),
+            line: None,
+        };
+        ask.ask.details.locations = Some(vec![location("/a"), location("/b")]);
+        let shown = Panel::default().draw(&ask, 1, Instant::now(), (40, 20), LOOK);
+        let shown = shown.concat();
+        assert_eq!(
+            (shown.matches("/a").count(), shown.matches("/b").count()),
+            (1, 1)
+        );
     }
 
     /// Requirement S3.

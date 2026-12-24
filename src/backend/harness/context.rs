@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::model::Model;
+use super::model::chat::THOUGHTS;
 use super::session::{Call, Entry};
 use super::tools::{Place, files};
 use super::{places, skills};
@@ -556,12 +557,20 @@ impl Context {
 
     fn body(&self, model: &Model) -> Value {
         let mut messages = vec![json!({"role": "system", "content": self.system})];
-        if model.images {
-            messages.extend_from_slice(&self.messages);
-        } else {
-            // It may be another one than before.
-            messages.extend(self.messages.iter().map(only_text));
-        }
+        // It may be another one than before, which knows no images or no thoughts.
+        messages.extend(self.messages.iter().map(|message| {
+            let mut message = match model.images {
+                true => message.clone(),
+                false => only_text(message),
+            };
+            if !model.thoughts
+                && message["role"] == "assistant"
+                && let Some(fields) = message.as_object_mut()
+            {
+                fields.retain(|name, _| !THOUGHTS.contains(&name.as_str()));
+            }
+            message
+        }));
         let mut body = json!({
             "model": model.id,
             "messages": messages,

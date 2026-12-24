@@ -71,6 +71,7 @@ pub fn features(result: &Value) -> Features {
         // ACP has nothing for it.
         side: false,
         run: false,
+        all_tokens: false,
     }
 }
 

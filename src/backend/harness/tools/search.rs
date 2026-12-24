@@ -395,7 +395,7 @@ fn with_escapes(pattern: &str, others: &[(char, &str)]) -> String {
                 match c {
                     '[' if !is_class => (is_class, is_start) = (true, true),
                     // As the first one it is a letter.
-                    '^' => is_start = was_start,
+                    '^' => is_start = was_start && out.ends_with('['),
                     ']' if !was_start => is_class = false,
                     _ => {}
                 }
@@ -962,6 +962,7 @@ mod tests {
         for (pattern, expected) in [
             (r"\<a\t", "STARTa\t"),
             (r"[\<(]\<[^]\<]\<", r"[\<(]START[^]\<]START"),
+            (r"[^^]\<", "[^^]START"),
             (r"[]\<\t]\\<\[\<", "[]\\<\t]\\\\<\\[START"),
         ] {
             assert_eq!(with_escapes(pattern, &words), expected, "{pattern}");

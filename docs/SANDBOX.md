@@ -264,7 +264,7 @@ configuration gets no command without it.
   as after `git init --separate-git-dir`, or where `.git` is a link, put the real directory in
   `write`. Then commands can change its `hooks` and `config` too.
 - On macOS a command cannot open the terminal that yach runs in: it could draw over a question, or
-  read what you type. It can open your other ones.
+  read what you type. It can open your other ones, and in tmux and its kind also the one around it.
 - `sandbox: on`, `offline`, `off` or the name of your own in the configuration is what a session
   starts with.
 - On Linux it needs the package `bubblewrap`. Ubuntu since 24.04 may also forbid what it does, see

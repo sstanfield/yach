@@ -244,6 +244,8 @@ pub trait Tool: Send + Sync {
 #[derive(Clone)]
 pub struct Tools {
     all: Vec<Arc<dyn Tool>>,
+    /// How many of them are built in. They are the first.
+    built_in: usize,
     /// Without it the model can only do what the other tools allow, and yach checks the
     /// paths of those.
     pub has_shell: bool,
@@ -268,8 +270,10 @@ impl Tools {
                 Arc::new(shell::Shell::new()),
                 Arc::new(background::JobTool::new()),
             ],
+            built_in: 0,
             has_shell,
         };
+        tools.built_in = tools.all.len();
         for entry in commands {
             tools.all.push(Arc::new(command::Command::new(entry)));
         }
@@ -292,6 +296,7 @@ impl Tools {
         let is_one = |tool: &&Arc<dyn Tool>| names.contains(&tool.spec().name.as_str());
         Self {
             all: self.all.iter().filter(is_one).cloned().collect(),
+            built_in: self.built_in,
             has_shell: false,
         }
     }
@@ -300,8 +305,14 @@ impl Tools {
     pub fn everything(&self) -> Self {
         Self {
             all: self.all.clone(),
+            built_in: self.built_in,
             has_shell: true,
         }
+    }
+
+    /// Whether there are commands of the configuration, or tools of MCP servers.
+    pub fn has_others(&self) -> bool {
+        self.all.len() > self.built_in
     }
 
     /// Those that the model can use now.

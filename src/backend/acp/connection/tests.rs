@@ -376,13 +376,16 @@ fn a_turn_that_ends_closes_its_permissions() {
 fn not_signed_in() {
     let mut connection = ready(&json!({}));
     submit(&mut connection, Command::NewSession { cwd: "/".into() });
-    let error = json!({"id": 1, "error": {"code": -32000, "message": "auth"}});
+    let error = json!({"id": 1, "error": {"code": -32000, "message": "auth", "data": "why"}});
     let output = receive(&mut connection, &error);
     let [AgentEvent::Failed { request, message }] = &output.events[..] else {
         panic!("{output:?}");
     };
     assert_eq!(*request, Request::NewSession);
-    assert!(message.contains("Run `x login`"), "{message}");
+    assert!(
+        message.contains("Run `x login`") && message.contains("why"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -658,6 +661,14 @@ fn goose_takes_a_prompt_while_it_works() {
     // Too late.
     let output = connection.submit(steer(3)).unwrap();
     assert_eq!(output.events, [steered(3, Fate::Refused)]);
+
+    // Stopped before the run was known: nobody wants it any more.
+    let mut connection = working(&json!({"agentCapabilities": {"_meta": {"goose": {}}}}));
+    connection.submit(steer(1)).unwrap();
+    let session = sid();
+    connection.submit(Command::Cancel { session }).unwrap();
+    let output = receive(&mut connection, &run(json!("r")));
+    assert!(output.lines.is_empty(), "{output:?}");
 }
 
 /// As opencode 2.5.1 does it.

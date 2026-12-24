@@ -159,6 +159,21 @@ fn is_a(value: &Value, kind: &str) -> bool {
     }
 }
 
+/// Whether a schema names `null`.
+fn takes_null(schema: &Value) -> bool {
+    let list = |name: &str| {
+        schema
+            .get(name)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    schema.get("type").is_some_and(|kind| kind == "null")
+        || list("type").any(|kind| kind == "null")
+        || list("enum").any(Value::is_null)
+        || list("anyOf").chain(list("oneOf")).any(takes_null)
+}
+
 /// Make a value fit a schema, or say why it does not. Knows the part of JSON Schema that
 /// our tools use: type, enum, properties, required, items. Fields that are not in the schema are
 /// an error: to leave out a "directory" could do something in the wrong one.
@@ -215,11 +230,7 @@ fn fit(value: &mut Value, schema: &Value, path: &str) -> Result<(), String> {
             };
             // Some models send all fields. Where a `null` can be right it stays: for some servers
             // it means to clear something.
-            let is_right = |name: &str| {
-                let kind = known.get(name).map(|field| field.get("type"));
-                let is_other = |kind: &Value| kind.as_str().is_some_and(|kind| kind != "null");
-                kind.is_some_and(|kind| !kind.is_some_and(is_other))
-            };
+            let is_right = |name: &str| known.get(name).is_some_and(takes_null);
             fields.retain(|name, value| !value.is_null() || required(name) || is_right(name));
             let within = |name: &str| match path {
                 "" => name.to_string(),
@@ -378,8 +389,12 @@ mod tests {
             "b": {"type": ["string", "null"]},
             "c": {"anyOf": [{"type": "null"}, {"type": "string"}]},
             "d": {"enum": ["x", null]},
+            "e": {"enum": ["x"]},
+            "f": {"type": ["string", "integer"]},
+            "g": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
         }});
-        let text = r#"{"a": null, "b": null, "c": null, "d": null}"#;
+        let text =
+            r#"{"a": null, "b": null, "c": null, "d": null, "e": null, "f": null, "g": null}"#;
         let expected = json!({"b": null, "c": null, "d": null});
         assert_eq!(arguments(text, &schema), Ok(expected));
     }

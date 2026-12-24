@@ -937,7 +937,8 @@ fn without_the_shell() {
     };
     assert!(say(&mut agent, "/shell").contains("is off"));
     assert!(say(&mut agent, "/shell on").contains("now on"));
-    assert!(say(&mut agent, "/shell off").contains("now off"));
+    let off = say(&mut agent, "/shell off");
+    assert!(off.contains("now off") && !off.contains("MCP"), "{off}");
     assert!(say(&mut agent, "/shell of").contains("Nothing was changed"));
     work(&mut agent, "yes");
     assert!(!project.cwd().join("bad").exists());
@@ -1426,6 +1427,7 @@ fn prompts_while_it_works() {
     agent.prompt("go").unwrap();
     agent.wait_for(|e| matches!(e, AgentEvent::Tool { patch, .. } if patch.status == Some(ToolStatus::Running)));
     steer(&mut agent, 2, "also this").unwrap();
+    set_mode(&mut agent, "plan");
     let events = agent.wait_for(is_idle);
     let fates: Vec<_> = events
         .iter()
@@ -1436,10 +1438,9 @@ fn prompts_while_it_works() {
         .collect();
     assert_eq!(fates, [(2, Fate::Kept), (2, Fate::Taken)]);
     let bodies = server.bodies();
-    assert_eq!(
-        last(&serde_json::from_str(&bodies[1]).unwrap()),
-        ("user", "also this")
-    );
+    let body = serde_json::from_str(&bodies[1]).unwrap();
+    let (role, text) = last(&body);
+    assert!(role == "user" && text.starts_with("also this\n\n[yach: the user wants a plan first"));
 
     // Kept when the turn is cancelled: the model reads it before the next prompt.
     let server = steps(vec![vec![Say::Text("a"), Say::Hang]]);
@@ -4402,6 +4403,23 @@ fn instructions_in_each_directory() {
     assert_eq!(reads_until_seen(&project, vec![name], 32_000), (1, 0));
 }
 
+/// What a short one does not need is for the others.
+#[test]
+fn long_and_short_instructions() {
+    let project = Project::new();
+    let dir = project.cwd().join("a/b");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(project.cwd().join("a/AGENTS.md"), "short").unwrap();
+    let long = format!("{}LAST RULE", "Be kind. ".repeat(1000));
+    fs::write(dir.join("AGENTS.md"), long).unwrap();
+    fs::write(dir.join("f"), "text\n").unwrap();
+    let server = steps(vec![vec![read("a/b/f")]]);
+    let mut settings = server.settings();
+    settings.models[0].context = Some(32_000);
+    work(&mut project.agent(settings), "yes");
+    assert!(server.bodies()[1].contains("LAST RULE"));
+}
+
 /// Five calls again and again, as from a model that waits for five jobs: it is told first.
 #[test]
 fn a_larger_circle() {
@@ -4525,4 +4543,136 @@ fn half_a_line_is_asked_again() {
     settings.models = vec![Model::new("m", &url, "model-id", None).unwrap()];
     work(&mut project.agent(settings), "yes");
     assert!(count.load(Ordering::SeqCst) > 1);
+}
+
+/// A session that has only been looked at has a file, so `/restart` can go on with it. It is
+/// not worth a place in the list.
+#[test]
+fn a_session_with_only_commands() {
+    let project = Project::new();
+    let server = steps(Vec::new());
+    let start = || {
+        let mut settings = server.settings();
+        settings.sessions = Some(project.0.join("sessions"));
+        project.agent(settings)
+    };
+    let mut agent = start();
+    let id = agent.session.clone();
+    agent.prompt("/mcp").unwrap();
+    agent.wait_for(is_idle);
+    agent.shutdown();
+    let mut agent = start();
+    let events = load(&mut agent, &id, project.cwd());
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::SessionStarted { .. })
+    ));
+    let cwd = Some(project.cwd());
+    agent.submit(Command::ListSessions { cwd });
+    let events = agent.wait_for(|e| matches!(e, AgentEvent::Sessions(_)));
+    assert!(matches!(events.last(), Some(AgentEvent::Sessions(list)) if list.is_empty()));
+    // It is one as soon as something is said.
+    agent.session = id;
+    work(&mut agent, "");
+    assert_eq!(server.bodies().len(), 1);
+}
+
+/// A helper has ended, then the user stops the other one and leaves.
+#[test]
+fn an_answer_of_a_helper_is_kept() {
+    let project = Project::new();
+    let server = ModelServer::start(|request| {
+        let all = request.to_string();
+        let task = |task: &str| json!({"task": task, "background": true}).to_string();
+        if all.contains("You help another agent") {
+            return match all.contains("slow") {
+                true => vec![Say::Hang],
+                false => vec![Say::Text("THE ANSWER")],
+            };
+        }
+        match request["messages"].as_array().unwrap().len() {
+            2 => vec![
+                Say::call("agent", &task("look")),
+                Say::call("agent", &task("slow")),
+            ],
+            _ => vec![Say::Text("end")],
+        }
+    });
+    let mut settings = server.settings();
+    settings.models[0].parallel = 2;
+    settings.mode = Mode::Auto;
+    settings.sessions = Some(project.0.join("sessions"));
+    let mut agent = project.agent(settings);
+    let path = format!("sessions/{}.jsonl", agent.session.0);
+    agent.prompt("go").unwrap();
+    agent.wait_for(|event| {
+        matches!(event, AgentEvent::Tool { patch, .. }
+            if patch.status == Some(ToolStatus::Completed))
+    });
+    // It was shown a moment before the turn took it in.
+    std::thread::sleep(Duration::from_millis(200));
+    agent.cancel();
+    agent.wait_for(is_idle);
+    agent.shutdown();
+    let file = fs::read_to_string(project.0.join(path)).unwrap();
+    assert!(file.contains("THE ANSWER"), "{file}");
+}
+
+/// Each model gets thoughts only if it takes them, and the same after a session is loaded.
+#[test]
+fn thoughts_of_two_models() {
+    let project = Project::new();
+    let server = ModelServer::start(|_| {
+        let events = [
+            json!({"choices": [{"delta": {"reasoning_content": "HMM"}}]}),
+            json!({"choices": [{"delta": {"content": "end"}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ];
+        let events = events.map(|event| format!("data: {event}\n\n")).concat();
+        vec![Say::Raw(format!("{events}data: [DONE]\n\n").into_bytes())]
+    });
+    let start = || {
+        let mut settings = server.settings();
+        settings.sessions = Some(project.0.join("sessions"));
+        let mut plain = settings.models[0].clone();
+        plain.name = "plain".into();
+        plain.thoughts = false;
+        settings.models.push(plain);
+        project.agent(settings)
+    };
+    let choose = |agent: &mut Agent, value: &str| {
+        agent.submit(Command::SetOption {
+            session: agent.session.clone(),
+            option: "model".into(),
+            value: value.into(),
+        });
+    };
+    let mut agent = start();
+    let id = agent.session.clone();
+    let first = server.settings().models[0].name.clone();
+    work(&mut agent, "");
+    choose(&mut agent, "plain");
+    work(&mut agent, "");
+    choose(&mut agent, &first);
+    work(&mut agent, "");
+    choose(&mut agent, "plain");
+    work(&mut agent, "");
+    agent.shutdown();
+    let mut agent = start();
+    load(&mut agent, &id, project.cwd());
+    agent.session = id;
+    work(&mut agent, "");
+    choose(&mut agent, &first);
+    work(&mut agent, "");
+    let bodies = server.bodies();
+    let thoughts = |at: usize| bodies[at].matches("HMM").count();
+    // Of the four answers the two of the first model have some, and only that one gets them.
+    assert_eq!([1, 2, 3, 4].map(thoughts), [0, 1, 0, 0]);
+    assert_eq!(thoughts(5), 2);
+    let messages = |at: usize| {
+        let body: Value = serde_json::from_str(&bodies[at]).unwrap();
+        body["messages"].as_array().unwrap().clone()
+    };
+    assert!(messages(4).starts_with(&messages(3)));
+    assert!(messages(5).starts_with(&messages(2)));
 }

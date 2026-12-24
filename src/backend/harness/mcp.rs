@@ -172,8 +172,9 @@ impl Servers {
         };
         if entry.is_from_project && around.sandboxed == State::Off {
             return Err(Failure::NotSent(
-                "it comes with the project, so it runs only in the sandbox, which is off. Put it \
-                 into your own configuration to run it without one"
+                "it comes with the project, so it runs only in the sandbox, which was off when \
+                 it was to start. Set `sandbox: on` in your configuration, or put the server there \
+                 to run it without one"
                     .into(),
             ));
         }

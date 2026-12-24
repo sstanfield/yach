@@ -161,7 +161,8 @@ impl Tmux {
 /// T3: the terminal is as before, however it ends.
 fn restores(end: impl Fn(&Tmux), expected: &str) {
     let demo = demo_path();
-    let stty = "echo stty $(stty -g | cksum)";
+    // Without a state that macOS sets by itself if something typed was not read yet.
+    let stty = "echo stty $(stty -a | sed 's/-*pendin//' | cksum)";
     let command = format!("{stty}; {demo}; echo code $?; {stty}; sleep 60");
     let t = Tmux::new(SIZE, &command);
     t.wait_for("idle");
@@ -708,6 +709,14 @@ fn unmarked_paste() {
     assert!(!screen.contains("firstsecond"), "{screen}");
     t.keys(&["Enter"]);
     t.wait_for("you said: first");
+
+    // Longer than what is read at once, with an Enter wherever that ends.
+    let t = Tmux::demo(SIZE);
+    t.run(&["set-buffer", &format!("start{}the end", "\n".repeat(700))]);
+    t.run(&["paste-buffer"]);
+    // The prompt would be out of sight.
+    let screen = t.wait_for("the end");
+    assert!(screen.contains("● idle"), "{screen}");
 }
 
 /// S2: what was typed before a question is no answer.
@@ -767,6 +776,17 @@ fn status_line() {
     t.wait_for("plan 1/3");
     t.keys(&["C-c"]);
     t.wait_for("● idle");
+    // One that was looked at while the work ended does not go on by itself.
+    t.prompt("tools");
+    t.wait_for("working");
+    t.prompt("later");
+    t.wait_for("queued 1");
+    t.keys(&["Up"]);
+    t.wait_for("not queued any more");
+    t.keys(&["C-c"]);
+    t.wait_for("● idle");
+    t.keys(&["Down"]);
+    t.wait_for("that prompt was not sent");
     t.prompt("ask");
     t.wait_for("needs approval");
     t.keys(&["C-c"]);

@@ -12,7 +12,7 @@ const MAX_LINE: usize = 16 * 1024 * 1024;
 const MAX_ANSWER: usize = 64 * 1024 * 1024;
 
 /// The fields in which servers send thoughts.
-const THOUGHTS: [&str; 3] = ["reasoning_content", "reasoning", "thinking"];
+pub const THOUGHTS: [&str; 3] = ["reasoning_content", "reasoning", "thinking"];
 
 const OPEN: &str = "<think>";
 const CLOSE: &str = "</think>";

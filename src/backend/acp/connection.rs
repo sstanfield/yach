@@ -228,6 +228,8 @@ impl Connection {
                     && state.running
                 {
                     state.cancelled = true;
+                    // The agent never gets them. They go back at the end of the turn.
+                    state.held.clear();
                     let params = json!({"sessionId": session.0});
                     let line = rpc::notification("session/cancel", params);
                     output.lines.push(line);
@@ -488,18 +490,16 @@ impl Connection {
     }
 
     fn explain(&self, error: &RpcError) -> String {
+        let said = match &error.data {
+            Some(data) if *data != error.message => format!("{}: {data}", error.message),
+            _ => error.message.clone(),
+        };
         let help = &self.sign_in_help;
         // Others use this number for anything.
         if error.code == AUTH_REQUIRED && !help.is_empty() {
-            return format!(
-                "the agent is not signed in. {help}. It says: {}",
-                error.message
-            );
+            return format!("the agent is not signed in. {help}. It says: {said}");
         }
-        match &error.data {
-            Some(data) if *data != error.message => format!("{}: {data}", error.message),
-            _ => error.message.clone(),
-        }
+        said
     }
 
     fn response(&mut self, pending: Pending, result: Result<Value, RpcError>) -> Output {

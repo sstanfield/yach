@@ -48,6 +48,8 @@ pub enum Kind {
 pub struct Queued {
     pub text: String,
     pub offer: Offer,
+    /// The user wants it back, but the agent may have it. What it says decides.
+    is_withdrawn: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +78,7 @@ impl From<String> for Queued {
         Self {
             text,
             offer: Offer::None,
+            is_withdrawn: false,
         }
     }
 }
@@ -721,6 +724,17 @@ impl State {
         if let Some(queued) = self.queue.get_mut(at) {
             queued.offer = offer;
         }
+        self.withdraw();
+    }
+
+    /// What the user wanted back and the agent does not have.
+    fn withdraw(&mut self) {
+        let is_back = |q: &Queued| q.is_withdrawn && !q.is_with_agent();
+        let (back, rest) = self.queue.drain(..).partition(is_back);
+        self.queue = rest;
+        let back: VecDeque<Queued> = back;
+        self.left_prompts
+            .extend(back.into_iter().map(|queued| queued.text));
     }
 
     /// The agent did not get this one.
@@ -744,11 +758,14 @@ impl State {
         kept.len()
     }
 
-    /// Everything that waits, for the editor. What the agent keeps would be read twice.
+    /// Everything that waits, for the editor. What the agent keeps would be read twice. What it
+    /// may have comes later, in `left_prompts`, if it did not take it.
     pub fn give_back(&mut self) -> Vec<String> {
-        let is_kept = |q: &Queued| matches!(q.offer, Offer::Kept(_));
-        let (kept, rest) = self.queue.drain(..).partition(is_kept);
-        self.queue = kept;
+        let (with_agent, rest) = self.queue.drain(..).partition(Queued::is_with_agent);
+        self.queue = with_agent;
+        for queued in &mut self.queue {
+            queued.is_withdrawn = matches!(queued.offer, Offer::Made(_));
+        }
         let rest: VecDeque<Queued> = rest;
         rest.into_iter().map(|queued| queued.text).collect()
     }
@@ -915,7 +932,13 @@ impl State {
                     // This agent does not know the session we had.
                     self.lost = self.session.take().or(self.lost.take());
                 }
-                self.notice(Level::Error, &format!("{what}: {message}"));
+                let is_lost = request == Request::LoadSession && self.session.is_none();
+                let help = if is_lost {
+                    ". /new starts an empty one"
+                } else {
+                    ""
+                };
+                self.notice(Level::Error, &format!("{what}: {message}{help}"));
             }
             AgentEvent::Warning(text) => self.notice(Level::Info, &text),
             AgentEvent::Closed(reason) => {
@@ -947,6 +970,7 @@ impl State {
                 queued.offer = Offer::None;
             }
         }
+        self.withdraw();
         // It reads what it kept only with another prompt. If there is none it is better
         // that it reads the last one twice than that nothing happens.
         let sends_next = turn.as_ref().is_some_and(|turn| turn.sends_next);
@@ -979,7 +1003,8 @@ impl State {
         // send the numbers of the turn before when there are no new ones.
         let is_context = |t: &Tokens| Some(t.total) == self.usage.used;
         let is_old = turn.before.used == self.usage.used;
-        let is_sum = |t: &Tokens| !is_context(t) || (turn.tools == 0 && !is_old);
+        let is_sum =
+            |t: &Tokens| self.features.all_tokens || !is_context(t) || (turn.tools == 0 && !is_old);
         let ended = Ended {
             time: now.saturating_duration_since(turn.started),
             tools: turn.tools,
@@ -1089,9 +1114,7 @@ impl State {
                     started: (!self.replay).then_some(now),
                     ended: None,
                 };
-                // A plan, or that room was made, is no work with a tool.
-                let is_tool = patch.kind != Some(ToolKind::Think);
-                if let Some(turn) = self.turn.as_mut().filter(|_| is_tool) {
+                if let Some(turn) = &mut self.turn {
                     turn.tools += 1;
                 }
                 let at = self.push(Kind::Tool(tool), "");
@@ -1145,6 +1168,10 @@ impl State {
         };
         if matches!(state, ToolState::Completed | ToolState::Failed) {
             tool.ended = tool.ended.or(Some(now));
+        }
+        if tool.state == ToolState::Pending && state == ToolState::Running {
+            // It may have waited for an answer of the user.
+            tool.started = tool.started.map(|_| now);
         }
         let changed = state != tool.state || !live_only;
         tool.state = state;
@@ -1264,6 +1291,7 @@ mod tests {
             steer: true,
             side: true,
             run: true,
+            all_tokens: false,
         };
         state.apply(AgentEvent::Ready { agent, features }, Instant::now());
         assert!(state.next_session().is_some());
@@ -1640,20 +1668,6 @@ mod tests {
             state.apply(event(ToolPatch::default()), now);
             state.apply(event(ToolPatch::default()), now);
         }
-        // That room was made is shown like a tool, and is none.
-        let patch = ToolPatch {
-            kind: Some(ToolKind::Think),
-            ..ToolPatch::default()
-        };
-        let id = ToolId(format!("{}-room", state.turns));
-        state.apply(
-            AgentEvent::Tool {
-                session: session.clone(),
-                id,
-                patch,
-            },
-            now,
-        );
         usage(state, used, None, now);
         let tokens = Tokens { total, written: 5 };
         state.apply(
@@ -1706,6 +1720,9 @@ mod tests {
         assert_eq!(turn(&mut state, 1, 200, 200).tokens, None);
         // The numbers of the turn before.
         assert_eq!(turn(&mut state, 0, 200, 200).tokens, None);
+        // One that counts all of them.
+        state.features.all_tokens = true;
+        assert!(turn(&mut state, 1, 300, 300).tokens.is_some());
     }
     fn queued(state: &State) -> Vec<(&str, Offer)> {
         let queue = state.queue.iter();
@@ -1774,6 +1791,33 @@ mod tests {
                 state.steered(id, Fate::Kept);
             }
         };
+        // Withdrawn before it said whether it keeps it: only one of both has it.
+        for (fate, back) in [(Fate::Kept, vec![]), (Fate::Refused, vec!["b"])] {
+            let mut state = state();
+            state.queue.extend(["a", "b"].map(|t| t.to_string().into()));
+            state.next_prompt(now).unwrap();
+            let Some(Command::Steer { id, .. }) = state.next_steer() else {
+                panic!("b is offered");
+            };
+            state.cancel(now).unwrap();
+            assert!(state.give_back().is_empty());
+            state.steered(id, fate);
+            idle(&mut state, StopReason::Cancelled);
+            assert_eq!(state.left_prompts, back);
+            assert_eq!(state.queue.len(), 1 - back.len());
+        }
+        // Nothing was said about it.
+        let mut state0 = state();
+        state0
+            .queue
+            .extend(["a", "b"].map(|t| t.to_string().into()));
+        state0.next_prompt(now).unwrap();
+        assert!(state0.next_steer().is_some());
+        state0.cancel(now).unwrap();
+        assert!(state0.give_back().is_empty());
+        idle(&mut state0, StopReason::Cancelled);
+        assert_eq!(state0.left_prompts, ["b"]);
+        assert_eq!(state0.next_prompt(now), None);
         // Read before the end, even if it did not say so.
         let mut state1 = state();
         keep(&mut state1, &["a", "b"]);
@@ -2107,6 +2151,30 @@ mod tests {
         let helper = state.apart(at).unwrap();
         assert_eq!(texts(helper), ["task"]);
         assert_ne!(helper.epoch, epoch, "it is another transcript");
+    }
+
+    /// What a tool took is not how long the user thought about it.
+    #[test]
+    fn time_of_a_tool() {
+        let mut state = state();
+        let start = Instant::now();
+        let mut at = |status, seconds| {
+            let patch = ToolPatch {
+                status: Some(status),
+                ..ToolPatch::default()
+            };
+            let now = start + Duration::from_secs(seconds);
+            state.tool(ToolId("t".into()), patch, now);
+        };
+        at(ToolStatus::Pending, 0);
+        at(ToolStatus::Running, 60);
+        at(ToolStatus::Running, 61);
+        at(ToolStatus::Completed, 62);
+        let Some(Kind::Tool(tool)) = state.blocks.last().map(|block| &block.kind) else {
+            panic!("a tool");
+        };
+        let took = tool.ended.unwrap() - tool.started.unwrap();
+        assert_eq!(took, Duration::from_secs(2));
     }
 
     /// Neither of them has reached the agent.

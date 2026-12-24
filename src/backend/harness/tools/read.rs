@@ -167,13 +167,13 @@ fn picture(file: File, intent: &Intent, job: &Job) -> io::Result<Result<Output, 
     }))
 }
 
-/// The most bytes of text. What does not fit into the context must not count as seen.
 /// The most that a result can need.
 pub const MOST: usize = MAX_BYTES + NOTE;
 
 /// For the note at the end.
 const NOTE: usize = 200;
 
+/// The most bytes of text. What does not fit into the context must not count as seen.
 fn most(job: &Job) -> usize {
     MAX_BYTES.min(job.place.room.saturating_sub(NOTE))
 }

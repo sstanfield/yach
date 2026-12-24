@@ -500,7 +500,10 @@ impl App {
             // What runs in it would go on where nobody sees it. An agent that is new does not
             // know it, and others have nothing for that.
             let _ = self.agents.submit(Command::Close { session });
-            self.back.append(&mut self.state.left_prompts);
+        }
+        self.back.append(&mut self.state.left_prompts);
+        if let Some(side) = &mut self.state.side {
+            self.back.append(&mut side.left_prompts);
         }
         if is_closed {
             let text = "Enter starts the agent again. What you typed is kept.";
@@ -580,10 +583,15 @@ impl App {
         }
         if let Some((at, text)) = self.recalled.take()
             && text == from
-            && self.state.turn.is_some()
         {
-            let at = at.min(self.state.queue.len());
-            self.state.queue.insert(at, text.into());
+            if self.state.turn.is_some() {
+                let at = at.min(self.state.queue.len());
+                self.state.queue.insert(at, text.into());
+            } else {
+                // To start something new now would be a surprise.
+                let text = "that prompt was not sent, the work has ended. It is in the history";
+                self.ui.say(text, now);
+            }
         }
         if let Some(at) = self.state.recall(to) {
             self.recalled = Some((at, to.into()));

@@ -290,7 +290,8 @@ fn no_session_after_a_restart() {
     t.wait_for("hello there");
     t.prompt("/restart");
     let screen = t.wait_for("no session");
-    assert!(screen.contains("cannot load the session: no such session"));
+    let why = "cannot load the session: no such session. /new starts an empty one";
+    assert!(screen.contains(why), "{screen}");
     // What is typed now is not lost, and the transcript is still there.
     t.prompt("where");
     t.wait("it to come back", |s| {
