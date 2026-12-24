@@ -13,5 +13,6 @@ pub mod log;
 pub mod model;
 pub mod process;
 pub mod rpc;
+pub mod serve;
 pub mod sys;
 pub mod ui;

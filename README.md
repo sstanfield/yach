@@ -164,6 +164,20 @@ terminal selects by itself.
   all projects.
 - **More:** `/project add DIR` to work in a second directory, `/compact`, `/jobs`, `/mcp`, `/shell`.
 
+## In an editor
+
+`yach --acp` is the same agent without the interface, for an editor that speaks the
+[Agent Client Protocol](https://agentclientprotocol.com). In the settings of Zed:
+
+```json
+"agent_servers": {
+  "yach": {"type": "custom", "command": "/usr/local/bin/yach", "args": ["--acp"]}
+}
+```
+
+It has the same configuration, tools, sandbox and sessions. [docs/ACP.md](docs/ACP.md) says what works there and what
+does not.
+
 ## Other agents
 
 yach can also be the interface for another agent that speaks the

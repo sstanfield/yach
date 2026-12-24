@@ -5,6 +5,7 @@
 mod common;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -68,9 +69,8 @@ fn closed(events: &[AgentEvent]) -> &CloseReason {
     }
 }
 
-/// yach's own agent, with a server that plays the model.
-fn harness(sink: EventSink) -> Box<dyn Backend> {
-    let server = ModelServer::start(|request| match last(request) {
+fn model() -> ModelServer {
+    ModelServer::start(|request| match last(request) {
         ("user", "hello") => vec![Say::Text("hello "), Say::Text("there")],
         ("user", "ask") => vec![Say::call("shell", r#"{"command": "true"}"#)],
         ("tool", _) => vec![Say::Text("answered")],
@@ -78,8 +78,21 @@ fn harness(sink: EventSink) -> Box<dyn Backend> {
         // After a cancelled prompt the next one comes with it.
         ("user", text) if text.ends_with("hello") => vec![Say::Text("hello there")],
         other => panic!("{other:?}"),
-    });
-    Box::new(HarnessBackend::start(server.settings(), sink))
+    })
+}
+
+/// yach's own agent, with a server that plays the model.
+fn harness(sink: EventSink) -> Box<dyn Backend> {
+    Box::new(HarnessBackend::start(model().settings(), sink))
+}
+
+/// The same behind `yach --acp`: both sides of the protocol are ours (E3).
+fn served(sink: EventSink) -> Box<dyn Backend> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let name = format!("served-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let agent = common::served(&dir, &model().url());
+    Box::new(AcpBackend::start(&agent, Path::new("/"), sink).unwrap())
 }
 
 fn a_turn(start: fn(EventSink) -> Box<dyn Backend>) {
@@ -219,6 +232,13 @@ contract! {
     // It is part of yach and cannot crash alone. What it needs, the server, can: see
     // tests/harness.rs.
     harness_backend: harness:
+        a_turn
+        one_prompt_at_a_time
+        permission_answers
+        cancel_with_open_permission
+        shutdown_during_a_turn
+        shutdown_while_nobody_listens;
+    served_harness: served:
         a_turn
         one_prompt_at_a_time
         permission_answers

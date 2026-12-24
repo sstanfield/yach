@@ -1,5 +1,6 @@
 //! Shared by the tests that run a program.
 #![allow(dead_code, reason = "not every test program uses all of it")]
+#![allow(clippy::unwrap_used, reason = "a panic is how a test fails")]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -46,6 +47,24 @@ fn build_examples() -> PathBuf {
 /// The command that starts examples/fake_agent.rs in a mode ("" is the normal one).
 pub fn fake_agent(mode: &str) -> Vec<String> {
     vec![example("fake_agent"), mode.into()]
+}
+
+/// The command that starts yach as an agent with this model server. All its files are in dir.
+pub fn served(dir: &Path, url: &str) -> Vec<String> {
+    let config = dir.join("config/yach");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    let yaml = format!("sandbox: off\nmodels:\n  m:\n    url: {url}\n    model: model-id\n");
+    std::fs::write(config.join("config.yaml"), yaml).unwrap();
+    let variable = |name: &str, path: &str| format!("{name}={}", dir.join(path).display());
+    vec![
+        "/usr/bin/env".into(),
+        variable("HOME", "home"),
+        variable("XDG_CONFIG_HOME", "config"),
+        variable("XDG_STATE_HOME", "state"),
+        env!("CARGO_BIN_EXE_yach").into(),
+        "--acp".into(),
+    ]
 }
 
 /// Whether a process is running.

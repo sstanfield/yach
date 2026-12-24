@@ -488,6 +488,14 @@ pub fn update(session: SessionId, update: &Value) -> Update {
                 },
             })
         }
+        "notice" => {
+            let parts = [string(update, "title"), string(update, "description")];
+            let text: Vec<_> = parts.into_iter().flatten().collect();
+            match text.is_empty() {
+                true => unusable(),
+                false => Update::Event(AgentEvent::Warning(text.join(": "))),
+            }
+        }
         other => Update::Unknown(format!("an unknown update {}", quoted(other))),
     }
 }
@@ -499,6 +507,19 @@ mod tests {
 
     fn decode(value: Value) -> Update {
         update(SessionId("s".into()), &value)
+    }
+
+    #[test]
+    fn notices() {
+        let notice = |mut value: Value| {
+            value["sessionUpdate"] = json!("notice");
+            decode(value)
+        };
+        let warning = |text: &str| Update::Event(AgentEvent::Warning(text.into()));
+        assert_eq!(notice(json!({"title": "a"})), warning("a"));
+        let both = json!({"severity": "info", "title": "a", "description": "b"});
+        assert_eq!(notice(both), warning("a: b"));
+        assert!(matches!(notice(json!({"title": 1})), Update::Unknown(_)));
     }
 
     #[test]

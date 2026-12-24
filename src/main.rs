@@ -1,6 +1,6 @@
 //! The yach binary.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use yach::app;
 use yach::backend::acp::AcpBackend;
+use yach::backend::harness;
 use yach::backend::harness::{
     Brought, HarnessBackend, HelperEntry, Mode, ModeModel, Pick, Settings, ToolEntry, mcp, model,
     models, sandbox,
@@ -17,6 +18,7 @@ use yach::cli::{self, Action, Agent};
 use yach::config::{self, Config, Sandbox, Word};
 use yach::log::ProtocolLog;
 use yach::model::{SessionId, ToolKind};
+use yach::serve::{Host, Wanted};
 use yach::ui::sanitize::SafeText;
 
 /// Exit code for wrong arguments, as most programs use.
@@ -43,6 +45,7 @@ fn main() -> ExitCode {
             agent,
             log_protocol,
         } => print_answer(&prompt, agent, log_protocol),
+        Action::Serve { log_protocol } => serve(log_protocol),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -70,12 +73,16 @@ struct Setup {
     config: Config,
 }
 
+fn load_config() -> Result<Config, String> {
+    match config::config_file()? {
+        Some(path) => Ok(Config::load(&path)?),
+        None => Ok(Config::default()),
+    }
+}
+
 fn setup(agent: Agent) -> Result<Setup, String> {
     let cwd = std::env::current_dir().map_err(|err| format!("no current directory: {err}"))?;
-    let config = match config::config_file()? {
-        Some(path) => Config::load(&path)?,
-        None => Config::default(),
-    };
+    let config = load_config()?;
     let kind = |name: &str| match name {
         config::OWN_AGENT => Ok(Kind::Own),
         name => Ok::<_, String>(Kind::Program(config.command(name)?.to_vec())),
@@ -407,6 +414,40 @@ fn print_answer(prompt: &str, agent: Agent, log_protocol: bool) -> Result<(), St
     let result = app::print::run(prompt, start, &cwd);
     say_where(log);
     result
+}
+
+/// Be the agent of a client on stdin and stdout.
+fn serve(log_protocol: bool) -> Result<(), String> {
+    let log = protocol_log(log_protocol)?;
+    let tap = log.as_ref().map(|(_, tap)| Arc::clone(tap));
+    // Now, since a client may end this in any way.
+    say_where(log);
+    if io::stdin().is_terminal() {
+        complain("--acp waits for a program such as Zed on stdin, see docs/ACP.md. Ctrl-C ends it");
+    }
+    let start = |wanted: Wanted, sink| {
+        // As it is now: this can run for days.
+        let mut settings = own_settings(&load_config()?, None)?;
+        for server in wanted.servers {
+            // The user's own ones have their names.
+            if settings.servers.iter().all(|own| own.name != server.name) {
+                settings.servers.push(server);
+            }
+        }
+        let dirs = wanted.dirs.iter().map(|dir| dir.display().to_string());
+        settings.write.extend(dirs);
+        Ok(Box::new(HarnessBackend::start(settings, sink)) as Box<dyn Backend>)
+    };
+    let list = |cwd: Option<&Path>| {
+        let dir = config::state_dir().map(|dir| dir.join("sessions"));
+        dir.map_or(Vec::new(), |dir| harness::sessions(&dir, cwd))
+    };
+    yach::serve::run(Host {
+        start: Arc::new(start),
+        list: Arc::new(list),
+        tap,
+        note: complain,
+    })
 }
 
 fn print(text: &str) -> Result<(), String> {

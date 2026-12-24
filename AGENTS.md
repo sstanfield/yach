@@ -5,7 +5,7 @@ with any model. That is the main feature. It can also drive other agents such as
 over ACP. Read `docs/DESIGN.md` before
 changing structure or behavior; it has the requirements and their ids.
 `docs/HARNESS.md`, `docs/SANDBOX.md` and `docs/WRITERS.md` are about the harness, `docs/CONFIG.md`,
-`docs/config.yaml` and `docs/TOOLS.md` are for users.
+`docs/config.yaml` and `docs/TOOLS.md` are for users, and `docs/ACP.md` is about `yach --acp`, for both.
 
 ## Preferences
 
@@ -53,7 +53,8 @@ existing output and key handling must stay the same.
 - `ui` knows only `model` (and `base64`). It must never learn which agent is running.
 - Nothing specific to goose outside `backend/acp` and configuration. Nothing specific to
   one model or server in `backend/harness`: that is a field in the configuration.
-- `serde_json` types stay in `rpc`, `backend`, `config` and `log`; sl-liner and
+- `serve` (`yach --acp`) shows the events of a `Backend` to an ACP client. It knows no editor by name.
+- `serde_json` types stay in `rpc`, `backend`, `serve`, `config` and `log`; sl-liner and
   sl-console types stay in `ui`.
 - `unsafe` only in `sys.rs`, each use with a `SAFETY` comment.
 
@@ -62,6 +63,7 @@ existing output and key handling must stay the same.
 - Only the main thread writes to the terminal. Never use `println!` or
   `eprintln!` while the UI is running.
 - Text from an agent is untrusted. It reaches the screen only as `SafeText`.
+- With `--acp` stdout belongs to the protocol. Notes go to stderr, with `Host::note`.
 - Never approve a permission request by default, on a timeout, or from keys
   typed before it appeared or as part of a text.
 - Try things with real goose only with `GOOSE_PATH_ROOT` set to a scratch directory:

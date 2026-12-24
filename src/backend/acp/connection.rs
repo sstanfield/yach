@@ -127,6 +127,7 @@ impl Connection {
             "clientCapabilities": {
                 "fs": {"readTextFile": false, "writeTextFile": false},
                 "terminal": false,
+                "session": {"notices": {}},
             },
             "clientInfo": {
                 "name": "yach",

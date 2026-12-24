@@ -53,7 +53,8 @@ use self::turn::Turns;
 use super::{Backend, BackendError, EventSink, Tap};
 use crate::model::{
     AgentCommand, AgentEvent, AgentInfo, CloseReason, Command, Fate, Features, PermissionAnswer,
-    PermissionAsk, PermissionId, Request, SessionId, SteerId, StopReason, ToolId, TurnState,
+    PermissionAsk, PermissionId, Request, SessionId, SessionSummary, SteerId, StopReason, ToolId,
+    TurnState,
 };
 
 /// How long files with long output are kept.
@@ -943,6 +944,13 @@ fn brought(
     (tools, servers)
 }
 
+/// The sessions in the directory for their files, of the project in `cwd` or all.
+pub fn sessions(dir: &Path, cwd: Option<&Path>) -> Vec<SessionSummary> {
+    // As sessions have it.
+    let cwd = cwd.map(|cwd| cwd.canonicalize().unwrap_or(cwd.into()));
+    session::list(dir, cwd.as_deref())
+}
+
 /// Open the file of a session that belongs to this directory.
 fn load(
     dir: &Path,
@@ -1081,9 +1089,7 @@ impl Backend for HarnessBackend {
                 let dir = self.common.journals.clone();
                 let dir = dir.ok_or(BackendError::Unsupported)?;
                 thread::spawn(move || {
-                    // As sessions have it.
-                    let cwd = cwd.map(|cwd| cwd.canonicalize().unwrap_or(cwd));
-                    let list = session::list(&dir, cwd.as_deref());
+                    let list = sessions(&dir, cwd.as_deref());
                     let _ = events.send(AgentEvent::Sessions(list));
                 });
             }

@@ -32,7 +32,7 @@ Contents: [Goals](#1-goals) · [Decisions](#2-decisions) ·
 - Our own model calls, tools or MCP client. (They came later, see milestones 6 and 7.)
 - Themes, images, split panes.
 - Windows. Do not break it for no reason, but nothing is tested there.
-- Being an ACP *agent* (letting an editor drive yach).
+- Being an ACP *agent* (letting an editor drive yach). (It came later too, see [ACP.md](ACP.md).)
 
 ## 2. Decisions
 
@@ -78,6 +78,7 @@ src/
   backend/acp/     ACP over a child process
   backend/harness/   yach's own agent, see HARNESS.md
   backend/script.rs  replays a scripted session (tests, UI work)
+  serve/           yach --acp: yach's own agent for an editor, see ACP.md
   rpc.rs           JSON-RPC 2.0: framing, ids, pending requests (ACP and MCP)
   process.rs       start, watch and stop a child process and all it started
   ui/mod.rs        layout, frames, and what keys and the mouse do
@@ -102,11 +103,12 @@ Allowed imports, checked by `tests/architecture.rs`:
 | `log` | `clock` |
 | `backend/*` | `model`, `rpc`, `process`, `clock`, `base64` |
 | `ui` | `model`, `base64` |
+| `serve` | `backend`, `model`, `rpc`, `sys` |
 | `app`, `main` | everything |
 | `cli`, `config`, `sys`, `base64` | nothing else in the crate |
 
 One backend does not use another. `serde_json` types stay inside `rpc`, `backend`,
-`config` and `log`, those of `rustls` inside `backend`.
+`serve`, `config` and `log`, those of `rustls` inside `backend`.
 sl-liner and sl-console types stay inside `ui`.
 
 **Signals.** `SIGWINCH`, `SIGTERM`, `SIGHUP` and `SIGINT` handlers write one byte to a
@@ -906,6 +908,8 @@ configured.
 Each gets its own design first. The one for 6 and 7, with a survey of what other
 harnesses do, is in [HARNESS.md](HARNESS.md).
 
+- **8. An ACP agent for editors**: `yach --acp`. Built, the design and its requirements (E1 to E8)
+  are in [ACP.md](ACP.md).
 - **5. ACP v2**, once goose supports it or v2 leaves preview.
 - **6. MCP client** over stdio, on the same `rpc` and `process` code. Built, for
   yach's own agent. Other agents have their own configuration for servers.
@@ -922,6 +926,8 @@ harnesses do, is in [HARNESS.md](HARNESS.md).
   changes, record again and review the difference.
 - **Our own agent:** a scripted model server (`tests/common/model_server.rs`) and
   `examples/mcp_server.rs`. `examples/probe.rs` records what a real server sends.
+- **yach as an agent:** `tests/serve.rs` plays an editor, and in `tests/contract.rs` the ACP
+  backend drives `yach --acp`.
 - **Demo agent:** `examples/demo.rs`, the interface with a scripted agent, to try
   it by hand and for the tmux tests.
 - **tmux tests** for anything about what is on screen. tmux is required; a

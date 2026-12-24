@@ -21,6 +21,8 @@ Options:
                       for everything: that depends on its own configuration.
   -a, --agent NAME    Run this agent from the configuration file.
   -r, --resume ID     Go on with a session. /sessions lists them inside of yach.
+  --acp               Be the agent of another program, such as the editor Zed, over
+                      the Agent Client Protocol on stdin and stdout.
   --log-protocol      Write every message to and from the agent to a new file in
                       the state directory. It contains everything that is said.
   -h, --help          Print this help
@@ -79,6 +81,8 @@ pub enum Action {
         agent: Agent,
         log_protocol: bool,
     },
+    /// Be the agent of another program.
+    Serve { log_protocol: bool },
     /// Print [`HELP`].
     Help,
     /// Print the version.
@@ -105,6 +109,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, UsageEr
     let mut agents = 0;
     let mut resume = None;
     let mut log_protocol = false;
+    let mut serves = false;
     // The first of --help and --version wins.
     let mut info = None;
     while let Some(arg) = args.next() {
@@ -127,6 +132,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, UsageEr
                 agent = Agent::Named(name);
                 agents += 1;
             }
+            Some("--acp") => serves = true,
             Some("--log-protocol") => log_protocol = true,
             Some("--") => {
                 let command = args.by_ref().map(utf8).collect::<Result<Vec<_>, _>>()?;
@@ -140,9 +146,15 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, UsageEr
             _ => return Err(UsageError(format!("unknown argument {arg:?}"))),
         }
     }
+    let has_other = agents > 0 || resume.is_some() || prompt.is_some();
     Ok(match (info, prompt) {
         (Some(info), _) => info,
         _ if agents > 1 => return Err(UsageError("there can be only one agent".into())),
+        _ if serves && has_other => {
+            let why = "--acp is for yach's own agent, and the other program says what to do";
+            return Err(UsageError(why.into()));
+        }
+        _ if serves => Action::Serve { log_protocol },
         (None, Some(_)) if resume.is_some() => {
             return Err(UsageError("--print cannot go on with a session".into()));
         }
@@ -200,6 +212,11 @@ mod tests {
         for version in ["-V", "--version"] {
             assert_eq!(parse_strs(&[version]), Ok(Action::Version));
         }
+        for log_protocol in [false, true] {
+            let args = ["--acp", "--log-protocol"];
+            let args = &args[..1 + usize::from(log_protocol)];
+            assert_eq!(parse_strs(args), Ok(Action::Serve { log_protocol }));
+        }
         assert_eq!(parse_strs(&["--help", "--version"]), Ok(Action::Help));
         assert_eq!(parse_strs(&["-p", "x", "--help"]), Ok(Action::Help));
     }
@@ -231,6 +248,10 @@ mod tests {
             &["-p"],
             &["-p", " \n"],
             &["--"],
+            &["--acp", "-p", "x"],
+            &["--acp", "-r", "x"],
+            &["-a", "x", "--acp"],
+            &["--acp", "--", "x"],
             &["-p", "x", "y"],
         ] {
             assert!(parse_strs(bad).is_err(), "{bad:?}");

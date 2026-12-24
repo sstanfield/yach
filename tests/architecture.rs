@@ -23,6 +23,7 @@ const MODULES: &[(&str, &[&str])] = &[
     ("model", &[]),
     ("process", &["sys"]),
     ("rpc", &["sys"]),
+    ("serve", &["backend", "model", "rpc", "sys"]),
     ("sys", &[]),
     ("ui", &["base64", "model"]),
 ];
@@ -32,7 +33,7 @@ const CRATES: &[(&str, &[&str])] = &[
     ("libc", &["sys"]),
     ("rustls", &["backend"]),
     ("rustls_graviola", &["backend"]),
-    ("serde_json", &["backend", "config", "log", "rpc"]),
+    ("serde_json", &["backend", "config", "log", "rpc", "serve"]),
     ("sl_console", &["ui"]),
     ("sl_liner", &["ui"]),
     ("unicode_width", &["ui"]),
