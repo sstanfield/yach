@@ -1139,7 +1139,9 @@ write: [/a]
             let indented = piece.replace('\n', "\n    ");
             let file = match piece {
                 _ if piece.starts_with("efforts:") => format!("{model}    {indented}"),
-                _ if piece.starts_with("model:") => format!("{piece}{model}"),
+                _ if piece.starts_with("model:") && !piece.contains("\nmodels:") => {
+                    format!("{piece}{model}")
+                }
                 _ => piece.to_string(),
             };
             Config::parse(&file).unwrap_or_else(|e| panic!("{file}: {e}"));

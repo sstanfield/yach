@@ -121,7 +121,8 @@ worked with them in yach yet. Their settings and formats come from the documenta
 something does not work, please open an issue.
 
 You can have as many entries in `models` as you like, change between them with `/model`, and give
-work to several at once. [docs/CONFIG.md](docs/CONFIG.md) describes the whole file, with thinking,
+questions to several at once: [Several models at work](docs/CONFIG.md#several-models-at-work) shows
+how, for example to design with one and build with another. [docs/CONFIG.md](docs/CONFIG.md) describes the whole file, with thinking,
 helpers, tools of your own, MCP servers and skills, and
 [docs/config.yaml](docs/config.yaml) is an example with every key.
 

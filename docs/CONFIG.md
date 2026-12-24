@@ -255,6 +255,73 @@ helpers:
 - A helper reads your files, and what it reads goes to its server. Think about that before you make
   one with a hosted model.
 
+### Several models at work
+
+There are two ways to use more than one model. **You change the main model** with `/model`, or **the
+main model gives questions to helpers** with models of their own. Only the main model changes files and
+runs commands. A helper reads, searches and answers.
+
+This file is for both. Opus is there for design, and a local model for the rest:
+
+```yaml
+model: local              # the main model at the start
+models:
+  local:
+    url: http://127.0.0.1:8000/v1
+    model: qwen4
+    context: 65536
+    parallel: off
+  opus:
+    url: https://api.anthropic.com/v1
+    key_env: ANTHROPIC_API_KEY
+    model: claude-opus-5-6
+    context: 1000000
+    efforts: []
+helpers:
+  architect:
+    model: opus
+    description: Design questions, and a review of a plan before the work starts
+  scout:
+    model: local
+    description: Broad searches for names, files and uses
+```
+
+**Design with one, build with the other.** The conversation stays when the model changes:
+
+1. `/model opus` and `/mode plan`. Talk about the design until the plan is right.
+2. `/model local` and `/mode edit`. Say "do it". The local model has read the whole conversation.
+
+If the conversation does not fit into the smaller model, yach makes room first, and details can get
+lost. For a large design let the first model write it into a file, which needs `/mode ask` or `edit`, and
+start with `/new` and that file.
+
+**The local model as the main one, and a stronger one to ask.** It does the work and calls `architect` for
+the hard questions. The main model decides when, by the `description`. To be more certain, say it in the
+`AGENTS.md` of the project, or in `~/.agents/AGENTS.md` for all projects:
+
+```
+Before you change more than one file, give your plan to the helper "architect" and ask what is
+wrong with it. Write all it has to know into the task, it does not see our conversation.
+```
+
+**A strong main model, and searches elsewhere.** Start with `model: opus`, and write into `AGENTS.md`:
+
+```
+Always name a helper when you use the tool "agent": "scout" for searches.
+```
+
+Good to know:
+
+- A call that names no helper goes to the main model. `AGENTS.md` is an instruction and no setting: a model
+  can forget it. The screen shows the name with each call, `Helper scout: ...`, and `/agents` shows its work.
+- A helper gets its task and where the project is, but not the conversation and not `AGENTS.md`.
+- `/effort` is for the main model. A named helper works with the default of its server. For another
+  effort give it an entry in `models` of its own, with `request: {reasoning_effort: high}`.
+- With several servers each has its own `parallel`, so helpers on different ones do not wait for each
+  other. Two entries with the same server share it.
+- **Not possible yet:** a helper that changes files. So a strong main model cannot give the writing of
+  code to a local one by itself. Change the main model for that, as above.
+
 ### Efforts
 
 A list has names that the server knows. yach sends `reasoning_effort: NAME`, as OpenAI does:
