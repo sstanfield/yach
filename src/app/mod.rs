@@ -364,6 +364,10 @@ impl App {
                 match wake {
                     Wake::Agent(number, event) if number == self.agents.number => {
                         self.agent_event(event, now);
+                        if let Some(text) = self.ui.exchange(&self.state, || editor.text()) {
+                            drop(editor);
+                            editor = EditorBox::with(parts, "> ", &text)?;
+                        }
                     }
                     Wake::Agent(..) => {}
                     Wake::Signal(signal) if i32::from(signal) == sys::SIGWINCH => {
@@ -397,6 +401,10 @@ impl App {
                             }
                             if self.quit {
                                 return Ok(End::Quit);
+                            }
+                            if let Some(text) = self.ui.exchange(&self.state, || editor.text()) {
+                                drop(editor);
+                                editor = EditorBox::with(parts, "> ", &text)?;
                             }
                         }
                     }

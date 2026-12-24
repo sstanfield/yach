@@ -2669,16 +2669,32 @@ fn a_question_in_a_terminal() {
     skip_without_tmux!();
     let project = Project::new();
     let long = "Which of the two formats should the new file have? ".repeat(3);
-    let server = steps(vec![
-        vec![question(&long, &["YAML", "JSON"])],
-        vec![],
-        vec![question("And now?", &["stop"])],
-    ]);
+    let script = Mutex::new(
+        vec![
+            vec![question(&long, &["YAML", "JSON"])],
+            vec![],
+            vec![question("And now?", &["stop"])],
+        ]
+        .into_iter(),
+    );
+    // The first question comes when something is typed.
+    let typed = project.0.join("typed");
+    let is_typed = typed.clone();
+    let server = ModelServer::start(move |_| {
+        let start = Instant::now();
+        while !is_typed.exists() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let next = script.lock().unwrap().next();
+        next.unwrap_or_else(|| vec![Say::Text("end")])
+    });
     let t = Tmux::new((60, 16), &in_shell(&project, &server));
     t.wait_for("idle");
     t.prompt("go");
     // Typed before the question was there: neither an answer nor lost.
     t.typed("maybe");
+    t.wait_for("> maybe");
+    fs::write(&typed, "").unwrap();
     let screen = t.wait_for("3. Write an answer");
     assert!(screen.contains("The agent has a question") && screen.contains("has a question"));
     assert!(
@@ -2689,18 +2705,23 @@ fn a_question_in_a_terminal() {
     t.keys(&["3"]);
     let screen = t.wait_for("Enter sends the answer");
     assert!(screen.contains("? Which of the two"), "{screen}");
-    // Back to the choices, and again.
+    // What was typed is for a prompt, not a part of the answer.
+    assert!(!screen.contains("maybe"), "{screen}");
+    t.typed("/toml");
+    // Back to the choices, and again: each text is where it belongs.
     t.keys(&["Escape"]);
-    t.wait_for("2. JSON");
+    let screen = t.wait_for("2. JSON");
+    assert!(!screen.contains("/toml"), "{screen}");
     std::thread::sleep(Duration::from_millis(800));
     t.keys(&["3"]);
-    t.wait_for("Enter sends the answer");
-    t.keys(&["C-u"]);
-    t.typed("/toml please");
+    t.wait_for("/toml");
+    t.typed(" please");
     t.keys(&["Enter"]);
     t.wait_for("idle");
     assert_eq!(results(&server), ["The user answers: /toml please"]);
-    // The editor is empty, and the next one starts with its choices.
+    t.wait_for("> maybe");
+    t.keys(&["C-u"]);
+    // The next one starts with its choices.
     t.prompt("go");
     t.wait_for("2. Write an answer");
     std::thread::sleep(Duration::from_millis(800));

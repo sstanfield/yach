@@ -154,6 +154,10 @@ pub struct Ui {
     panel: Panel,
     /// The question that the user writes an answer to, in the editor.
     writing: Option<PermissionId>,
+    /// What was in the editor before that, for afterwards.
+    draft: Option<(PermissionId, String)>,
+    /// An answer that was begun, while the user looks at the choices again.
+    begun: Option<(PermissionId, String)>,
     picker: Option<Picker>,
     /// The transcript that the view belongs to.
     epoch: u32,
@@ -198,6 +202,8 @@ impl Ui {
             top: 0,
             panel: Panel::default(),
             writing: None,
+            draft: None,
+            begun: None,
             picker: None,
             epoch: 0,
             commands: Vec::new(),
@@ -468,6 +474,35 @@ impl Ui {
         let first = state.asks.front();
         let ask = first.filter(|ask| self.writing == Some(ask.request))?;
         ask.ask.question.as_deref()
+    }
+
+    /// The editor is for a prompt, or for an answer to a question, and neither may end up in
+    /// the other. When that changes, this is what belongs into the editor now.
+    pub fn exchange(&mut self, state: &State, text: impl Fn() -> String) -> Option<String> {
+        let is_writing = self.answered(state).is_some();
+        match (self.writing.filter(|_| is_writing), self.draft.take()) {
+            (None, None) => None,
+            (Some(question), None) => {
+                self.draft = Some((question, text()));
+                let begun = self.begun.take().filter(|(of, _)| *of == question);
+                Some(begun.map(|(_, text)| text).unwrap_or_default())
+            }
+            (Some(_), draft) => {
+                self.draft = draft;
+                None
+            }
+            (None, Some((question, draft))) => {
+                let text = text();
+                if state.asks.iter().any(|ask| ask.request == question) {
+                    self.begun = Some((question, text));
+                    return Some(draft);
+                }
+                // The question may be gone before its answer was sent. That is not lost.
+                let parts = [draft, text];
+                let parts: Vec<_> = parts.into_iter().filter(|text| !text.is_empty()).collect();
+                Some(parts.join("\n"))
+            }
+        }
     }
 
     /// Nothing on the screen can be trusted.
@@ -1284,4 +1319,46 @@ fn pasted(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     sanitize::SafeText::new(&text).as_str().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{PermissionAsk, ToolId, ToolPatch};
+
+    /// A prompt that waits and an answer never become one text, unless the question goes
+    /// away: then both are left.
+    #[test]
+    fn a_prompt_and_an_answer() {
+        let mut ui = Ui::new(Look {
+            color: false,
+            unicode: true,
+        });
+        let mut state = State::new("/".into());
+        let question = PermissionId(1);
+        let has = |ui: &mut Ui, state: &State, text: &str| ui.exchange(state, || text.into());
+        let ask = || Ask {
+            request: question,
+            ask: PermissionAsk {
+                question: Some("Which?".into()),
+                tool: ToolId("t".into()),
+                details: ToolPatch::default(),
+                options: Vec::new(),
+            },
+        };
+        state.asks.push_back(ask());
+        assert_eq!(has(&mut ui, &state, "prompt"), None);
+        ui.writing = Some(question);
+        assert_eq!(has(&mut ui, &state, "prompt").as_deref(), Some(""));
+        assert_eq!(has(&mut ui, &state, "ans"), None);
+        // Back to the choices, and again.
+        ui.writing = None;
+        assert_eq!(has(&mut ui, &state, "ans").as_deref(), Some("prompt"));
+        ui.writing = Some(question);
+        assert_eq!(has(&mut ui, &state, "prompt").as_deref(), Some("ans"));
+        state.asks.clear();
+        let both = Some("prompt\nans");
+        assert_eq!(has(&mut ui, &state, "ans").as_deref(), both);
+        assert_eq!(has(&mut ui, &state, "prompt\nans"), None);
+    }
 }

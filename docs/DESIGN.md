@@ -669,8 +669,9 @@ somebody types a prompt, and the number in it was taken as an answer.
 the options are its suggestions. Its title says so and never "Allow". There is always one answer
 more, "Write an answer": then the editor takes the place of the panel, with the question above it.
 Enter sends the text, Esc goes back. A text is refused as the answer to a permission. The two rules
-above hold here too, and a prompt that was half typed stays when an option
-is chosen. With "Write an answer" it is in the editor as the start of the answer, and Enter sends it.
+above hold here too, and a prompt that was half typed is set aside while the user writes an answer. It
+comes back after that. An answer that was begun is kept while the user looks at the choices again. If
+the question goes away before the answer is sent, both texts are in the editor.
 
 In a small window the panel may take all rows. An option that still is not on the
 screen cannot be chosen.

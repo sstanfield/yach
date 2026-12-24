@@ -169,6 +169,15 @@ impl<'a> EditorBox<'a> {
         })
     }
 
+    /// The same with a text in it, and the cursor at its end.
+    pub fn with(parts: &'a mut Parts, prompt: &str, text: &str) -> io::Result<Self> {
+        let mut editor = Self::new(parts, prompt)?;
+        if !text.is_empty() {
+            editor.paste(text)?;
+        }
+        Ok(editor)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.editor.current_buffer().is_empty()
     }
