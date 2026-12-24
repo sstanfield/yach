@@ -146,6 +146,35 @@ fn script(prompt: &str) -> Vec<Step> {
                 })
             };
             let output: String = (1..=8).map(|n| format!("read file {n}\n")).collect();
+            if rest == "behind" {
+                // The model has gone on since.
+                let lines: String = (0..40).map(|n| format!("line {n}\n")).collect();
+                let first = helper("a", "Helper: one", ToolStatus::Running, &output);
+                let steps = (9..40).flat_map(|n| {
+                    let line = format!("read file {n}\n");
+                    [
+                        pause(300),
+                        helper("a", "Helper: one", ToolStatus::Running, &line),
+                    ]
+                });
+                return [first, say(&lines)].into_iter().chain(steps).collect();
+            }
+            if rest == "full" {
+                // As it mostly is: the screen is full, and the helper is the last thing on it.
+                let lines: String = (0..40).map(|n| format!("line {n}\n")).collect();
+                let steps = (9..40).flat_map(|n| {
+                    let line = format!("read file {n}\n");
+                    [
+                        pause(300),
+                        helper("a", "Helper: one", ToolStatus::Running, &line),
+                    ]
+                });
+                let first = [
+                    say(&lines),
+                    helper("a", "Helper: one", ToolStatus::Running, &output),
+                ];
+                return first.into_iter().chain(steps).collect();
+            }
             vec![
                 helper(
                     "a",

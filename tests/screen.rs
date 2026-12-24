@@ -784,6 +784,10 @@ fn agents_and_tasks() {
     // Only one of them: straight to it, with all it has done.
     t.click(field("agents 2"));
     t.wait_for("read file 1\n");
+    // Again: there is nothing more, and it says so.
+    t.click(field("agents 2"));
+    t.wait_for("on the screen already");
+    std::thread::sleep(Duration::from_secs(5));
     // More than one: a list.
     t.click(field("tasks 2"));
     let screen = t.wait_for("cargo test  waits since");
@@ -802,6 +806,39 @@ fn agents_and_tasks() {
     t.keys(&["Enter"]);
     t.wait_for("waits since");
     t.keys(&["C-c"]);
+}
+
+/// A click on a number shows something, also when there is no room below the task.
+#[test]
+fn a_task_at_the_bottom() {
+    skip_without_tmux!();
+    for (prompt, name) in [
+        ("helpers full", "agents 2"),
+        ("helpers full", "tasks 1"),
+        ("helpers behind", "agents 2"),
+    ] {
+        let t = Tmux::demo((80, 14));
+        t.prompt(prompt);
+        let screen = t.wait_for("agents 2 │ tasks 1");
+        let screen_of = |part: &str| screen.lines().last().unwrap().find(part).unwrap();
+        let x = screen.lines().last().unwrap()[..screen_of(name)]
+            .chars()
+            .count()
+            + 1;
+        assert!(!screen.contains("read file"), "{screen}");
+        t.click((x, 14));
+        t.wait_for("read file 8");
+        // It goes on, and the screen with it.
+        t.wait_for("read file 12");
+        // Away from it and back.
+        t.keys(&["C-Home"]);
+        t.wait("the start", |s| {
+            s.contains("❯ helpers") && !s.contains("read file 12")
+        });
+        t.click((x, 14));
+        t.wait_for("read file 18");
+        t.keys(&["C-c"]);
+    }
 }
 
 /// Not in a terminal: say what to do.

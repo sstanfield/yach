@@ -267,7 +267,7 @@ impl Ui {
     }
 
     /// Show more about a field of the status line, or let the user change it.
-    pub fn use_field(&mut self, field: Field, state: &State) -> Option<Action> {
+    pub fn use_field(&mut self, field: Field, state: &State, now: Instant) -> Option<Action> {
         self.follow(state);
         match field {
             Field::Context => self.numbers = !self.numbers,
@@ -286,7 +286,7 @@ impl Ui {
                 };
                 match blocks[..] {
                     [] => {}
-                    [block] => self.open_block(state, block),
+                    [block] => self.open_block(state, block, now),
                     _ => return Some(Action::List(blocks)),
                 }
             }
@@ -294,12 +294,12 @@ impl Ui {
         None
     }
 
-    /// Show a block with all that is in it.
-    pub fn open_block(&mut self, state: &State, block: usize) {
+    /// Show what is new in a task.
+    pub fn open_block(&mut self, state: &State, block: usize, now: Instant) {
         self.follow(state);
-        if block < state.blocks.len() {
-            self.view.unfold(state, block);
-            self.view.reveal(state, block);
+        if block < state.blocks.len() && !self.view.show_newest(state, block) {
+            // A click that does nothing looks broken.
+            self.say("all of it is on the screen already", now);
         }
     }
 
@@ -957,7 +957,7 @@ impl Ui {
                     // Nothing may cover a question or take its place.
                     let place = place.filter(|(_, field)| !asks || *field == Field::Context);
                     let field = place.map(|(_, field)| *field);
-                    return Ok(field.and_then(|field| self.use_field(field, state)));
+                    return Ok(field.and_then(|field| self.use_field(field, state, now)));
                 }
                 if let Some(picker) = self.picker.as_ref().filter(|_| on_list && on_panel(y)) {
                     let item = picker.item_at(y - self.input_row);

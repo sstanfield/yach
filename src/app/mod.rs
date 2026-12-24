@@ -767,14 +767,14 @@ impl App {
             }
             Some(List::Status(fields)) => {
                 let field = fields.get(index);
-                let action = field.and_then(|field| self.ui.use_field(*field, &self.state));
+                let action = field.and_then(|field| self.ui.use_field(*field, &self.state, now));
                 if let Some(action) = action {
                     self.act(action, now)?;
                 }
             }
             Some(List::Blocks(blocks)) => {
                 if let Some(block) = blocks.get(index) {
-                    self.ui.open_block(&self.state, *block);
+                    self.ui.open_block(&self.state, *block, now);
                 }
             }
             Some(List::Help(texts)) => self.type_in = texts.into_iter().nth(index).flatten(),
