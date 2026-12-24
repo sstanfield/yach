@@ -124,6 +124,12 @@ fn no_process_stays() {
         assert!(!common::is_running(&pid), "{mode:?}");
         assert!(start.elapsed() < Duration::from_secs(4));
     }
+    // A good one ends when its input does, long before a signal.
+    let agent = Agent::prompt("", "spawn", 100);
+    agent.find(text);
+    let start = Instant::now();
+    agent.backend.shutdown(Duration::from_secs(6));
+    assert!(start.elapsed() < Duration::from_secs(3));
     let mut agent = Agent::prompt("", "spawn", 100);
     let pid = agent.find(text);
     agent.find(|e| matches!(e, AgentEvent::Turn { .. }).then_some(()));

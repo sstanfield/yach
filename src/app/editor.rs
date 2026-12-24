@@ -9,6 +9,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use super::{App, Wake, take_terminal};
+use crate::process::one_start;
 use crate::sys;
 use crate::ui::pasted;
 use crate::ui::sanitize::SafeText;
@@ -103,10 +104,13 @@ impl App {
         let modes = sys::TerminalModes::now()?;
         // A shell takes the arguments apart, and finds the program. With exec it is our child,
         // and gets the signal.
-        let started = Command::new("sh")
-            .args(["-c", &format!("exec {editor} \"$1\""), "sh"])
-            .arg(path)
-            .spawn();
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("exec {editor} \"$1\""), "sh"]);
+        command.arg(path);
+        let started = {
+            let _one = one_start();
+            command.spawn()
+        };
         let ended = started.and_then(|child| self.wait_for(child));
         // One that was killed leaves its own.
         modes.restore()?;

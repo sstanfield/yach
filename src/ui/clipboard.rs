@@ -3,8 +3,8 @@
 //! they took it.
 
 use crate::base64;
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::io::{self, Write};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 
 /// Many terminals ignore longer texts.
@@ -46,8 +46,8 @@ impl Copy {
         }
     }
 
-    /// Start the program, if there is one. It gets the text from another thread.
-    pub fn run_program(&self, text: String) {
+    /// Start the program with `start`, if there is one. It gets the text from another thread.
+    pub fn run_program(&self, text: String, start: fn(&mut Command) -> io::Result<Child>) {
         let Some((name, args)) = self.program.and_then(|p| p.split_first()) else {
             return;
         };
@@ -59,7 +59,7 @@ impl Copy {
             .stderr(Stdio::null());
         thread::spawn(move || {
             // Without the program the terminal is what is left.
-            let Ok(mut child) = command.spawn() else {
+            let Ok(mut child) = start(&mut command) else {
                 return;
             };
             if let Some(mut stdin) = child.stdin.take() {

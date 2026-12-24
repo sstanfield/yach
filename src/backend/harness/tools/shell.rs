@@ -55,8 +55,8 @@ pub fn environment(place: &Place, sandboxed: State) -> Vec<(&str, Option<&str>)>
     env.extend(temp.map(|dir| ("TMPDIR", Some(dir))));
     env.push(("YACH_MODEL", Some(&place.model)));
     if sandboxed != State::Off {
-        // With the socket of the user's tmux a command could start others outside.
-        env.extend([("TMUX", None), ("TMUX_TMPDIR", temp)]);
+        // With the socket of the user's tmux or pitter a command could start others outside.
+        env.extend([("TMUX", None), ("TMUX_TMPDIR", temp), ("PITTER", None)]);
     }
     env
 }

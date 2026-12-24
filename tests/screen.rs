@@ -321,7 +321,7 @@ fn a_tiny_window() {
 #[test]
 fn control_sequences_are_text() {
     skip_without_tmux!();
-    let t = Tmux::demo(SIZE);
+    let t = Tmux::demo((90, 40));
     let title = t.variable("pane_title");
     t.run(&["set-buffer", "untouched"]);
     t.prompt("evil");
@@ -332,6 +332,25 @@ fn control_sequences_are_text() {
         "{screen}"
     );
     assert!(screen.contains("a\u{fffd}b\u{fffd}[5m"), "{screen}");
+    // Everywhere else that shows what an agent says.
+    let evil = |text: &str| text.replace('^', "\u{fffd}[2J");
+    let screen = t.wait_for(&evil("al^low"));
+    for text in ["st^ep", "hel^per", "mo^del"] {
+        assert!(screen.contains(&evil(text)), "{text}:\n{screen}");
+    }
+    t.keys(&["C-c"]);
+    t.wait_for("● idle");
+    t.prompt("/model");
+    let screen = t.wait_for(&evil("de^tail"));
+    let count = screen.matches(&evil("mo^del")).count();
+    assert_eq!(count, 2, "in the list and the status line:\n{screen}");
+    t.keys(&["Escape"]);
+    t.wait("the end of the list", |s| !s.contains(&evil("de^tail")));
+    t.prompt("/agents");
+    t.wait_for("Agents: choose one");
+    t.keys(&["Down", "Enter"]);
+    let screen = t.wait_for("viewing a subagent");
+    assert!(screen.contains(&evil("hel^per")), "{screen}");
     assert_eq!(t.variable("pane_title"), title);
     assert_eq!(t.clipboard(), "untouched");
 }

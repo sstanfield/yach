@@ -19,6 +19,7 @@ use crate::model::{
     AgentEvent, CloseReason, Command, PermissionAnswer, Request, SessionId, SessionOption,
     SessionSummary,
 };
+use crate::process::one_start;
 use crate::sys;
 use crate::ui::clipboard::Copy;
 use crate::ui::editor::{EditorBox, Parts};
@@ -973,7 +974,10 @@ impl App {
         if let Some(sequence) = &copy.sequence {
             self.terminal.write(sequence)?;
         }
-        copy.run_program(text);
+        copy.run_program(text, |command| {
+            let _one = one_start();
+            command.spawn()
+        });
         self.ui.say(copy.message, now);
         Ok(())
     }

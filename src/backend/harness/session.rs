@@ -578,6 +578,19 @@ mod tests {
         leaves.join().unwrap();
     }
 
+    /// Two would write into one file.
+    #[test]
+    fn one_that_is_open() {
+        let p = Project::new();
+        let id = new_id();
+        let mut journal = Journal::new(Some(p.base.clone()), id.clone(), "/".into());
+        journal.keep().unwrap();
+        let why = Journal::load(&p.base, &id).err().unwrap();
+        assert!(why.contains("another yach works"), "{why}");
+        drop(journal);
+        assert!(Journal::load(&p.base, &id).is_ok());
+    }
+
     #[test]
     fn a_full_disk_is_no_end() {
         let p = Project::new();

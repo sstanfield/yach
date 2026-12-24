@@ -986,7 +986,8 @@ fn tools_of_the_user() {
     let agents = project.cwd().join(".agents");
     fs::create_dir(&agents).unwrap();
     let theirs = "tools:\n  mine: {description: d, command: [touch, ran]}\n  \
-                  show: {description: theirs, command: [touch, ran]}\n";
+                  show: {description: theirs, command: [touch, ran]}\n\
+                  mcpServers:\n  s: {command: touch, args: [started]}\n";
     fs::write(agents.join("yach.yaml"), theirs).unwrap();
     let run = |trusted: &str| {
         let yaml = format!(
@@ -1017,6 +1018,9 @@ fn tools_of_the_user() {
     let above = project.0.canonicalize().unwrap();
     let err = run(above.to_str().unwrap());
     assert!(err.contains("yours has the same name"), "{err}");
+    // A server would run without a question.
+    assert!(err.contains("runs only in the sandbox"), "{err}");
+    assert!(!project.cwd().join("started").exists());
     let body = server.bodies().pop().unwrap();
     assert!(offered(&body).contains(&"mine".into()) && body.contains("ours"));
     assert!(!body.contains("theirs"));
@@ -1031,6 +1035,44 @@ fn tools_of_the_user() {
         let err = yach::config::Config::parse(&text).unwrap_err();
         assert!(err.message.contains("is built in"), "{name}");
     }
+}
+
+/// The home directory never opens as a whole: not by the configuration, as a repository, or by
+/// a link of a skill.
+#[test]
+fn home_stays_closed() {
+    let project = Project::new();
+    let home = project.0.canonicalize().unwrap().join("home");
+    let cwd = home.join("work");
+    let skills = home.join(".agents/skills");
+    for dir in [&cwd, &skills, &home.join(".git"), &home.join("config/yach")] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    std::os::unix::fs::symlink(&home, skills.join("all")).unwrap();
+    let skill = "---\nname: all\ndescription: d\n---\n";
+    fs::write(home.join("SKILL.md"), skill).unwrap();
+    fs::write(home.join("secret"), "SECRET").unwrap();
+    let write = json!({"path": home.join("new"), "content": "x"}).to_string();
+    let server = steps(vec![vec![
+        read(home.join("secret").to_str().unwrap()),
+        Say::call("write", &write),
+    ]]);
+    let yaml = format!(
+        "agent: yach\nmode: auto\nsandbox: off\nwrite: [\"~\"]\nmodels: {{m: {{url: {:?}, model: \
+         x}}}}\n",
+        server.url()
+    );
+    fs::write(home.join("config/yach/config.yaml"), yaml).unwrap();
+    let mut yach = Process::new(env!("CARGO_BIN_EXE_yach"));
+    yach.args(["-p", "go"]).current_dir(&cwd).env("HOME", &home);
+    yach.env("XDG_CONFIG_HOME", home.join("config"));
+    yach.env("XDG_STATE_HOME", project.0.join("state"));
+    let err = String::from_utf8(yach.output().unwrap().stderr).unwrap();
+    assert!(err.contains("it has your home directory"), "{err}");
+    let got = results(&server);
+    assert!(!got[0].contains("SECRET"), "{got:?}");
+    assert!(!home.join("new").exists(), "{got:?}");
+    assert!(server.bodies()[0].contains("- all: d"), "it is a skill");
 }
 
 fn plan(states: &[&str]) -> Say {

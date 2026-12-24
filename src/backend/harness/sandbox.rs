@@ -704,6 +704,13 @@ mod tests {
         ] {
             assert_eq!(sh(&p.place, command).trim(), text, "{command}");
         }
+        // Also when the tests do not run in one.
+        let env = crate::backend::harness::tools::environment(&p.place, State::On);
+        assert!(
+            ["TMUX", "PITTER"]
+                .iter()
+                .all(|name| env.contains(&(name, None)))
+        );
         for command in [
             format!("echo a > {other}/g"),
             format!("echo a >> {other}/f"),
@@ -876,6 +883,12 @@ mod tests {
         };
         assert_eq!(sh("echo a > f; cat f").trim(), "a");
         assert!(sh("echo a > .agents/f").contains("exit code"));
+        assert!(sh("echo a > real/f").contains("exit code"));
+        // Only a part of it is a link.
+        fs::remove_file(p.place.cwd.join(".agents")).unwrap();
+        fs::create_dir_all(p.place.cwd.join(".agents/skills")).unwrap();
+        std::os::unix::fs::symlink("../../real", p.place.cwd.join(".agents/skills/one")).unwrap();
+        assert_eq!(sh("echo b > f; cat f").trim(), "b");
         assert!(sh("echo a > real/f").contains("exit code"));
         // The same for what git runs.
         fs::create_dir_all(p.place.cwd.join(".git")).unwrap();

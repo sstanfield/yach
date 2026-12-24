@@ -286,7 +286,7 @@ configuration gets no command without it.
 - **MCP servers and commands of the configuration** run in it too, unless their entry says
   `sandbox: false`. A server starts again at its next call when the sandbox or the list of
   projects has changed. One that a project brings does not run without a sandbox.
-- With it, commands do not see the tmux of the user. They could start programs in there.
+- With it, commands are not told about the tmux or pitter of the user. They could start programs in there.
 
 Known limits:
 

@@ -231,6 +231,19 @@ fn the_agent_dies_while_starting() {
     t.wait_for("code 0");
 }
 
+/// A4: the old one is still being stopped when yach ends.
+#[test]
+fn quit_right_after_a_restart() {
+    skip_without_tmux!();
+    let t = start("", "stubborn");
+    let old = agents(&t);
+    assert!(!old.is_empty());
+    t.prompt("/restart");
+    t.prompt("/quit");
+    t.wait_for("code 0");
+    assert!(old.iter().all(|pid| !common::is_running(pid)));
+}
+
 /// A2 and A3: it does not react to anything, also not to a cancel.
 #[test]
 fn the_agent_hangs() {

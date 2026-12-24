@@ -227,6 +227,9 @@ mod tests {
         assert_eq!(need("real/new").unwrap(), Need::Write);
         symlink("../real", cwd.join(".git/hooks")).unwrap();
         assert!(need(".git/hooks/pre-commit").is_err());
+        // By a name that says nothing.
+        symlink(".git", cwd.join("other")).unwrap();
+        assert!(need("other/config").is_err());
     }
 
     /// What it has not seen would be gone without a word.

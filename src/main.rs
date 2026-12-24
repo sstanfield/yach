@@ -201,7 +201,6 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
     Ok(settings)
 }
 
-/// How to start the agent, once or again.
 fn tool_entry((name, tool): (&String, &config::Tool)) -> ToolEntry {
     let mut entry = ToolEntry::new(name, tool.command.clone());
     entry.description.clone_from(&tool.description);
@@ -279,6 +278,7 @@ fn brought(cwd: &Path, trusted: &[PathBuf]) -> Brought {
     }
 }
 
+/// How to start the agent, once or again.
 fn starter(agent: Kind, config: Config, cwd: PathBuf, tap: Option<Tap>) -> app::Start {
     Box::new(move |sink| match &agent {
         Kind::Program(command) => {

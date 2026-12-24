@@ -35,6 +35,15 @@ fn say(content: &str) -> Step {
     text(Role::Agent, "m", content)
 }
 
+fn say_event(text: &str) -> AgentEvent {
+    AgentEvent::Text {
+        session: sid(),
+        role: Role::Agent,
+        message: None,
+        text: text.into(),
+    }
+}
+
 fn tool(id: &str, title: &str, status: ToolStatus, output: &str) -> Step {
     Step::Event(AgentEvent::Tool {
         session: sid(),
@@ -308,6 +317,51 @@ fn script(prompt: &str) -> Vec<Step> {
                 ToolStatus::Failed,
                 "a\u{200b}b\x1b[5m",
             ),
+            Step::Event(AgentEvent::Options {
+                session: sid(),
+                options: vec![SessionOption {
+                    id: "model".into(),
+                    name: "model".into(),
+                    category: Some("model".into()),
+                    current: "x".into(),
+                    choices: vec![Choice {
+                        value: "x".into(),
+                        name: "mo\x1b[2Jdel".into(),
+                        description: Some("de\x1b[2Jtail".into()),
+                    }],
+                }],
+            }),
+            Step::Event(AgentEvent::Tool {
+                session: sid(),
+                id: ToolId("h".into()),
+                patch: ToolPatch {
+                    title: Some("hel\x1b[2Jper".into()),
+                    kind: Some(ToolKind::Agent),
+                    status: Some(ToolStatus::Running),
+                    ..ToolPatch::default()
+                },
+            }),
+            Step::Event(AgentEvent::Helper {
+                session: sid(),
+                tool: ToolId("h".into()),
+                event: Box::new(say_event("inside")),
+            }),
+            Step::Event(AgentEvent::Plan {
+                session: sid(),
+                entries: vec![PlanEntry {
+                    text: "st\x1b[2Jep".into(),
+                    state: PlanState::Running,
+                }],
+            }),
+            Step::Ask(PermissionAsk {
+                options: vec![PermissionOption {
+                    id: "a".into(),
+                    name: "al\x1b[2Jlow".into(),
+                    kind: PermissionKind::AllowOnce,
+                }],
+                ..ask("e2", "ls")
+            }),
+            pause(60_000),
         ],
         "ask" => vec![
             Step::Ask(ask("p", "rm -rf /tmp/x")),
