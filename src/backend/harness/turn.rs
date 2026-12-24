@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -26,10 +26,11 @@ use super::repair;
 use super::session::{self, Call, Entry, Journal};
 use super::skills;
 use super::tools::{
-    self, Cancel, Intent, Job, Known, Output, Place, TICK, ToolError, Tools, agent, ask, plan,
-    shell,
+    self, Cancel, Intent, Job, Known, Need, Output, Place, TICK, ToolError, Tools, agent, ask,
+    plan, shell,
 };
 use super::{Answered, Basis, Common, Open, Prompt, Session};
+use crate::clock::today;
 use crate::model::{
     AgentEvent, Fate, PermissionAnswer, PermissionAsk, PlanEntry, Role, SessionId, SteerId,
     StopReason, Tokens, ToolId, ToolKind, ToolPatch, ToolStatus, TurnState, Usage,
@@ -81,6 +82,8 @@ pub const ASIDE: &str = "[yach: this is a side conversation now. The one before 
 const ONLY_LOOKS: &str = "Not run: in this side conversation only read, grep and find work, and \
                           only where no question is needed. Answer with what you know, and say what \
                           is missing.";
+/// Who works with a file gets the instructions of its directories.
+const FILES: [&str; 3] = ["read", "write", "edit"];
 const NOT_ASIDE: &str = "Not here: this command is for the main conversation.";
 
 const JOBS_GONE: &str = "[yach: the program was started again. All jobs in the background have \
@@ -99,6 +102,8 @@ pub struct Turns {
     pub next_tool: u64,
     /// The model knows that nothing may be changed.
     pub told_to_plan: bool,
+    /// Files with instructions that the model does not get.
+    pub skipped: HashSet<PathBuf>,
     /// The last one that the model wrote, and whether that was in this turn.
     pub plan: Vec<PlanEntry>,
     pub has_planned: bool,
@@ -128,6 +133,7 @@ pub enum Own<'a> {
     Jobs(&'a str),
     Mcp,
     Skills,
+    Skill(&'a str),
 }
 
 /// The command in a prompt, if it is one. In the transcript it is the user's.
@@ -135,6 +141,11 @@ pub fn own_command(prompt: &str) -> Option<Own<'_>> {
     let prompt = prompt.strip_prefix('/')?.trim_end();
     let (name, rest) = prompt.split_once(' ').unwrap_or((prompt, ""));
     let rest = rest.trim();
+    // What follows is a prompt, so it may have several lines.
+    if prompt.split_whitespace().next() == Some(super::SKILL) {
+        let rest = prompt.strip_prefix(super::SKILL).unwrap_or_default();
+        return Some(Own::Skill(rest.trim()));
+    }
     match name {
         _ if rest.contains('\n') => None,
         super::PROJECT => Some(Own::Project(rest)),
@@ -175,7 +186,7 @@ impl Turns {
     }
 
     fn user(&mut self, text: String) {
-        if self.context.is_empty() {
+        if !self.context.has_prompt() {
             self.title(&text);
         }
         self.record(&Entry::Prompt(text), true);
@@ -192,6 +203,14 @@ impl Turns {
         if is_plan != self.told_to_plan {
             self.told_to_plan = is_plan;
             self.note(if is_plan { PLAN } else { PLAN_ENDS });
+        }
+        let day = today();
+        if day != self.journal.day() {
+            // Not in the instructions: they stay the same, for the server.
+            let text = format!("[yach: today is {day} now.]");
+            if !self.context.has(&text) {
+                self.note(&text);
+            }
         }
         self.tell_news();
     }
@@ -228,8 +247,12 @@ impl Turns {
         let mut tasks = HashMap::new();
         let mut used = None;
         for entry in entries {
-            if let (Entry::Prompt(text), true) = (&entry, self.context.is_empty()) {
-                self.title(text);
+            match &entry {
+                Entry::Prompt(text) if !self.context.has_prompt() => self.title(text),
+                Entry::Ran { command, .. } if self.context.is_empty() => {
+                    self.title(&format!("!{command}"));
+                }
+                _ => {}
             }
             self.context.add(&entry, keep_thoughts);
             match entry {
@@ -252,6 +275,15 @@ impl Turns {
                     used = Some(self.context.size());
                     let id = self.aside(compact::SUMMARY);
                     self.ended(&id, text, false);
+                }
+                Entry::Ran {
+                    command,
+                    text,
+                    failed,
+                } => {
+                    self.text(Role::User, format!("!{command}"));
+                    let id = self.show_run(&command);
+                    self.ended(&id, text, failed);
                 }
                 Entry::Project { dir, added } => {
                     self.place.others.retain(|other| *other != dir);
@@ -377,6 +409,7 @@ impl Turns {
             let Prompt {
                 before,
                 text,
+                is_run,
                 cancel,
             } = prompt;
             self.send(AgentEvent::Turn {
@@ -385,19 +418,34 @@ impl Turns {
             });
             let mut tokens = Tokens::default();
             self.take(before);
-            let command = own_command(&text);
-            if !matches!(
-                command,
-                Some(Own::Project(_) | Own::Shell(_) | Own::Jobs(_) | Own::Skills)
-            ) {
+            let command = own_command(&text).filter(|_| !is_run);
+            // A skill is a prompt with more behind it, unless there is no such skill.
+            let skill = match command {
+                Some(Own::Skill(rest)) if !self.is_side => Some(self.skill(rest)),
+                _ => None,
+            };
+            if !is_run
+                && !matches!(
+                    command,
+                    Some(Own::Project(_) | Own::Shell(_) | Own::Jobs(_) | Own::Skills)
+                )
+            {
                 self.wait_for_servers(&cancel);
             }
-            let reason = if let Some(command) = command {
+            let reason = if is_run {
+                let reason = self.run_for_user(&text, &cancel);
+                self.session.end_turn(false);
+                reason
+            } else if let Some(command) = command.filter(|_| !matches!(skill, Some(Ok(_)))) {
                 let (said, reason) = match command {
                     _ if self.is_side => (NOT_ASIDE.into(), StopReason::Done),
                     Own::Project(rest) => (self.project(rest), StopReason::Done),
                     Own::Mcp => (self.about_servers(), StopReason::Done),
                     Own::Skills => (self.about_skills(), StopReason::Done),
+                    Own::Skill(_) => {
+                        let why = skill.and_then(Result::err).unwrap_or_default();
+                        (format!("Nothing was done: {why}."), StopReason::Done)
+                    }
                     Own::Shell(what) => (self.shell(what), StopReason::Done),
                     Own::Jobs(what) => (self.jobs(what), StopReason::Done),
                     Own::Compact(focus) => self.compact_now(focus, &cancel, &mut tokens),
@@ -407,6 +455,9 @@ impl Turns {
                 reason
             } else {
                 self.user(text);
+                if let Some(Ok(skill)) = skill {
+                    self.note(&skill);
+                }
                 self.tell_mode();
                 self.flush();
                 loop {
@@ -442,6 +493,154 @@ impl Turns {
                 session: self.id.clone(),
                 state: TurnState::Idle(reason),
             });
+        }
+    }
+
+    /// The skill that the user wants, for the model. The error is for the user.
+    fn skill(&self, rest: &str) -> Result<String, String> {
+        let name = rest.split_whitespace().next();
+        let name = name.ok_or("use /skill NAME, and after it what to do. /skills lists them")?;
+        let projects = std::iter::once(&self.place.cwd).chain(&self.place.others);
+        let mut dirs = Vec::new();
+        for project in projects.clone() {
+            dirs.extend(context::skill_dirs(project));
+        }
+        dirs.extend_from_slice(&self.common.user.skills);
+        let path = skills::named(name, &dirs)?;
+        // The user's own may be links to anywhere.
+        let is_theirs = self
+            .common
+            .user
+            .skills
+            .iter()
+            .any(|dir| path.starts_with(dir));
+        if !is_theirs {
+            let project = projects
+                .into_iter()
+                .find(|dir| context::skill_dirs(dir).iter().any(|d| path.starts_with(d)))
+                .unwrap_or(&self.place.cwd);
+            if let Some(real) = context::leads_out(&path, project, &self.place) {
+                return Err(format!(
+                    "the skill {name} is a link to {}, which is not free to read",
+                    real.display()
+                ));
+            }
+        }
+        let text = skills::text(&path)?;
+        Ok(format!(
+            "[yach: with /skill the user has chosen the skill {name}, from {}. Do what it says, \
+             now. What follows its name is for it. Paths in it start at its directory.]\n\n{}",
+            path.display(),
+            text.trim()
+        ))
+    }
+
+    fn show_run(&mut self, command: &str) -> ToolId {
+        let id = self.tool_id();
+        let mut intent = Intent::new(command.into(), Need::Nothing);
+        if command.contains('\n') {
+            // The title has only one line.
+            intent.input.push(("command".into(), command.into()));
+        }
+        let patch = ToolPatch {
+            status: Some(ToolStatus::Running),
+            ..details(ToolKind::Execute, &intent)
+        };
+        self.tool_event(&id, patch);
+        id
+    }
+
+    /// A command that the user has typed. The model is not asked, it reads this with the next
+    /// prompt.
+    fn run_for_user(&mut self, command: &str, cancel: &Cancel) -> StopReason {
+        let command = command.trim();
+        if self.is_side || command.is_empty() {
+            let text = if self.is_side {
+                NOT_ASIDE
+            } else {
+                "Nothing was run: the command comes after the !, as in !git status."
+            };
+            self.text(Role::Agent, text.into());
+            return StopReason::Done;
+        }
+        if self.context.is_empty() {
+            self.title(&format!("!{command}"));
+        }
+        let id = self.show_run(command);
+        let live = |text| {
+            let patch = ToolPatch {
+                live_output: Some(text),
+                ..ToolPatch::default()
+            };
+            self.tool_event(&id, patch);
+        };
+        let job = Job {
+            cancel,
+            place: &self.place,
+            live: &live,
+        };
+        let (mut text, failed) = match shell::run_for_user(command, &job) {
+            Ok(output) => (output.text, output.is_stopped),
+            Err(ToolError(why)) => (why, true),
+        };
+        let model = self.common.models.get(self.session.settings().model);
+        let room = model.map_or(usize::MAX, |model| compact::room(&model).result());
+        tools::limit(&mut text, room);
+        self.ended(&id, text.clone(), failed);
+        self.record(
+            &Entry::Ran {
+                command: command.into(),
+                text,
+                failed,
+            },
+            true,
+        );
+        match cancel.is_cancelled() {
+            true => StopReason::Cancelled,
+            false => StopReason::Done,
+        }
+    }
+
+    /// The model works with this file. The directories that it is in can have instructions
+    /// that it does not have yet.
+    fn meet(&mut self, path: &Path, cancel: &Cancel) {
+        let Some((project, files)) = context::below(path, &self.place) else {
+            return;
+        };
+        for file in files {
+            let heading = context::heading(&file);
+            let waits =
+                |entry: &Entry| matches!(entry, Entry::Note(text) if text.contains(&heading));
+            if self.skipped.contains(&file)
+                || self.context.has(&heading)
+                || self.pending.iter().any(waits)
+            {
+                continue;
+            }
+            let job = Job {
+                cancel,
+                place: &self.place,
+                live: &|_| {},
+            };
+            // Of a dependency that was fetched: it is about work on that, not on this.
+            let mut text = None;
+            if !tools::search::is_ignored(&file, &job) {
+                let mut warnings = Vec::new();
+                text = context::of_file(&file, &project, &self.place, &mut warnings);
+                for text in warnings {
+                    self.send(AgentEvent::Warning(text));
+                }
+            }
+            let Some(text) = text else {
+                self.skipped.insert(file);
+                continue;
+            };
+            let dir = file.parent().unwrap_or(&project).display();
+            let note = format!(
+                "[yach: you work with files in {dir}, which has instructions of its own. If \
+                 something that you did there does not fit them, change it.]\n{text}"
+            );
+            self.pending.push(Entry::Note(note.trim_end().into()));
         }
     }
 
@@ -570,7 +769,7 @@ impl Turns {
         }
         all.push(skills::describe(
             "Yours, for all projects",
-            &self.common.skills,
+            &self.common.user.skills,
             is_known,
         ));
         all.retain(|text| !text.is_empty());
@@ -977,6 +1176,7 @@ impl Turns {
 
     /// Run the calls of an answer, one after another. Each one gets a result.
     fn calls(&mut self, reply: &Reply, model: &Model, cancel: &Cancel, last: &mut VecDeque<u64>) {
+        self.place.model.clone_from(&model.id);
         let mut calls = Vec::new();
         for raw in &reply.calls {
             let RawCall {
@@ -1228,7 +1428,11 @@ impl Turns {
             place: &self.place,
             live: &live,
         };
-        tool.run(&args, &intent, &job)
+        let output = tool.run(&args, &intent, &job)?;
+        if FILES.contains(&tool.spec().name.as_str()) {
+            self.meet(&intent.path, cancel);
+        }
+        Ok(output)
     }
 }
 

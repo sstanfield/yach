@@ -1,5 +1,6 @@
 //! Connects an agent with the outside.
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::panic::{self, AssertUnwindSafe};
@@ -27,6 +28,7 @@ use crate::ui::terminal::{self, Input, Terminal};
 use crate::ui::{Action, Field, Ui};
 
 mod commands;
+mod editor;
 mod export;
 pub mod print;
 
@@ -92,8 +94,7 @@ pub fn run(start: Start, options: Options) -> Result<(), String> {
     };
     // Before the terminal changes, so that its error can be read.
     agents.start()?;
-    let terminal = watch_signals(sender.clone())
-        .and_then(|()| Terminal::start(move |input| drop(sender.send(Wake::Input(input)))));
+    let terminal = watch_signals(sender.clone()).and_then(|()| take_terminal(sender));
     let terminal = match terminal {
         Ok(terminal) => terminal,
         Err(err) => {
@@ -113,6 +114,8 @@ pub fn run(start: Start, options: Options) -> Result<(), String> {
     }
     let mut app = App {
         events,
+        early: VecDeque::new(),
+        is_over: false,
         state,
         ui: Ui::new(terminal::look()),
         terminal,
@@ -205,6 +208,10 @@ fn open_files(dir: Option<&Path>, parts: &mut Parts) -> (Log, Vec<String>) {
         Log::default()
     });
     (log, warnings)
+}
+
+fn take_terminal(sender: SyncSender<Wake>) -> io::Result<Terminal> {
+    Terminal::start(move |input| drop(sender.send(Wake::Input(input))))
 }
 
 fn watch_signals(sender: SyncSender<Wake>) -> io::Result<()> {
@@ -302,6 +309,10 @@ fn progress(state: &State) -> Progress {
 
 struct App {
     events: Receiver<Wake>,
+    /// Came while nobody could look at it, before those in `events`.
+    early: VecDeque<Wake>,
+    /// A signal to end came while the user was in their editor.
+    is_over: bool,
     state: State,
     ui: Ui,
     terminal: Terminal,
@@ -348,7 +359,9 @@ impl App {
             } else {
                 self.ui.next_tick(&self.state, now)
             };
+            let early = self.early.pop_front();
             let first = match wait {
+                _ if early.is_some() => early.ok_or(RecvTimeoutError::Timeout),
                 Some(wait) => self.events.recv_timeout(wait),
                 None => self.events.recv().map_err(RecvTimeoutError::from),
             };
@@ -396,7 +409,15 @@ impl App {
                                 }
                                 editor = EditorBox::new(parts, "> ")?;
                             }
-                            if let Some(action) = action {
+                            if action == Some(Action::Edit) {
+                                let text = self.edit(&editor.text(), now)?;
+                                if self.is_over {
+                                    return Ok(End::Outside);
+                                }
+                                size = self.terminal.size();
+                                drop(editor);
+                                editor = EditorBox::with(parts, "> ", &text)?;
+                            } else if let Some(action) = action {
                                 self.act(action, now)?;
                             }
                             if self.quit {
@@ -422,7 +443,8 @@ impl App {
                     editor.paste(&text)?;
                 }
                 next = if begin.elapsed() < WORK {
-                    self.events.try_recv().ok()
+                    let early = self.early.pop_front();
+                    early.or_else(|| self.events.try_recv().ok())
                 } else {
                     None
                 };
@@ -517,7 +539,7 @@ impl App {
             Action::Redraw => self.ui.redraw(),
             Action::Quit => self.quit = true,
             // The event loop has a new editor.
-            Action::ClearPrompt => {}
+            Action::ClearPrompt | Action::Edit => {}
         }
         Ok(())
     }
@@ -965,13 +987,16 @@ impl App {
     /// Whether the agent took it.
     fn submit(&mut self, command: Command, now: Instant) -> bool {
         let to = match &command {
-            Command::Prompt { session, .. } | Command::Steer { session, .. } => Some(session),
+            Command::Prompt { session, .. }
+            | Command::Run { session, .. }
+            | Command::Steer { session, .. } => Some(session),
             _ => None,
         };
         let is_aside = to.is_some() && to == self.state.addressed().session.as_ref();
         let is_aside = is_aside && self.state.side.is_some();
         let prompt = match &command {
             Command::Prompt { text, .. } => Some(text.clone()),
+            Command::Run { command, .. } => Some(format!("!{command}")),
             _ => None,
         };
         let steer = match &command {

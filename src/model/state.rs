@@ -623,7 +623,16 @@ impl State {
             tokens: None,
             before: self.usage.clone(),
         });
-        Some(Command::Prompt { session, text })
+        let command = self.own_run(&text).map(str::to_string);
+        Some(match command {
+            Some(command) => Command::Run { session, command },
+            None => Command::Prompt { session, text },
+        })
+    }
+
+    /// The command in a prompt that the user wants to run without the model.
+    fn own_run<'a>(&self, text: &'a str) -> Option<&'a str> {
+        text.strip_prefix('!').filter(|_| self.features.run)
     }
 
     /// The next prompt for the agent to take in while it works. It counts as offered.
@@ -637,7 +646,8 @@ impl State {
         let next = rest.find(|q| !q.is_with_agent())?;
         // A command of the agent is only one at the start of a turn. What was typed
         // after something that has to wait must not overtake it.
-        if next.offer == Offer::Refused || next.text.starts_with('/') {
+        let is_run = self.features.run && next.text.starts_with('!');
+        if next.offer == Offer::Refused || next.text.starts_with('/') || is_run {
             return None;
         }
         let id = SteerId(self.next_steer);
@@ -1126,6 +1136,43 @@ mod tests {
         SessionId("s".into())
     }
 
+    /// A command of the user waits for its turn, and is not for an agent that has no `Run`.
+    #[test]
+    fn commands_of_the_user() {
+        let mut state = state();
+        let now = Instant::now();
+        state.queue.push_back("go".to_string().into());
+        assert!(matches!(
+            state.next_prompt(now),
+            Some(Command::Prompt { .. })
+        ));
+        state.queue.push_back("!ls -l".to_string().into());
+        state.queue.push_back("later".to_string().into());
+        assert_eq!(state.next_steer(), None);
+        let end = |state: &mut State| {
+            state.apply(
+                AgentEvent::Turn {
+                    session: sid(),
+                    state: TurnState::Idle(StopReason::Done),
+                },
+                now,
+            );
+        };
+        end(&mut state);
+        let next = state.next_prompt(now);
+        assert!(matches!(next, Some(Command::Run { command, .. }) if command == "ls -l"));
+        end(&mut state);
+        assert!(matches!(
+            state.next_prompt(now),
+            Some(Command::Prompt { .. })
+        ));
+        end(&mut state);
+        state.features.run = false;
+        state.queue.push_back("!ls".to_string().into());
+        let next = state.next_prompt(now);
+        assert!(matches!(next, Some(Command::Prompt { text, .. }) if text == "!ls"));
+    }
+
     fn state() -> State {
         let mut state = State::new("/".into());
         let agent = AgentInfo::default();
@@ -1134,6 +1181,7 @@ mod tests {
             list_sessions: true,
             steer: true,
             side: true,
+            run: true,
         };
         state.apply(AgentEvent::Ready { agent, features }, Instant::now());
         assert!(state.next_session().is_some());

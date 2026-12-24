@@ -88,6 +88,8 @@ pub struct Place {
     pub temp: Option<PathBuf>,
     /// Variables with keys, commands do not get them.
     pub hidden: Vec<String>,
+    /// The id of the model at work. Commands have it as `YACH_MODEL`, for commit messages.
+    pub model: String,
     pub sandbox: Arc<Sandbox>,
     /// What the user has chosen of it, for the next command.
     pub sandboxed: State,
@@ -112,6 +114,7 @@ impl Place {
             outputs: self.outputs.clone(),
             temp: self.temp.clone(),
             hidden: self.hidden.clone(),
+            model: self.model.clone(),
             sandbox: Arc::clone(&self.sandbox),
             sandboxed: self.sandboxed,
             seen: Seen::default(),
@@ -392,6 +395,7 @@ pub mod tests {
                     outputs: Some(base.join("outputs")),
                     temp: Some(base.join("temp")),
                     hidden: vec!["YACH_TEST_KEY".into()],
+                    model: "tiny".into(),
                     sandbox: Arc::default(),
                     sandboxed: State::Off,
                     seen: Seen::default(),

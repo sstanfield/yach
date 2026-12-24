@@ -15,7 +15,7 @@ const MODULES: &[(&str, &[&str])] = &[
     ("backend", &["base64", "clock", "model", "process", "rpc"]),
     ("base64", &[]),
     ("cli", &[]),
-    ("clock", &[]),
+    ("clock", &["sys"]),
     ("config", &[]),
     ("lib", &[]),
     ("log", &["clock"]),

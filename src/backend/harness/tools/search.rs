@@ -88,6 +88,30 @@ impl Program {
     }
 }
 
+/// Whether git ignores this file, as it does with what others have written and a build has
+/// fetched. Not if that cannot be told.
+pub fn is_ignored(file: &Path, job: &Job) -> bool {
+    let (Some(dir), Some(name), Some(git)) = (file.parent(), file.file_name(), installed("git"))
+    else {
+        return false;
+    };
+    if !dir.ancestors().any(|dir| dir.join(".git").exists()) {
+        return false;
+    }
+    let name = format!("./{}", name.to_string_lossy());
+    let command = [
+        &git,
+        "-c",
+        "core.fsmonitor=false",
+        "check-ignore",
+        "-q",
+        "--",
+        &name,
+    ];
+    let command = command.map(str::to_string).into();
+    run(command, dir, job, |_| Ok(None), |_| true).is_ok_and(|end| end.code == Some(0))
+}
+
 /// The path of a program. Not one from a directory such as `.`: the project could bring it.
 pub fn installed(name: &str) -> Option<String> {
     let path = std::env::var_os("PATH")?;

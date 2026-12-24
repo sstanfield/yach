@@ -414,7 +414,7 @@ impl Transcript {
         };
         let by_default = match &content.kind {
             Kind::Thought => true,
-            Kind::Tool(tool) => tool.state != ToolState::Failed,
+            Kind::Tool(tool) => tool.state != ToolState::Failed && !is_for_user(state, block),
             _ => return false,
         };
         self.folds.get(&block).copied().unwrap_or(by_default)
@@ -1092,6 +1092,13 @@ fn state_style(state: ToolState) -> Style {
         ToolState::Completed => Style::color(Color::Green),
         ToolState::Failed => Style::color(Color::Red),
     }
+}
+
+/// A command that the user ran: they want to see what it says.
+fn is_for_user(state: &State, block: usize) -> bool {
+    let before = block.checked_sub(1).and_then(|at| state.blocks.get(at));
+    state.features.run
+        && before.is_some_and(|b| b.kind == Kind::Prompt && b.text().starts_with('!'))
 }
 
 #[cfg(test)]

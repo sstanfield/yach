@@ -134,7 +134,7 @@ A place is free by where a file really is. A skill in `~/.agents/skills` or `~/.
 be a link to somewhere else: when a session starts, the real directory of each one becomes free to
 read as well. Not for the skills of a project: with a link it could open anything.
 
-`AGENTS.md` or `CLAUDE.md` of a project is given to the model at the start without a question. If it is
+`AGENTS.md` or `CLAUDE.md` of a project is given to the model without a question. If it is
 a link it has to lead to a file in the same repository, or one that `read` may read without a question.
 Else it is not used, and yach says so.
 
@@ -269,10 +269,12 @@ configuration gets no command without it.
 - **`.git/config` cannot be changed** (decided, to try it). With `core.fsmonitor` or
   `core.hooksPath` in it git starts a program. `commit`, `switch`, `fetch`, `gc` and `push` work.
   `git config` and `git remote add` fail. `git push -u` pushes and `git switch` switches, but
-  which branch it belongs to is not saved, and git says so. For those: `/sandbox off`, or do it
-  yourself.
+  which branch it belongs to is not saved, and git says so. For those: do it yourself with
+  `!git ...`, or `/sandbox off`.
 - **`.agents` cannot be changed.** If it is in the repository and differs between two branches, `git
-  switch` and `git pull` fail on it. Then do it yourself, or with `/sandbox off`.
+  switch` and `git pull` fail on it. Then do it yourself with `!git ...`, or `/sandbox off`.
+- **What you run yourself with `!` is outside of the sandbox.** Only what you type in the interface
+  counts for that, never a text from the model, a file or `yach --print`.
 - If a command fails and it looks like the sandbox, the model is told what the limits are.
 - **MCP servers and commands of the configuration** run in it too, unless their entry says
   `sandbox: false`. A server starts again at its next call when the sandbox or the list of

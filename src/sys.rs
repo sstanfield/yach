@@ -33,6 +33,15 @@ pub fn new_session(command: &mut Command) {
     }
 }
 
+/// Seconds that the clock on the wall is ahead of UTC at this time.
+pub fn utc_offset(seconds: i64) -> i64 {
+    // SAFETY: tm is plain data, all zeroes is a valid value.
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the call. It writes only to local.
+    let found = unsafe { libc::localtime_r(&raw const seconds, &raw mut local) };
+    if found.is_null() { 0 } else { local.tm_gmtoff }
+}
+
 /// Wait until a child has exited and leave it for `Child::wait`. Until that is
 /// called the system does not give its id to another process.
 pub fn wait_for_exit(pid: u32) -> io::Result<()> {
@@ -60,6 +69,39 @@ pub fn signal_session(session: u32, signal: i32) -> usize {
         unsafe { libc::kill(*pid, signal) };
     }
     members.len()
+}
+
+/// The modes of the terminal that stdin is.
+pub struct TerminalModes(libc::termios);
+
+impl TerminalModes {
+    pub fn now() -> io::Result<Self> {
+        // SAFETY: termios is plain data, all zeroes is a valid value.
+        let mut modes: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: modes is valid for the call, which only writes to it.
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &raw mut modes) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(modes))
+    }
+
+    pub fn restore(&self) -> io::Result<()> {
+        // SAFETY: the modes came from tcgetattr, and are only read.
+        let done =
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &raw const self.0) };
+        if done == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// Ask a child to end. It must not have been waited for, or this could be somebody else.
+pub fn terminate(child: &std::process::Child) {
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: kill has no memory effects.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
 }
 
 /// The processes in a session, without those that have exited.

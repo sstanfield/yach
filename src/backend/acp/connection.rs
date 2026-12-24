@@ -207,7 +207,7 @@ impl Connection {
                     output.lines.push(self.steer(session, id, &text));
                 }
             }
-            Command::OpenSide { .. } | Command::CloseSide { .. } => {
+            Command::OpenSide { .. } | Command::CloseSide { .. } | Command::Run { .. } => {
                 return Err(BackendError::Unsupported);
             }
             Command::Cancel { session } => {

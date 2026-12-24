@@ -70,7 +70,7 @@ src/
   main.rs          wiring, exit codes
   cli.rs           command line arguments
   lib.rs
-  app/             event loop and restarts; commands.rs for our own commands;
+  app/             event loop and restarts; commands.rs for our own commands; editor.rs for that of the user;
                    export.rs for Markdown; print.rs for --print
   model/           session state, transcript, commands and events (no I/O)
   backend/mod.rs   the Backend trait
@@ -97,12 +97,12 @@ Allowed imports, checked by `tests/architecture.rs`:
 | Module | May use |
 |---|---|
 | `model` | nothing else in the crate |
-| `rpc`, `process` | `sys` |
+| `rpc`, `process`, `clock` | `sys` |
 | `log` | `clock` |
 | `backend/*` | `model`, `rpc`, `process`, `clock`, `base64` |
 | `ui` | `model`, `base64` |
 | `app`, `main` | everything |
-| `cli`, `clock`, `config`, `sys`, `base64` | nothing else in the crate |
+| `cli`, `config`, `sys`, `base64` | nothing else in the crate |
 
 One backend does not use another. `serde_json` types stay inside `rpc`, `backend`,
 `config` and `log`, those of `rustls` inside `backend`.
@@ -128,6 +128,7 @@ pub enum Command {
     LoadSession { id: SessionId, cwd: PathBuf },
     ListSessions { cwd: Option<PathBuf> },
     Prompt { session: SessionId, text: String },
+    Run { session: SessionId, command: String }, // of the user, without the model
     Steer { session: SessionId, id: SteerId, text: String }, // while a turn runs
     Cancel { session: SessionId },
     AnswerPermission { request: PermissionId, answer: PermissionAnswer },
@@ -515,8 +516,17 @@ side question`.
 | PageUp, PageDown | Scroll |
 | Ctrl-Home, Ctrl-End | Top, bottom |
 | Ctrl-O | Browse the transcript, see below |
+| Ctrl-G | Go on with the text in `$VISUAL`, `$EDITOR` or `vi`, see below |
+| Ctrl-R | Search in the old prompts, from sl-liner. Ctrl-G ends that. |
 | Ctrl-L | Redraw |
 | Tab | Complete slash commands and file names. Names with control characters are not offered. |
+
+**The user's editor.** Ctrl-G writes the text into a private temporary file and gives the terminal
+away: it stops the input thread, leaves every mode and the alternate screen, and starts the editor
+through `sh -c`, as git does. Meanwhile the main thread takes the events of the agent, so that this
+goes on. It draws nothing and keeps keys for later. When the editor has ended yach takes the terminal
+again and reads the file. If it failed, the text is as it was. Ctrl-C belongs to the editor then.
+`SIGTERM` and `SIGHUP` end the editor first and then yach.
 
 **Browsing.** Ctrl-O gives plain keys to the transcript until Esc, `q` or Ctrl-O,
 and the status line shows them:
@@ -559,8 +569,12 @@ with `i` or `n`, for insert and normal mode.
 | `/find text` | Go through the places with this text, from the last one up. Unfolds what it is in. Capitals count only if there are some. |
 
 **Commands of the agent** come from it, and `/help` and Tab show them too. Our own one has `/project`,
-`/compact`, `/shell`, `/jobs`, `/mcp` and `/skills` (HARNESS.md, SANDBOX.md). Their answers are in
-the transcript. Only `/compact` asks the model, for the summary.
+`/compact`, `/shell`, `/jobs`, `/mcp`, `/skills` and `/skill` (HARNESS.md, SANDBOX.md). Their answers are in
+the transcript. Only `/compact` asks the model, for the summary, and `/skill` is a prompt.
+
+**`!command`** runs a command of the user, if the agent has the feature `run`: our own has it. It is a
+turn without the model, and waits in the queue as a prompt does. Its output is not folded. Other
+agents get the text as a prompt.
 
 Our own commands do not write to the transcript: that is for the work. They use the place of the
 editor or the message in the status line.

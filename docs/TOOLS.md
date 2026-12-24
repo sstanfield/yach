@@ -156,7 +156,8 @@ answers in `auto`, and with `--print`, the model decides and says what it assume
 - The model gets the last 2,000 lines or 50 KiB, and the exit code. All of a long output is in a file
   in `~/.local/state/yach/outputs`, for 7 days.
 - What a command leaves running is stopped when it ends, except in the background.
-- It does not see the variables with the keys of your models (`key_env`).
+- It does not see the variables with the keys of your models (`key_env`). `YACH_MODEL` has the id of
+  the model, for commit messages that name it.
 - **`/shell off`** takes `shell` and `job` away for a session, `shell: off` in the configuration for
   all of them.
 
@@ -178,7 +179,14 @@ with its next request. You see them with `/jobs`, and `/jobs stop NUMBER` stops 
 | A command as a tool | `tools` in the configuration | [CONFIG.md](CONFIG.md#tools-of-your-own) |
 | MCP servers | `mcpServers`. Their tools are `mcp__SERVER__TOOL`, and `/mcp` lists them. | [CONFIG.md](CONFIG.md#mcp-servers) |
 | A project with its own | `.agents/yach.yaml`, only if you trust it | [CONFIG.md](CONFIG.md#what-a-project-brings) |
-| Knowledge, not a tool | A skill. `/skills` lists them. | [CONFIG.md](CONFIG.md#skills) |
+| Knowledge, not a tool | A skill. `/skills` lists them, `/skill NAME` uses one. | [CONFIG.md](CONFIG.md#skills) |
+
+**You can run commands too.** `!git status` as a prompt runs it with `sh` in the directory of the
+session. Nothing asks and **there is no sandbox**, as in any other terminal, but it has no input. It
+ends after an hour, or with Esc twice. The model does not answer. It reads the command and its output
+with your next prompt. While the agent works it waits for the end of the turn. This also works with
+`/shell off` and in `plan`. With a space in front it is a prompt like others, and so it is in
+`yach --print`.
 
 There is no tool for the web: the model can use `curl` in the shell, and an MCP server can search.
 

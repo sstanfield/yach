@@ -23,6 +23,14 @@ const PROJECT_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 /// The most of one of them.
 const MAX_FILE: u64 = 64 * 1024;
 
+/// What the user has for all projects.
+#[derive(Debug, Clone, Default)]
+pub struct User {
+    pub skills: Vec<PathBuf>,
+    /// A file with instructions. It does not have to be there.
+    pub file: Option<PathBuf>,
+}
+
 /// The result of a call for a conversation on the side, until it has one.
 const RUNNING: &str = "[yach: this has not ended yet.]";
 
@@ -124,6 +132,13 @@ impl Context {
                 self.user(text);
             }
             Entry::Project { .. } => {}
+            Entry::Ran { command, text, .. } => {
+                self.close();
+                self.user(&format!(
+                    "[yach: the user ran this command. It is for you to know, not a request:]\n\
+                     $ {command}\n{text}"
+                ));
+            }
             Entry::Helper { task, text, .. } => {
                 self.close();
                 self.user(&format!(
@@ -183,6 +198,11 @@ impl Context {
                 .is_some_and(|c| c.contains(text))
         };
         self.system.contains(text) || self.messages.iter().any(is_in)
+    }
+
+    /// The first one is the title.
+    pub fn has_prompt(&self) -> bool {
+        !self.prompts.is_empty()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -593,14 +613,25 @@ fn cleared(message: &Value) -> Option<Value> {
 }
 
 /// The instructions for a project, and what the user should know about them.
-pub fn instructions(place: &Place, skills: &[PathBuf]) -> (String, Vec<String>) {
+pub fn instructions(place: &Place, user: &User, day: &str) -> (String, Vec<String>) {
     let mut out = INSTRUCTIONS.to_string();
     out.push_str(&format!(
-        "\nThe project is in {}. The system is {}.\n",
+        "\nThe project is in {}. The system is {}. Today is {day}.\n",
         place.cwd.display(),
         std::env::consts::OS
     ));
-    let (texts, mut warnings) = of_project(&place.cwd, place);
+    let mut warnings = Vec::new();
+    // Before those of the project, which know more about it.
+    if let Some(file) = user.file.as_ref().filter(|file| file.is_file())
+        && let Some(text) = text_of(file, &mut warnings)
+    {
+        let file = file.display();
+        out.push_str(&format!(
+            "\nInstructions of the user for all projects, from {file}:\n\n{text}\n"
+        ));
+    }
+    let (texts, more) = of_project(&place.cwd, place);
+    warnings.extend(more);
     out.push_str(&texts);
     for dir in &place.configured {
         out.push_str(&format!(
@@ -612,7 +643,7 @@ pub fn instructions(place: &Place, skills: &[PathBuf]) -> (String, Vec<String>) 
         out.push_str(&texts);
         warnings.extend(more);
     }
-    let (list, more) = skills::list(skills);
+    let (list, more) = skills::list(&user.skills);
     out.push_str(&list);
     warnings.extend(more);
     (out, warnings)
@@ -632,37 +663,7 @@ pub fn of_project(project: &Path, place: &Place) -> (String, Vec<String>) {
         .filter(|dir| !known.contains(dir))
         .collect();
     for path in project_files(&dirs) {
-        if let Some(real) = leads_out(&path, project, place) {
-            warnings.push(format!(
-                "{} is not used: it is a link to {}, which is not free to read. A directory in \
-                 \"read\" of the configuration is",
-                path.display(),
-                real.display()
-            ));
-            continue;
-        }
-        let mut text = Vec::new();
-        let read = fs::File::open(&path).and_then(|file| {
-            // One more, to see that there is more.
-            file.take(MAX_FILE + 1).read_to_end(&mut text)
-        });
-        if let Err(err) = read {
-            warnings.push(format!("cannot read {}: {err}", path.display()));
-            continue;
-        }
-        if text.len() as u64 > MAX_FILE {
-            text.truncate(MAX_FILE as usize);
-            warnings.push(format!(
-                "{} is long, the model gets only its first {} KiB",
-                path.display(),
-                MAX_FILE >> 10
-            ));
-        }
-        out.push_str(&format!(
-            "\nInstructions of the project, from {}:\n\n{}\n",
-            path.display(),
-            String::from_utf8_lossy(&text).trim()
-        ));
+        out.extend(of_file(&path, project, place, &mut warnings));
     }
     let skills: Vec<_> = dirs.iter().map(|dir| dir.join(skills::DIR)).collect();
     let (list, more) = skills::list(&skills);
@@ -671,9 +672,65 @@ pub fn of_project(project: &Path, place: &Place) -> (String, Vec<String>) {
     (out, warnings)
 }
 
+/// What starts the instructions from this file, wherever the model gets them.
+pub fn heading(file: &Path) -> String {
+    format!("Instructions of the project, from {}:", file.display())
+}
+
+/// A file with instructions as the model gets it.
+pub fn of_file(
+    path: &Path,
+    project: &Path,
+    place: &Place,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    if let Some(real) = leads_out(path, project, place) {
+        warnings.push(format!(
+            "{} is not used: it is a link to {}, which is not free to read. A directory in \
+             \"read\" of the configuration is",
+            path.display(),
+            real.display()
+        ));
+        return None;
+    }
+    let text = text_of(path, warnings)?;
+    Some(format!("\n{}\n\n{text}\n", heading(path)))
+}
+
+fn text_of(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
+    let mut text = Vec::new();
+    let read = fs::File::open(path).and_then(|file| {
+        // One more, to see that there is more.
+        file.take(MAX_FILE + 1).read_to_end(&mut text)
+    });
+    if let Err(err) = read {
+        warnings.push(format!("cannot read {}: {err}", path.display()));
+        return None;
+    }
+    if text.len() as u64 > MAX_FILE {
+        text.truncate(MAX_FILE as usize);
+        warnings.push(format!(
+            "{} is long, the model gets only its first {} KiB",
+            path.display(),
+            MAX_FILE >> 10
+        ));
+    }
+    Some(String::from_utf8_lossy(&text).trim().into())
+}
+
+/// The files with instructions for a path in a project, from those directories that are below
+/// the project, and the project. The nearest one is last and counts most.
+pub fn below(path: &Path, place: &Place) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let projects = place.projects().filter(|dir| path.starts_with(dir));
+    let project = projects.max_by_key(|dir| dir.as_os_str().len())?;
+    let dirs = path.ancestors().skip(usize::from(!path.is_dir()));
+    let dirs: Vec<&Path> = dirs.take_while(|dir| *dir != project).collect();
+    Some((project.into(), project_files(&dirs)))
+}
+
 /// Where a link leads, if `read` would ask before it reads that. Nobody is asked here, and
 /// who made the project may have made the link.
-fn leads_out(path: &Path, project: &Path, place: &Place) -> Option<PathBuf> {
+pub fn leads_out(path: &Path, project: &Path, place: &Place) -> Option<PathBuf> {
     let real = path.canonicalize().ok().filter(|real| real != path)?;
     let is_ours = places::repository(project).is_some_and(|root| real.starts_with(root));
     let is_free = if is_ours {
@@ -714,6 +771,14 @@ mod tests {
     use crate::backend::harness::image::Image;
     use crate::backend::harness::tools::Tools;
     use crate::backend::harness::tools::tests::Project;
+
+    fn told(place: &Place, skills: &[PathBuf]) -> (String, Vec<String>) {
+        let user = User {
+            skills: skills.into(),
+            file: None,
+        };
+        instructions(place, &user, "2026-12-24")
+    }
 
     fn model() -> Model {
         Model::new("m", "http://localhost/v1", "id", None).unwrap()
@@ -865,10 +930,10 @@ mod tests {
         fs::write(dir.join("CLAUDE.md"), "hidden").unwrap();
         fs::write(dir.join("AGENTS.md"), "deep").unwrap();
         // Without a repository only the directory itself.
-        let (text, _) = instructions(&place, &[]);
+        let (text, _) = told(&place, &[]);
         assert!(text.contains("deep") && !text.contains("top"), "{text}");
         fs::create_dir(p.place.cwd.join(".git")).unwrap();
-        let (text, _) = instructions(&place, &[]);
+        let (text, _) = told(&place, &[]);
         let at = |part| text.find(part);
         assert!(at("top").unwrap() < at("deep").unwrap(), "{text}");
         // Skills of the project and of the user.
@@ -881,13 +946,13 @@ mod tests {
         };
         skill(&p.place.cwd.join(skills::DIR), "theirs");
         skill(&p.base.join("home"), "mine");
-        let (text, _) = instructions(&place, &[p.base.join("home")]);
+        let (text, _) = told(&place, &[p.base.join("home")]);
         let at_skill = |part| text.find(part).unwrap();
         assert!(
             at_skill("what theirs does") < at_skill("what mine does"),
             "{text}"
         );
-        let (text, warnings) = instructions(&place, &[]);
+        let (text, warnings) = told(&place, &[]);
         let at = |part| text.find(part);
         assert!(
             at("what mine").is_none()
@@ -897,7 +962,7 @@ mod tests {
         );
 
         fs::write(dir.join("AGENTS.md"), "x".repeat(100_000)).unwrap();
-        let (text, warnings) = instructions(&place, &[]);
+        let (text, warnings) = told(&place, &[]);
         assert!(text.len() < 70_000 && warnings.len() == 1);
     }
 
@@ -915,17 +980,17 @@ mod tests {
         fs::write(p.place.cwd.join("CLAUDE.md"), "be kind").unwrap();
         fs::write(p.place.cwd.join(".env"), "a secret").unwrap();
         link(Path::new("CLAUDE.md"));
-        let (text, warnings) = instructions(&p.place, &[]);
+        let (text, warnings) = told(&p.place, &[]);
         assert!(text.contains("be kind") && warnings.is_empty());
         for to in ["../private", ".env"] {
             link(Path::new(to));
-            let (text, warnings) = instructions(&p.place, &[]);
+            let (text, warnings) = told(&p.place, &[]);
             assert!(!text.contains("a secret"), "{to}: {text}");
             assert!(warnings[0].contains("is a link to"), "{warnings:?}");
         }
         link(Path::new("../private"));
         p.place.readable = vec![p.base.clone()];
-        let (text, warnings) = instructions(&p.place, &[]);
+        let (text, warnings) = told(&p.place, &[]);
         assert!(text.contains("a secret") && warnings.is_empty());
     }
 
@@ -939,7 +1004,7 @@ mod tests {
         fs::write(p.base.join("other/AGENTS.md"), "for one").unwrap();
         p.place.others = vec![p.base.join("other")];
         p.place.configured = p.place.others.clone();
-        let (text, _) = instructions(&p.place, &[]);
+        let (text, _) = told(&p.place, &[]);
         assert_eq!(text.matches("for both").count(), 1, "{text}");
         let at = |part: &str| text.find(part).unwrap();
         assert!(at("another project in") < at("for one"));

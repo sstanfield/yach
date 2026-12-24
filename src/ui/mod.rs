@@ -96,6 +96,8 @@ pub enum Action {
     CancelSide,
     /// The terminal has the kitty keyboard protocol.
     UseKitty,
+    /// Go on with the text in the user's own editor.
+    Edit,
     /// Draw everything again.
     Redraw,
     Quit,
@@ -890,6 +892,9 @@ impl Ui {
             }
             _ if self.asked(state).is_some() => return Ok(self.panel_key(key, state, now)),
             _ if self.picker.is_some() => return Ok(self.picker_key(key)),
+            (KeyCode::Char('g'), CTRL) if !editor.is_searching() => {
+                return Ok(Some(Action::Edit));
+            }
             (KeyCode::Char('d'), CTRL) if editor.is_empty() => return Ok(Some(Action::Quit)),
             // Without marks for a paste, keys that come right after are one.
             (KeyCode::Char('\n'), None) if more && !self.marks_paste => editor.paste("\n")?,
@@ -1315,7 +1320,7 @@ fn frame(rows: String, cursor: Option<(usize, usize)>) -> String {
 
 /// Pasted bytes as text for the prompt. Terminals send a carriage return for a new
 /// line.
-fn pasted(bytes: &[u8]) -> String {
+pub fn pasted(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     sanitize::SafeText::new(&text).as_str().to_string()

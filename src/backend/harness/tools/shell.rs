@@ -21,7 +21,7 @@ use crate::model::ToolKind;
 use crate::process::Process;
 
 pub const TIMEOUT: u64 = 120;
-const MAX_TIMEOUT: u64 = 3600;
+pub const MAX_TIMEOUT: u64 = 3600;
 
 /// From `SIGTERM` to `SIGKILL`. A cancelled turn has to end within a second.
 pub const TERM: Duration = Duration::from_millis(300);
@@ -53,6 +53,7 @@ pub fn environment(place: &Place, sandboxed: State) -> Vec<(&str, Option<&str>)>
     env.extend(place.hidden.iter().map(|name| (name.as_str(), None)));
     let temp = place.temp.as_deref().and_then(Path::to_str);
     env.extend(temp.map(|dir| ("TMPDIR", Some(dir))));
+    env.push(("YACH_MODEL", Some(&place.model)));
     if sandboxed != State::Off {
         // With the socket of the user's tmux a command could start others outside.
         env.extend([("TMUX", None), ("TMUX_TMPDIR", temp)]);
@@ -160,6 +161,16 @@ impl Tool for Shell {
         let command = ["sh", "-c", &intent.exact].map(str::to_string);
         execute(command.into(), job.place.sandboxed, seconds, None, job)
     }
+}
+
+/// Run what the user has typed. That needs no question and no sandbox: it is what they could
+/// do in any other terminal.
+pub fn run_for_user(command: &str, job: &Job) -> Result<Output, ToolError> {
+    if command.contains('\0') {
+        return Err(ToolError("The command has a zero byte.".into()));
+    }
+    let command = ["sh", "-c", command].map(str::to_string);
+    execute(command.into(), State::Off, MAX_TIMEOUT, None, job)
 }
 
 /// Run a program until it ends, or is stopped. Without `input` it gets none.

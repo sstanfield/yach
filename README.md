@@ -38,9 +38,12 @@ several models, tools of your own, MCP servers and skills.
 |---|---|
 | Ctrl-J | A new line |
 | Ctrl-O | Fold, copy and select with the keyboard |
+| Ctrl-G | Go on with the prompt in `$VISUAL` or `$EDITOR` |
+| Ctrl-R | Search in the old prompts |
 | Ctrl-C, or Esc twice | Stop the agent |
 | Ctrl-D | Quit |
 | `/btw question` | Ask something on the side while the agent works. Esc closes it. Only with yach's own agent. |
+| `!command` | Run a command yourself, without a question or a sandbox. The agent reads its output with your next prompt. Only with yach's own agent. |
 | `/agents` | Watch a subagent |
 | `/sessions` | Go back to an old session |
 
@@ -60,7 +63,9 @@ It reads and changes files, runs commands, gives searches to subagents and keeps
   `/sandbox` shows and changes it, and you can define your own.
   [docs/SANDBOX.md](docs/SANDBOX.md) says what it does and what it does not.
 - **Skills:** `/skills` lists them, from `.agents/skills` in the project, `~/.agents/skills` and
-  `~/.claude/skills`.
+  `~/.claude/skills`. `/skill NAME` uses one.
+- **Instructions:** `AGENTS.md` of the project and of its directories, and `~/.agents/AGENTS.md` for
+  all projects.
 - **More:** `/project add DIR` to work in a second directory, `/compact`, `/jobs`, `/mcp`, `/shell`.
 
 Other agents have their own rules for all of this.

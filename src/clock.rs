@@ -3,6 +3,8 @@
 use std::fmt::Write as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::sys;
+
 /// The time as 2026-12-23T01:02:03Z.
 pub fn utc(time: SystemTime) -> String {
     let since = time.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
@@ -28,9 +30,28 @@ pub fn utc(time: SystemTime) -> String {
     out
 }
 
+/// The day as the user has it, as 2026-12-23.
+pub fn today() -> String {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    let seconds = since.unwrap_or(Duration::ZERO).as_secs();
+    let offset = sys::utc_offset(seconds.cast_signed());
+    let local = seconds.saturating_add_signed(offset);
+    let mut day = utc(UNIX_EPOCH + Duration::from_secs(local));
+    day.truncate(day.find('T').unwrap_or(day.len()));
+    day
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_day_of_the_user() {
+        let date = std::process::Command::new("date").arg("+%Y-%m-%d").output();
+        let expected = String::from_utf8(date.unwrap().stdout).unwrap();
+        // Unless it is midnight right now.
+        assert!([today(), today()].contains(&expected.trim().to_string()));
+    }
 
     #[test]
     fn dates() {

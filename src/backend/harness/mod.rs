@@ -24,7 +24,7 @@ mod skills;
 mod tools;
 mod turn;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -96,6 +96,8 @@ pub struct Settings {
     pub shell: bool,
     /// Directories with skills, besides those of the project.
     pub skills: Vec<PathBuf>,
+    /// A file with instructions of the user for all projects.
+    pub instructions: Option<PathBuf>,
     /// Commands that are tools too.
     pub tools: Vec<ToolEntry>,
     /// Programs that bring tools.
@@ -134,6 +136,7 @@ impl Settings {
             sandboxes: Vec::new(),
             shell: true,
             skills: Vec::new(),
+            instructions: None,
             tools: Vec::new(),
             servers: Vec::new(),
             find_brought: None,
@@ -162,7 +165,7 @@ struct Common {
     write: Vec<String>,
     sandbox: Arc<Sandbox>,
     shell: bool,
-    skills: Vec<PathBuf>,
+    user: context::User,
     tools: Vec<ToolEntry>,
     server_entries: Vec<mcp::Entry>,
     servers: Arc<Servers>,
@@ -189,6 +192,8 @@ struct Prompt {
     /// Kept from a turn that was cancelled. The model reads them first.
     before: Vec<(SteerId, String)>,
     text: String,
+    /// It is a command of the user, not a prompt for the model.
+    is_run: bool,
     cancel: Cancel,
 }
 
@@ -370,6 +375,7 @@ impl HarnessBackend {
             sandboxes,
             shell,
             skills,
+            instructions,
             tools,
             servers,
             find_brought,
@@ -409,6 +415,7 @@ impl HarnessBackend {
                     list_sessions: keeps_sessions,
                     steer: true,
                     side: true,
+                    run: true,
                 },
             });
             // Until every session has ended and the backend is gone.
@@ -430,7 +437,10 @@ impl HarnessBackend {
                 write,
                 sandbox: Arc::new(Sandbox::new(sandbox, sandboxes)),
                 shell,
-                skills,
+                user: context::User {
+                    skills,
+                    file: instructions,
+                },
                 tools,
                 server_entries: servers,
                 servers: Arc::new(Servers::new()),
@@ -537,13 +547,14 @@ impl HarnessBackend {
                 outputs: common.outputs.clone(),
                 temp: common.temp.clone(),
                 hidden: common.hidden.clone(),
+                model: String::new(),
                 sandbox: Arc::clone(&common.sandbox),
                 sandboxed: chosen.sandbox,
                 seen: Seen::default(),
                 jobs: Jobs::default(),
                 sees: None,
             };
-            let (system, more) = context::instructions(&place, &common.skills);
+            let (system, more) = context::instructions(&place, &common.user, journal.day());
             warnings.extend(more);
             let mut turns = Turns {
                 place,
@@ -552,6 +563,7 @@ impl HarnessBackend {
                 rules: Rules::default(),
                 next_tool: 0,
                 told_to_plan: false,
+                skipped: HashSet::new(),
                 plan: Vec::new(),
                 has_planned: false,
                 until: None,
@@ -617,6 +629,11 @@ impl HarnessBackend {
                         description: "the skills, and where they come from".into(),
                         hint: None,
                     },
+                    AgentCommand {
+                        name: SKILL.into(),
+                        description: "work as this skill says".into(),
+                        hint: Some("NAME [what to do]".into()),
+                    },
                 ],
             });
             warnings
@@ -663,6 +680,7 @@ impl HarnessBackend {
                 rules: basis.rules.clone(),
                 next_tool: 0,
                 told_to_plan: false,
+                skipped: HashSet::new(),
                 plan: Vec::new(),
                 has_planned: false,
                 until: None,
@@ -721,6 +739,7 @@ const SHELL: &str = "shell";
 const MCP: &str = "mcp";
 const JOBS: &str = "jobs";
 const SKILLS: &str = "skills";
+const SKILL: &str = "skill";
 
 /// The other projects and what may be read: from the configuration, and what yach knows.
 fn open_directories(
@@ -746,7 +765,7 @@ fn open_directories(
     others.retain(|dir| dir != cwd);
     let mut readable = open("read", &common.read, true);
     readable.extend(places::readable());
-    let skills = skills::real_places(&common.skills).into_iter();
+    let skills = skills::real_places(&common.user.skills).into_iter();
     readable.extend(skills.filter(|dir| !places::has_home(dir)));
     // The rest of the repository that the project is in.
     readable.extend(places::repository(cwd));
@@ -909,6 +928,7 @@ impl Backend for HarnessBackend {
     fn submit(&mut self, command: Command) -> Result<(), BackendError> {
         let events = self.events.clone().ok_or(BackendError::Closed)?;
         let find = |id: &SessionId| self.sessions.get(id).ok_or(BackendError::Closed);
+        let is_run = matches!(command, Command::Run { .. });
         match command {
             Command::NewSession { cwd } => self.open(None, cwd, events),
             Command::LoadSession { id, cwd } => {
@@ -927,7 +947,14 @@ impl Backend for HarnessBackend {
                     let _ = events.send(AgentEvent::Sessions(list));
                 });
             }
-            Command::Prompt { session, text } => {
+            Command::Prompt {
+                session,
+                text: ref given,
+            }
+            | Command::Run {
+                session,
+                command: ref given,
+            } => {
                 let session = find(&session)?;
                 let mut state = session.lock();
                 if state.is_closed {
@@ -942,7 +969,8 @@ impl Backend for HarnessBackend {
                 let before = std::mem::take(&mut state.steers);
                 state.prompt = Some(Prompt {
                     before,
-                    text,
+                    text: given.clone(),
+                    is_run,
                     cancel,
                 });
                 session.changed.notify_all();
@@ -1067,6 +1095,7 @@ mod tests {
                 state.prompt = Some(Prompt {
                     before: Vec::new(),
                     text: "go".into(),
+                    is_run: false,
                     cancel: Cancel::default(),
                 });
             }

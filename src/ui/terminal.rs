@@ -113,7 +113,15 @@ impl Terminal {
         Ok(())
     }
 
-    fn leave(&mut self) {
+    /// Read no more keys. True when that is so: until then the input thread may wait for
+    /// somebody to take what it has.
+    pub fn stop_reading(&mut self) -> bool {
+        self.stop.store(true, Ordering::Relaxed);
+        self.input.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Give the terminal back. `start` takes it again.
+    pub fn leave(&mut self) {
         // First the input thread: sl-console needs its lock to leave raw mode.
         self.stop.store(true, Ordering::Relaxed);
         if let Some(input) = self.input.take() {

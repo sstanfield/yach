@@ -70,6 +70,7 @@ pub fn features(result: &Value) -> Features {
         steer: steering(result).is_some(),
         // ACP has nothing for it.
         side: false,
+        run: false,
     }
 }
 

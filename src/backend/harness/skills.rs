@@ -13,6 +13,9 @@ const FILE: &str = "SKILL.md";
 /// What is read of a file: only its start has what the list needs.
 const MAX_START: u64 = 16 * 1024;
 
+/// The most of a file that the user asks for.
+const MAX_TEXT: u64 = 64 * 1024;
+
 /// The longest description, as the specification has it.
 const MAX_DESCRIPTION: usize = 1024;
 
@@ -156,16 +159,61 @@ pub fn describe(what: &str, dirs: &[PathBuf], is_known: impl Fn(&str) -> bool) -
         notes.extend(match &found.fate {
             Fate::Listed if is_known(found.line().trim_end()) => None,
             Fate::Listed => Some("new or changed, the model knows it after /new".into()),
-            Fate::ForUser => {
-                Some("not in the list of the model, to use it name its file in a prompt".into())
-            }
+            Fate::ForUser => Some("not in the list of the model, /skill NAME uses it".into()),
             Fate::Again(first) => Some(format!("the same as {}", short(first))),
-            Fate::LeftOut => Some("not used, there are too many for the model".into()),
+            Fate::LeftOut => {
+                Some("not in the list of the model, there are too many. /skill NAME uses it".into())
+            }
             Fate::Bad(why) => Some(format!("not used: {why}")),
         });
         out.push_str(&format!("  {}\n", notes.join("; ")));
     }
     out
+}
+
+/// The file of the skill with this name, in the first directory that has one. The error is for
+/// the user.
+pub fn named(name: &str, dirs: &[PathBuf]) -> Result<PathBuf, String> {
+    let mut all = find(dirs);
+    all.retain(|found| !matches!(found.fate, Fate::Again(_)));
+    let is_good = |found: &&Found| !matches!(found.fate, Fate::Bad(_));
+    let mut named = all.iter().filter(|found| found.name == name);
+    if let Some(found) = named.clone().find(is_good) {
+        return Ok(found.path.clone());
+    }
+    if let Some(Fate::Bad(why)) = named.next().map(|found| &found.fate) {
+        return Err(format!("the skill {name} is not used: {why}"));
+    }
+    let names: Vec<_> = all
+        .iter()
+        .filter(is_good)
+        .map(|f| f.name.as_str())
+        .collect();
+    Err(match names.is_empty() {
+        true => "there are no skills, /skills says where they can be".into(),
+        false => format!("there is no skill {name:?}, only: {}", names.join(", ")),
+    })
+}
+
+/// All of a skill, for who has asked for it.
+pub fn text(path: &Path) -> Result<String, String> {
+    let failed = |err: io::Error| format!("cannot read {}: {err}", path.display());
+    let is_file = fs::metadata(path).map_err(failed)?.is_file();
+    let mut text = Vec::new();
+    if is_file {
+        let file = File::open(path).map_err(failed)?;
+        file.take(MAX_TEXT + 1)
+            .read_to_end(&mut text)
+            .map_err(failed)?;
+    }
+    if !is_file || text.len() as u64 > MAX_TEXT {
+        let most = MAX_TEXT >> 10;
+        return Err(format!(
+            "{} is no file of at most {most} KiB",
+            path.display()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
 /// Where skills really are, since some are there by a link: the directory of each and its
@@ -373,8 +421,7 @@ mod tests {
                 "Mine, in {base}/one:\n\n\
                  - **ay**: A\n  a/SKILL.md\n\
                  - **b**: B\n  b/SKILL.md; new or changed, the model knows it after /new\n\
-                 - **user**: U\n  user/SKILL.md; not in the list of the model, to use it name its \
-                 file in a prompt\n\
+                 - **user**: U\n  user/SKILL.md; not in the list of the model, /skill NAME uses it\n\
                  \nMine, in {base}/two:\n\n\
                  - **again**\n  again/SKILL.md; a link to {base}/one/a/SKILL.md; the same as \
                  {base}/one/a/SKILL.md\n\
@@ -391,7 +438,9 @@ mod tests {
             put(&two, &format!("long{n}"), &text);
         }
         let text = describe("Mine", &dirs, |_| true);
-        assert!(text.contains("not used, there are too many for the model"));
+        assert!(
+            text.contains("not in the list of the model, there are too many. /skill NAME uses it")
+        );
     }
 
     #[test]

@@ -42,6 +42,12 @@ pub enum Command {
         session: SessionId,
         text: String,
     },
+    /// Run a command of the user, as a turn without the model. The model reads it with the
+    /// next prompt. Ends as `Prompt` does.
+    Run {
+        session: SessionId,
+        command: String,
+    },
     /// Give the agent another prompt while it works, to take it in at its next step.
     /// Leads to `Steered`, or to the end of the turn if the agent did not get to it.
     Steer {
@@ -217,6 +223,8 @@ pub struct Features {
     pub steer: bool,
     /// It takes `OpenSide`.
     pub side: bool,
+    /// It takes `Run`.
+    pub run: bool,
 }
 
 /// What an agent does with a prompt that came while it works.

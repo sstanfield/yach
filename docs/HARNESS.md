@@ -1,7 +1,7 @@
 # yach: the built-in harness and its tools
 
 Status, 2026-12-23: steps 0 to 7 of section 7 are built, with several models, helpers at the same
-time, `/btw` and `/skills`. Step 8 is a plan. How to use it is in
+time, `/btw`, `/skills`, `/skill` and `!command`. Step 8 is a plan. How to use it is in
 [CONFIG.md](CONFIG.md) and [TOOLS.md](TOOLS.md). This expands milestones 6 (MCP) and 7 (built-in
 harness) of [DESIGN.md](DESIGN.md), section 9. Requirement ids here start with H.
 
@@ -480,6 +480,11 @@ The sandbox is what protects. The modes only say how often yach asks. They are o
   of it.
 - **Project files that run something** (commands, MCP servers) load only after the user has
   trusted the directory. `AGENTS.md` loads always, as in all of them.
+- **`AGENTS.md` below the project** comes as a note after the results, when `read`, `write` or `edit`
+  has used a file there. Whether the model has it is asked of the context itself, so it is right after
+  a restart, on the side, and when room was made. Git says whether it is ignored, in the sandbox.
+- **`!command` is a command of its own (`Run`)** and not a prompt with a mark, since `--print` can have
+  a text from anywhere. The interface makes one only of what was typed.
 
 **The sandbox is a program that exists already**, put in front of each command. yach brings the
 command for `sandbox-exec` and `bwrap`, and uses it by default. **The network is a matter of the
@@ -530,8 +535,8 @@ of the model.
 
 One file for each session with one JSON object on a line, only ever appended to: `meta`,
 `prompt`, `note` (what yach told the model), `answer` with its calls, `result`, `project`,
-`cleared` and `summary` (4.4), `image` and `unseen` (one that the server did not take), and `helper`,
-the answer of one in the background. An answer is written before its calls run. A line that is cut off by a crash is
+`cleared` and `summary` (4.4), `image` and `unseen` (one that the server did not take), `helper`, the
+answer of one in the background, and `ran`, a command of the user. An answer is written before its calls run. A line that is cut off by a crash is
 ignored, and a call without a result gets one that says that nobody knows whether it ran.
 Loading sends the usual events, so `/sessions` and `--resume` work as they are. Mode 0600, as
 the log.
@@ -563,8 +568,11 @@ needed, and the guide asks for forgiving parsers anyway. Lines `key: value`, wit
 `>` or `|` blocks. A skill that cannot be read is skipped with a warning. Directories: those of
 the project from `cwd` up to the root of the repository, `~/.agents/skills` and
 `~/.claude/skills`. One with `disable-model-invocation: true` is not in the list: it is for the
-user to start, by naming its file in a prompt. A list has at most 16 KiB, one for the project and
+user to start, with `/skill`. A list has at most 16 KiB, one for the project and
 one for the user. Skills of a project need no trust, since they are only text, as `AGENTS.md` is.
+
+`/skill NAME text` is a prompt: the session has it as it was typed, and after it a note with the text
+of the skill. For a skill of a project that is a link the rule of `AGENTS.md` counts.
 
 `/skills` shows all of them, by the directory they come from. It looks at the files again, and
 compares each with what the model was told: so it says which are new, changed or left out, which
@@ -750,11 +758,11 @@ read" cannot be promised, and nothing needs it. Open:
 
 | ID | Requirement | Check |
 |---|---|---|
-| H1 | No change in `ui` or `model` up to step 6. Two were made, for any agent: a question goes when its tool has ended, and an option of the category `sandbox` is in the status line. Step 7 adds the question of `ask`, and the event for the conversation of a helper, and `/btw` a conversation on the side, also for any agent. | `git diff` over the milestones |
+| H1 | No change in `ui` or `model` up to step 6. Two were made, for any agent: a question goes when its tool has ended, and an option of the category `sandbox` is in the status line. Step 7 adds the question of `ask`, and the event for the conversation of a helper, and `/btw` a conversation on the side, also for any agent. Then `Run` for a command of the user. | `git diff` over the milestones |
 | H2 | Every call in the history has exactly one result, whatever happens. | random test: cancel, crash, refusal and bad calls at every step |
 | H3 | Cancel ends the turn within 1 s, and no process of a command is left. Those in the background end with the session, in the same way. | test with a command that ignores `SIGTERM`, for both |
 | H4 | A tool that needs permission does nothing before the answer. Not by a repair, a link, `..`, or a second call in the same step. | tests for each |
-| H5 | With a sandbox set, no command runs outside of it, also when it is missing or fails. Every example in `SANDBOX.md` does what it says. | tests with a prefix that records, one that fails, and one that is missing; the examples, read from the document, on macOS and Linux |
+| H5 | With a sandbox set, no command of the model runs outside of it, also when it is missing or fails. What the user types with `!` does. Every example in `SANDBOX.md` does what it says. | tests with a prefix that records, one that fails, and one that is missing; the examples, read from the document, on macOS and Linux |
 | H6 | `edit` changes nothing but the places it names: line ends, BOM, mode and the last newline stay. | random test against a simple reference |
 | H7 | A file that changed after it was read is not overwritten. | test |
 | H8 | Any bytes from the model or a tool give an error for the model or the user, never a panic or endless memory. | random bytes at the stream, the arguments and the output |
@@ -947,7 +955,8 @@ With the same model at `low`:
 - **Background:** a small web server was started, asked with `curl`, its log read with `job`,
   and stopped, all in 10 s.
 
-The instructions and all tools have 1,492 tokens now, and H12 allows 1,500. **The next built-in tool
+The instructions and all tools have nearly 1,500 tokens now, which is what H12 allows. The lines about
+git made other lines shorter. **The next built-in tool
 needs shorter texts elsewhere, or a decision about the limit.**
 
 - **Helpers at the same time**: two in the background with different settings of this model,

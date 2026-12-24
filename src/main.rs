@@ -181,6 +181,7 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
     settings.skills = [".agents/skills", ".claude/skills"]
         .map(|dir| home.join(dir))
         .into();
+    settings.instructions = Some(home.join(".agents/AGENTS.md"));
     settings.tools = config.tools.iter().map(tool_entry).collect();
     let trusted = trusted(config);
     settings.find_brought = Some(Box::new(move |cwd| brought(cwd, &trusted)));

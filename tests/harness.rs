@@ -3445,3 +3445,316 @@ fn a_permission_during_btw() {
         "{screen}"
     );
 }
+
+/// A skill that the user names: also one that is not in the list, with what to do.
+#[test]
+fn a_skill_by_name() {
+    let project = Project::new();
+    let put = |dir: &str, more: &str, text: &str| {
+        let dir = project.0.join(dir);
+        fs::create_dir_all(&dir).unwrap();
+        let text = format!("---\ndescription: d\n{more}---\n{text}\n");
+        fs::write(dir.join("SKILL.md"), text).unwrap();
+    };
+    put(
+        "project/.agents/skills/release",
+        "disable-model-invocation: true\n",
+        "Tag it.",
+    );
+    put("mine/release", "", "Not this one.");
+    put("mine/other", "", "Mine.");
+    put("elsewhere/bad", "", "A secret.");
+    let theirs = project.cwd().join(".agents/skills");
+    std::os::unix::fs::symlink(project.0.join("elsewhere/bad"), theirs.join("bad")).unwrap();
+    let server = steps(Vec::new());
+    let mut settings = server.settings();
+    settings.skills = vec![project.0.join("mine")];
+    let mut agent = project.agent(settings);
+    let say = |agent: &mut Agent, text: &str| {
+        agent.prompt(text).unwrap();
+        format!("{:?}", agent.turn())
+    };
+    for (text, part) in [
+        ("/skill", "use /skill NAME"),
+        ("/skill nothing", "there is no skill"),
+        ("/skill bad", "is not free to read"),
+    ] {
+        let said = say(&mut agent, text);
+        assert!(
+            said.contains("Nothing was done") && said.contains(part),
+            "{said}"
+        );
+    }
+    assert!(server.bodies().is_empty());
+    say(&mut agent, "/skill release version 2\nand say so");
+    let all = messages(server.bodies().last().unwrap());
+    let text = all.last().unwrap()["content"].as_str().unwrap();
+    assert!(
+        text.starts_with("/skill release version 2\nand say so"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Tag it.") && !text.contains("Not this one"),
+        "{text}"
+    );
+    say(&mut agent, "/skill other");
+    assert!(server.bodies().last().unwrap().contains("Mine."));
+}
+
+/// A command of the user: no question, no sandbox and no request. The model reads it with the
+/// next prompt, and it comes back with the session.
+#[test]
+fn a_command_of_the_user() {
+    let project = Project::new();
+    let server = steps(Vec::new());
+    let settings = || {
+        let mut settings = server.settings();
+        settings.sessions = Some(project.0.join("sessions"));
+        settings.sandbox = Setting::On;
+        settings
+    };
+    let mut agent = project.agent(settings());
+    set_mode(&mut agent, "plan");
+    let run = |agent: &mut Agent, command: &str| {
+        let session = agent.session.clone();
+        let command = command.into();
+        agent.submit(Command::Run { session, command });
+    };
+    run(&mut agent, "echo from-$((40+2)) > ../out; cat ../out");
+    let (events, reason) = agent.turn();
+    assert_eq!((count(&events, is_question), reason), (0, StopReason::Done));
+    assert!(format!("{events:?}").contains("from-42") && server.bodies().is_empty());
+    assert!(project.0.join("out").exists());
+    // It can be stopped.
+    run(&mut agent, "echo begun; sleep 60");
+    agent.wait_for(|event| format!("{event:?}").contains("begun"));
+    let session = agent.session.clone();
+    agent.submit(Command::Cancel { session });
+    let end = agent.wait_for(is_idle);
+    assert!(format!("{:?}", end.last()).contains("Cancelled"));
+    // Something else before the first prompt does not hide the title.
+    fs::create_dir(project.0.join("other")).unwrap();
+    agent.prompt("/project add ../other").unwrap();
+    agent.turn();
+    // Only what the user typed is a command: with --print it could come from anywhere.
+    agent.prompt("!touch ran").unwrap();
+    agent.turn();
+    assert!(!project.cwd().join("ran").exists());
+    let body = server.bodies().last().unwrap().clone();
+    check_history(&body);
+    let first = messages(&body)[1].to_string();
+    assert!(first.contains("the user ran this command") && first.contains("from-42"));
+
+    let id = agent.session.clone();
+    drop(agent);
+    let mut agent = project.agent(settings());
+    let events = load(&mut agent, &id, project.cwd());
+    let shown = shown(&events).join("\n");
+    assert!(
+        shown.contains("User: !echo from") && shown.contains("from-42"),
+        "{shown}"
+    );
+    agent.session = id;
+    agent.prompt("again").unwrap();
+    agent.turn();
+    let all = messages(server.bodies().last().unwrap());
+    assert!(all.starts_with(&messages(&body)), "H11");
+    agent.submit(Command::ListSessions { cwd: None });
+    let events = agent.wait_for(|event| matches!(event, AgentEvent::Sessions(_)));
+    assert!(
+        format!("{:?}", events.last()).contains("!touch ran"),
+        "the prompt is the title"
+    );
+}
+
+/// The instructions of a directory come with the first file in it that the model uses, once.
+#[test]
+fn instructions_below_the_project() {
+    let project = Project::new();
+    let cwd = project.cwd();
+    for dir in ["a/b", "deps/x", "links"] {
+        fs::create_dir_all(cwd.join(dir)).unwrap();
+    }
+    let git = Process::new("git")
+        .args(["init", "-q"])
+        .current_dir(&cwd)
+        .status();
+    assert!(git.unwrap().success());
+    for (file, text) in [
+        ("AGENTS.md", "Rule top."),
+        ("a/AGENTS.md", "Rule a."),
+        ("a/b/CLAUDE.md", "Rule b."),
+        ("deps/x/AGENTS.md", "Rule of others."),
+        (".gitignore", "deps\n"),
+        ("a/b/f", "text\n"),
+        ("a/g", "text\n"),
+        ("deps/x/f", "text\n"),
+        ("links/f", "text\n"),
+        ("../secret", "Rule outside."),
+    ] {
+        fs::write(cwd.join(file), text).unwrap();
+    }
+    std::os::unix::fs::symlink("../../secret", cwd.join("links/AGENTS.md")).unwrap();
+    let server = steps(vec![
+        vec![
+            read("a/b/f"),
+            read("a/g"),
+            read("deps/x/f"),
+            read("links/f"),
+        ],
+        vec![read("a/b/f")],
+        vec![write("a/b/c/new", "x")],
+    ]);
+    let mut agent = project.agent(server.settings());
+    set_mode(&mut agent, "edit");
+    let (events, _) = work(&mut agent, "no");
+    let warned = |event: &AgentEvent| matches!(event, AgentEvent::Warning(text) if text.contains("is a link to"));
+    assert_eq!(count(&events, warned), 1, "{events:?}");
+    let bodies = server.bodies();
+    bodies.iter().for_each(|body| check_history(body));
+    let of = |body: &str, part: &str| body.matches(part).count();
+    assert_eq!(of(&bodies[0], "Rule top."), 1);
+    assert_eq!(of(&bodies[0], "Rule a."), 0);
+    let last = bodies.last().unwrap();
+    for (part, times) in [
+        ("Rule top.", 1),
+        ("Rule a.", 1),
+        ("Rule b.", 1),
+        ("Rule of others.", 0),
+        ("Rule outside.", 0),
+    ] {
+        assert_eq!(of(last, part), times, "{part} {last}");
+    }
+    assert!(
+        last.find("Rule a.") < last.find("Rule b."),
+        "the nearest one is last"
+    );
+}
+
+/// What the model knows of the user, the day and itself. The start of the requests stays the
+/// same, also when a session goes on at another day.
+#[test]
+fn the_user_and_the_day() {
+    let project = Project::new();
+    let file = project.0.join("mine.md");
+    fs::write(&file, "I like tests.").unwrap();
+    fs::write(project.cwd().join("AGENTS.md"), "Be kind.").unwrap();
+    let server = steps(vec![vec![shell("echo model=$YACH_MODEL")]]);
+    let settings = || {
+        let mut settings = server.settings();
+        settings.sessions = Some(project.0.join("sessions"));
+        settings.instructions = Some(file.clone());
+        settings
+    };
+    let mut agent = project.agent(settings());
+    work(&mut agent, "yes");
+    assert!(results(&server)[0].contains("model=model-id"));
+    let body = server.bodies().last().unwrap().clone();
+    let system = messages(&body)[0]["content"].as_str().unwrap().to_string();
+    let at = |part: &str| {
+        system
+            .find(part)
+            .unwrap_or_else(|| panic!("{part}: {system}"))
+    };
+    assert!(at("I like tests.") < at("Be kind."));
+    let today = yach::clock::today();
+    assert!(at(&format!("Today is {today}.")) > 0 && !body.contains("today is"));
+
+    let id = agent.session.clone();
+    drop(agent);
+    let path = project.0.join(format!("sessions/{}.jsonl", id.0));
+    let old = fs::read_to_string(&path).unwrap();
+    let day = format!("\"day\":\"{today}\"");
+    assert_eq!(old.matches(&day).count(), 1);
+    fs::write(&path, old.replace(&day, "\"day\":\"2026-01-02\"")).unwrap();
+    let mut agent = project.agent(settings());
+    load(&mut agent, &id, project.cwd());
+    agent.session = id;
+    for _ in 0..2 {
+        agent.prompt("more").unwrap();
+        agent.turn();
+    }
+    let all = messages(server.bodies().last().unwrap());
+    let system = all[0]["content"].as_str().unwrap();
+    assert!(system.contains("Today is 2026-01-02."), "{system}");
+    let text = json!(all).to_string();
+    assert_eq!(text.matches(&format!("today is {today} now")).count(), 1);
+}
+
+/// `!` and Ctrl-G in the interface.
+#[test]
+fn commands_and_an_editor_in_a_terminal() {
+    skip_without_tmux!();
+    let project = Project::new();
+    let editor = project.0.join("edit");
+    // It says that it is there, waits, and adds a line.
+    let script = "test \"$1\" = -x || exit 9; p=$PPID\n\
+                  until ps -o args= -p $p | grep -q '^[^ ]*yach --agent'; do\n\
+                  p=$(ps -o ppid= -p $p | tr -d ' '); done; stty raw -echo; echo $p > pid; clear; cat \"$2\"; echo in the editor\n\
+                  while ! test -e go; do sleep 0.05; done; rm go; stty sane\n\
+                  test -e fail && exit 3; echo and-more >> \"$2\"\n";
+    fs::write(&editor, script).unwrap();
+    let server = steps(vec![vec![Say::Text("an answer")]]);
+    let command = in_shell(&project, &server);
+    // After the program, before the window waits.
+    let modes = "; echo modes $(stty -a | grep -ow -e '-*icanon' -e '-*echo') ; sleep 60";
+    let command = command.replace("; sleep 60", modes);
+    let command = format!("export EDITOR='sh {} -x'; {command}", editor.display());
+    let t = Tmux::new((70, 20), &command);
+    t.wait_for("idle");
+    t.prompt("!echo out-$((40+2)); echo second");
+    // The user sees all of it at once.
+    let screen = t.wait_for("out-42");
+    assert!(screen.contains("second"), "{screen}");
+    t.wait_for("idle");
+    assert!(server.bodies().is_empty());
+
+    t.typed("my text");
+    t.wait_for("> my text");
+    t.keys(&["C-g"]);
+    let screen = t.wait_for("in the editor");
+    assert!(
+        screen.contains("my text") && !screen.contains("idle"),
+        "{screen}"
+    );
+    fs::write(project.cwd().join("go"), "").unwrap();
+    let screen = t.wait_for("and-more");
+    assert!(
+        screen.contains("> my text") && screen.contains("out-42"),
+        "{screen}"
+    );
+    // It failed: the text is as it was. And the keys still work.
+    fs::write(project.cwd().join("fail"), "").unwrap();
+    fs::write(project.cwd().join("go"), "").unwrap();
+    t.keys(&["C-g"]);
+    let screen = t.wait_for("the prompt is as it was");
+    assert!(screen.contains("and-more"), "{screen}");
+    t.keys(&["Enter"]);
+    t.wait_for("an answer");
+    let all = messages(server.bodies().last().unwrap());
+    let text = all.last().unwrap()["content"].as_str().unwrap();
+    assert!(
+        text.contains("out-42") && text.ends_with("my text\nand-more"),
+        "{text}"
+    );
+
+    // A signal ends yach also while the editor has the terminal.
+    let file = project.cwd().join("pid");
+    fs::remove_file(&file).unwrap();
+    t.keys(&["C-g"]);
+    let start = Instant::now();
+    let pid = loop {
+        // With its last byte, and then the terminal has the modes of the editor.
+        let pid = fs::read_to_string(&file).unwrap_or_default();
+        if pid.ends_with('\n') {
+            break pid;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let killed = Process::new("kill").args(["-TERM", pid.trim()]).status();
+    assert!(killed.unwrap().success());
+    t.wait_for("code 0");
+    // And the terminal is as it was, whatever the editor did with it.
+    t.wait_for("modes icanon echo");
+}

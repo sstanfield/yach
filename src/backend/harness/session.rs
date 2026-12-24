@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::image::Image;
 use super::tools::TICK;
-use crate::clock::utc;
+use crate::clock::{today, utc};
 use crate::model::{SessionId, SessionSummary};
 
 /// A file with a larger one was made by a later yach.
@@ -40,6 +40,12 @@ pub struct Call {
 pub enum Entry {
     /// By the user.
     Prompt(String),
+    /// The user ran a command, without the model. That reads it with the next prompt.
+    Ran {
+        command: String,
+        text: String,
+        failed: bool,
+    },
     /// By yach, the user does not see it.
     Note(String),
     /// The user added a project, or removed it. The model gets a note.
@@ -83,6 +89,11 @@ impl Entry {
         match self {
             Self::Prompt(text) => json!({"type": "prompt", "text": text}),
             Self::Note(text) => json!({"type": "note", "text": text}),
+            Self::Ran {
+                command,
+                text,
+                failed,
+            } => json!({"type": "ran", "command": command, "text": text, "failed": failed}),
             Self::Project { dir, added } => {
                 json!({"type": "project", "text": dir.to_string_lossy(), "added": added})
             }
@@ -127,6 +138,11 @@ impl Entry {
         Some(match value.get("type")?.as_str()? {
             "prompt" => Self::Prompt(text),
             "note" => Self::Note(text),
+            "ran" => Self::Ran {
+                command: of(value, "command")?,
+                text,
+                failed: value.get("failed")?.as_bool()?,
+            },
             "image" => Self::Image(Image {
                 name: text,
                 mime: of(value, "mime")?,
@@ -194,6 +210,8 @@ pub struct Journal {
     dir: Option<PathBuf>,
     id: SessionId,
     cwd: PathBuf,
+    /// When it began. The instructions say so, and have to stay the same.
+    day: String,
     /// Made with the first entry: a session where nothing was said is not worth a file.
     file: Option<File>,
 }
@@ -230,18 +248,29 @@ fn cwd_of(meta: &Value) -> Option<PathBuf> {
     Some(meta.get("cwd")?.as_str()?.into())
 }
 
+/// The day that it began. Older files have only the time, in UTC.
+fn day_of(meta: &Value) -> Option<String> {
+    let day = meta.get("day").or(meta.get("created"))?.as_str()?;
+    Some(day.split('T').next()?.into())
+}
+
 impl Journal {
     pub fn new(dir: Option<PathBuf>, id: SessionId, cwd: PathBuf) -> Self {
         Self {
             dir,
             id,
             cwd,
+            day: today(),
             file: None,
         }
     }
 
     pub fn cwd(&self) -> &Path {
         &self.cwd
+    }
+
+    pub fn day(&self) -> &str {
+        &self.day
     }
 
     /// Add an entry. The error is for the user, and comes once: nothing is written after.
@@ -251,7 +280,7 @@ impl Journal {
         };
         let written = match &mut self.file {
             Some(file) => write_line(file, &entry.to_json()),
-            None => create(dir, &self.id, &self.cwd).and_then(|mut file| {
+            None => create(dir, &self.id, &self.cwd, &self.day).and_then(|mut file| {
                 write_line(&mut file, &entry.to_json())?;
                 self.file = Some(file);
                 Ok(())
@@ -300,6 +329,7 @@ impl Journal {
         }
         let cwd = meta.as_ref().and_then(cwd_of);
         let cwd = cwd.ok_or(format!("{} is damaged", path.display()))?;
+        let day = meta.as_ref().and_then(day_of).unwrap_or_else(today);
         if bytes.last() != Some(&b'\n') {
             // A crash cut the last line. What follows must not become part of it.
             file.write_all(b"\n").map_err(failed)?;
@@ -314,6 +344,7 @@ impl Journal {
                 dir: Some(dir.into()),
                 id: id.clone(),
                 cwd,
+                day,
                 file: Some(file),
             },
         })
@@ -325,7 +356,7 @@ fn write_line(file: &mut File, value: &Value) -> io::Result<()> {
     file.write_all(format!("{value}\n").as_bytes())
 }
 
-fn create(dir: &Path, id: &SessionId, cwd: &Path) -> io::Result<File> {
+fn create(dir: &Path, id: &SessionId, cwd: &Path, day: &str) -> io::Result<File> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let path = path_of(dir, id).ok_or(io::ErrorKind::InvalidInput)?;
     let mut options = OpenOptions::new();
@@ -337,7 +368,8 @@ fn create(dir: &Path, id: &SessionId, cwd: &Path) -> io::Result<File> {
     // Some network file systems have no locks, that is no reason to lose the session.
     let _ = file.try_lock();
     let meta = json!({"type": "meta", "version": VERSION, "id": id.0,
-                      "cwd": cwd.to_string_lossy(), "created": utc(SystemTime::now())});
+                      "cwd": cwd.to_string_lossy(), "day": day,
+                      "created": utc(SystemTime::now())});
     write_line(&mut file, &meta)?;
     Ok(file)
 }
@@ -383,13 +415,22 @@ fn head(path: &Path) -> Option<(PathBuf, Option<String>)> {
     let mut line = Vec::new();
     reader.read_until(b'\n', &mut line).ok()?;
     let cwd = cwd_of(&parse(&line)?)?;
-    let mut line = Vec::new();
-    reader.read_until(b'\n', &mut line).ok()?;
-    let title = match parse(&line).as_ref().and_then(Entry::from_json) {
-        Some(Entry::Prompt(text)) => Some(title(&text)),
-        _ => None,
-    };
-    Some((cwd, title))
+    // Commands of the user can come before the first prompt.
+    let mut ran = None;
+    loop {
+        let mut line = Vec::new();
+        if reader.read_until(b'\n', &mut line).ok()? == 0 {
+            return Some((cwd, ran));
+        }
+        match parse(&line).as_ref().and_then(Entry::from_json) {
+            Some(Entry::Prompt(text)) => return Some((cwd, Some(title(&text)))),
+            Some(Entry::Ran { command, .. }) => {
+                ran.get_or_insert_with(|| title(&format!("!{command}")));
+            }
+            Some(Entry::Answer { .. }) => return Some((cwd, ran)),
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]

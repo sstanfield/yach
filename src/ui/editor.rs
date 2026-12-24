@@ -188,6 +188,11 @@ impl<'a> EditorBox<'a> {
         self.needs_escape
     }
 
+    /// The keys go to a search in the old prompts.
+    pub fn is_searching(&self) -> bool {
+        self.editor.is_searching()
+    }
+
     pub fn text(&self) -> String {
         self.editor.current_buffer().to_string()
     }

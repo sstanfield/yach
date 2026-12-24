@@ -80,10 +80,27 @@ Directories start with `/` or `~/`.
 
 [TOOLS.md](TOOLS.md) has the tools of the model, and what needs a yes in which mode.
 
-**Instructions of a project** need no configuration: the model gets `AGENTS.md`, or `CLAUDE.md` if
-that is not there, of the project and of each directory above it in the same repository. At most
-64 KiB of each. One that is a link has to lead to a file that is free to read, see
-[SANDBOX.md](SANDBOX.md#links).
+### Instructions for the model
+
+They need no configuration. The model gets these files, at most 64 KiB of each:
+
+| File | When |
+|---|---|
+| `~/.agents/AGENTS.md`: yours, for all projects | At the start of a session, before those of the project |
+| `AGENTS.md`, or `CLAUDE.md` if that is not there, of the project and of each directory above it in the same repository | At the start of a session |
+| The same of a directory below the project | When the model reads or changes a file in there with `read`, `write` or `edit`, together with those of the directories between them |
+
+- Each one comes once. When yach makes room in a long conversation, those from below the project are
+  forgotten, and come again with the next file from there.
+- `grep`, `find` and commands do not bring them. If the first thing in a directory is a new file, the
+  model gets them right after that, and is told to change what does not fit.
+- One that git ignores does not count, such as those in `node_modules`: they are about work on that
+  package.
+- One of a project that is a link has to lead to a file that is free to read, see
+  [SANDBOX.md](SANDBOX.md#links).
+
+The model also knows the day. To name yach and the model in a commit message, have a line about it in
+one of these files: commands have the id of the model in `$YACH_MODEL`.
 
 ### The sandbox
 
@@ -147,15 +164,18 @@ description: How to make a release of this project. Use it for a new version.
 
 - **`/skills` lists them**, with the place of each one, and says which of them the model does not
   have and why.
+- **`/skill NAME`, and after that what to do**, makes the model work as this skill says. It is for any
+  skill that is not broken, also for one that is not in the list. If a project and you have one of
+  the same name, it is that of the project. This is also the way to keep a prompt that you need often.
 - A new or changed one counts from the next session on (`/new`), since the list is at the start of
   each request. Those of a project come with `/project add DIR` at once.
-- With `disable-model-invocation: true` it is not in the list of the model. To use it, name its file
-  in a prompt.
+- With `disable-model-invocation: true` it is not in the list of the model. `/skill` uses it.
 - Only directories right in these places count, not deeper ones. A link to a skill somewhere else
   works. For one of a project that leads outside, reading it asks.
 - All of the user's together have at most 16 KiB of names and descriptions, and so do those of a
   project. What is too much is left out, with a warning.
-- Other agents, such as goose, have their own rules for skills. `/skills` is only for `yach`.
+- Other agents, such as goose, have their own rules for skills. `/skills` and
+  `/skill` are only for `yach`.
 
 ### A model
 

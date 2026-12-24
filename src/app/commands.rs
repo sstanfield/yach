@@ -96,6 +96,8 @@ const KEYS: &[(&str, &str)] = &[
     ),
     ("Ctrl-D", "quit"),
     ("Ctrl-J", "a new line"),
+    ("Ctrl-G", "go on with the prompt in $VISUAL or $EDITOR"),
+    ("Ctrl-R", "search in the old prompts"),
     (
         "Up, Down",
         "old prompts; one that still waits is taken back",
@@ -191,8 +193,11 @@ pub fn help(state: &State) -> Vec<(Item, Option<String>)> {
         let what = format!("(agent) {}", command.description);
         (item(&name, &what), Some(format!("/{} ", command.name)))
     });
+    let run = "run it yourself, without a question or sandbox; the agent reads the output with \
+               your next prompt";
+    let run = (state.features.run).then(|| (item("!COMMAND", run), Some("!".to_string())));
     let keys = KEYS.iter().map(|(name, what)| (item(name, what), None));
-    ours.chain(theirs).chain(keys).collect()
+    ours.chain(theirs).chain(run).chain(keys).collect()
 }
 
 #[cfg(test)]
