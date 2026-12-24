@@ -4,6 +4,7 @@
 //! It stops accidents. Commands can read nearly everything, and change only the project,
 //! temporary files, and caches.
 
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -11,6 +12,7 @@ use std::sync::OnceLock;
 
 use super::places;
 use super::tools::Place;
+use super::tools::search::installed;
 use crate::model::{Choice, SessionOption};
 use crate::process::one_start;
 
@@ -18,9 +20,12 @@ use crate::process::one_start;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Word {
     One(String),
-    /// Once for each directory that commands may change.
+    /// Once for each directory of the kind that is named in it, such as `{project}`.
     Each(Vec<String>),
 }
+
+/// A program of the user, with its name.
+pub type Own = (String, Vec<Word>);
 
 /// What the configuration says.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -31,7 +36,8 @@ pub enum Setting {
     On,
     Offline,
     Off,
-    Own(Vec<Word>),
+    /// The one of the user with this name.
+    Own(String),
 }
 
 /// What holds now. The user can change it at any time.
@@ -42,6 +48,8 @@ pub enum State {
     Offline,
     #[default]
     Off,
+    /// The one of the user with this number.
+    Own(usize),
 }
 
 const STATES: [(State, &str, &str); 3] = [
@@ -58,34 +66,61 @@ const STATES: [(State, &str, &str); 3] = [
 #[derive(Debug, Default)]
 pub struct Sandbox {
     setting: Setting,
+    /// Those that the user has defined.
+    own: Vec<Own>,
     /// Whether the program of this system works, and why not.
     works: OnceLock<Result<(), String>>,
 }
 
 impl Sandbox {
-    pub fn new(setting: Setting) -> Self {
+    pub fn new(setting: Setting, own: Vec<Own>) -> Self {
         Self {
             setting,
+            own,
             works: OnceLock::new(),
         }
     }
 
-    /// Tried once, a system can have the program and forbid what it does.
-    fn works(&self) -> Result<(), String> {
-        if matches!(self.setting, Setting::Own(_)) {
-            return Ok(());
+    /// The one of this system is tried once: it can have the program and forbid what it
+    /// does. One of the user can be slow to start or have an effect, so yach only looks
+    /// whether it is there.
+    fn works(&self, state: State) -> Result<(), String> {
+        match state {
+            State::Off => Ok(()),
+            State::On | State::Offline => self.works.get_or_init(builtin::probe).clone(),
+            State::Own(number) => self.program(number).map(|_| ()),
         }
-        self.works.get_or_init(builtin::probe).clone()
+    }
+
+    /// The path of a program of the user, and all of its words.
+    fn program(&self, number: usize) -> Result<(String, &[Word]), String> {
+        let (name, words) = self.own.get(number).ok_or("it is not configured")?;
+        let Some(Word::One(program)) = words.first() else {
+            return Err(format!("{name:?} has no program"));
+        };
+        let program = at_home(program);
+        let path = if program.contains('/') {
+            Some(program.clone()).filter(|path| Path::new(path).exists())
+        } else {
+            installed(&program)
+        };
+        let path = path.ok_or_else(|| format!("{name:?} needs {program}, which is not there"))?;
+        Ok((path, words))
     }
 
     /// What a new session has, and what the user should know about it.
     pub fn start(&self) -> (State, Option<String>) {
-        let state = match self.setting {
+        let state = match &self.setting {
             Setting::Off => return (State::Off, None),
             Setting::Offline => State::Offline,
-            Setting::Unset | Setting::On | Setting::Own(_) => State::On,
+            Setting::Unset | Setting::On => State::On,
+            // Without it nothing runs, that is what `works` says then.
+            Setting::Own(name) => {
+                let at = self.own.iter().position(|(own, _)| own == name);
+                State::Own(at.unwrap_or(usize::MAX))
+            }
         };
-        match self.works() {
+        match self.works(state) {
             Ok(()) => (state, None),
             Err(why) if self.setting == Setting::Unset => {
                 let text = format!(
@@ -106,36 +141,41 @@ impl Sandbox {
 
     /// The state with this value, if this sandbox can have it.
     pub fn state(&self, value: &str) -> Option<State> {
-        self.states()
+        let mut states = self.states().into_iter();
+        states
             .find(|(_, name, _)| *name == value)
             .map(|(state, ..)| state)
     }
 
-    fn states(&self) -> impl Iterator<Item = (State, &'static str, &'static str)> {
-        // The network is a matter of the user's own command.
-        let is_own = matches!(self.setting, Setting::Own(_));
-        let all = STATES.into_iter();
-        all.filter(move |(state, ..)| !(is_own && *state == State::Offline))
-            .map(move |(state, name, what)| match state {
-                State::On if is_own => (state, name, "commands run in the one you configured"),
-                _ => (state, name, what),
-            })
+    fn states(&self) -> Vec<(State, &str, String)> {
+        let ours = STATES.map(|(state, name, what)| (state, name, what.to_string()));
+        let own = self.own.iter().enumerate().map(|(number, (name, words))| {
+            let program = match words.first() {
+                Some(Word::One(program)) => program,
+                _ => "",
+            };
+            let what = format!("commands run in your own one, with {program}");
+            (State::Own(number), name.as_str(), what)
+        });
+        ours.into_iter().chain(own).collect()
     }
 
     /// As a setting of the session.
     pub fn option(&self, now: State) -> SessionOption {
-        let current = STATES.iter().find(|(state, ..)| *state == now);
-        let choice = |(_, name, what): (State, &str, &str)| Choice {
+        let states = self.states();
+        let current = states.iter().find(|(state, ..)| *state == now);
+        let current = current.map_or(String::new(), |(_, name, _)| (*name).into());
+        let choice = |(_, name, what): (State, &str, String)| Choice {
             value: name.into(),
             name: name.into(),
-            description: Some(what.into()),
+            description: Some(what),
         };
         SessionOption {
             id: "sandbox".into(),
             name: "Sandbox".into(),
             category: Some("sandbox".into()),
-            current: current.map_or("", |(_, name, _)| name).into(),
-            choices: self.states().map(choice).collect(),
+            current,
+            choices: states.into_iter().map(choice).collect(),
         }
     }
 
@@ -150,13 +190,18 @@ impl Sandbox {
         if state == State::Off {
             return Ok(command);
         }
-        self.works().map_err(|why| {
+        let broken = |why| {
             format!("Nothing runs without the sandbox, and it does not work: {why}. Tell the user.")
-        })?;
+        };
         let access = Access::of(place);
-        let mut all = match &self.setting {
-            Setting::Own(words) => own(words, &access),
-            _ => builtin::prefix(&access, state == State::Offline),
+        let mut all = if let State::Own(number) = state {
+            let (program, words) = self.program(number).map_err(broken)?;
+            let mut all = own(words, &access, &place.cwd);
+            all.splice(..1, [program]);
+            all
+        } else {
+            self.works(state).map_err(broken)?;
+            builtin::prefix(&access, state == State::Offline)
         };
         all.extend(command);
         Ok(all)
@@ -176,6 +221,11 @@ pub fn hint(state: State, output: &str) -> Option<&'static str> {
     let network = has(&["resolve host", "Network is unreachable", "name resolution"]);
     match state {
         State::Off => None,
+        State::Own(_) if files || network => Some(
+            "commands run in a sandbox that the user has configured. If it forbids what this \
+             needs, tell the user",
+        ),
+        State::Own(_) => None,
         _ if files => Some(
             "commands run in a sandbox: they can change files only in the project, $TMPDIR and \
              caches, and not .git/config and .git/hooks. If this needs more, tell the user",
@@ -254,26 +304,67 @@ fn git_directories(cwd: &Path) -> Vec<PathBuf> {
     [Some(dir), common].into_iter().flatten().collect()
 }
 
-/// A command of the user, with its marks replaced.
-fn own(words: &[Word], access: &Access) -> Vec<String> {
+/// `~/` at the start means the home directory, as in a shell.
+fn at_home(word: &str) -> String {
+    let home = env::home_dir().unwrap_or_default();
+    match word.strip_prefix("~/") {
+        Some(rest) => home.join(rest).to_string_lossy().into(),
+        None => word.into(),
+    }
+}
+
+/// A command of the user, with its marks replaced: `{tmp}`, `{cwd}` and `{home}` anywhere, and
+/// in a list one of those that can stand for several directories, with `{n}` for the number.
+fn own(words: &[Word], access: &Access, cwd: &Path) -> Vec<String> {
     let temp = access.temp.as_deref().unwrap_or(Path::new("/dev/null"));
-    let fill = |word: &str| word.replace("{tmp}", &temp.to_string_lossy());
+    let home = env::home_dir().unwrap_or_default();
+    let marks = [("{tmp}", temp), ("{cwd}", cwd), ("{home}", &home)];
+    let kinds = [
+        ("{project}", &access.work),
+        ("{cache}", &access.caches),
+        ("{protected}", &access.fixed),
+    ];
     let mut all = Vec::new();
     for word in words {
         match word {
-            Word::One(word) => all.push(fill(word)),
+            Word::One(word) => all.push(replace(&at_home(word), &marks)),
             Word::Each(words) => {
-                for (number, dir) in (1..).zip(&access.work) {
-                    let fill = |word: &String| {
-                        let word = fill(word).replace("{n}", &number.to_string());
-                        word.replace("{project}", &dir.to_string_lossy())
-                    };
-                    all.extend(words.iter().map(fill));
+                let is_in = |mark: &str| words.iter().any(|word| word.contains(mark));
+                let Some((mark, dirs)) = kinds.iter().find(|(mark, _)| is_in(mark)) else {
+                    continue;
+                };
+                for (number, dir) in (1..).zip(*dirs) {
+                    let number = PathBuf::from(number.to_string());
+                    let mut marks = marks.to_vec();
+                    marks.extend([("{n}", number.as_path()), (mark, dir)]);
+                    all.extend(words.iter().map(|word| replace(&at_home(word), &marks)));
                 }
             }
         }
     }
     all
+}
+
+/// Replace marks in one go: a path can look like a mark itself.
+fn replace(word: &str, marks: &[(&str, &Path)]) -> String {
+    let mut out = String::new();
+    let mut rest = word;
+    while let Some(at) = rest.find('{') {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let mark = marks.iter().find(|(mark, _)| from.starts_with(mark));
+        rest = match mark {
+            Some((mark, path)) => {
+                out.push_str(&path.to_string_lossy());
+                &from[mark.len()..]
+            }
+            None => {
+                out.push('{');
+                &from[1..]
+            }
+        };
+    }
+    out + rest
 }
 
 /// Run a program that should do nothing.
@@ -406,28 +497,62 @@ mod tests {
 
     #[test]
     fn a_command_of_the_user() {
-        let p = Project::new();
+        let mut p = Project::new();
+        // A path that looks like a mark stays what it is.
+        p.place.others = vec![p.base.join("{n}{tmp}")];
         let one = |word: &str| Word::One(word.into());
-        let each = Word::Each(vec!["-w".into(), "{n}={project}".into()]);
-        let own = vec![one("box"), each, one("--tmp={tmp}"), one("--")];
-        let sandbox = Sandbox::new(Setting::Own(own));
-        assert_eq!(sandbox.start(), (State::On, None));
-        let command = sandbox
-            .command(State::On, words(&["sh", "-c", "a 'b'"]), &p.place)
-            .unwrap();
-        let work = format!("1={}", p.place.cwd.display());
-        let temp = format!("--tmp={}", p.base.join("temp").display());
-        assert_eq!(
-            command,
-            ["box", "-w", &work, &temp, "--", "sh", "-c", "a 'b'"]
-        );
-        let command = sandbox
-            .command(State::Off, words(&["a", "b"]), &p.place)
-            .unwrap();
-        assert_eq!(command, ["a", "b"]);
-        // The network is its own business.
-        assert_eq!(sandbox.state("offline"), None);
-        assert_eq!(sandbox.option(State::On).choices.len(), 2);
+        let each = |words: &[&str]| Word::Each(words.iter().map(|w| w.to_string()).collect());
+        let own = vec![
+            one("sh"),
+            each(&["-w", "{n}={project}"]),
+            one("--tmp={tmp}"),
+            one("{cwd}:{{.x}}"),
+            one("~/a"),
+            one("{home}/b"),
+            one("--"),
+        ];
+        let all = vec![
+            ("other".into(), vec![one("no-such-box")]),
+            ("box".into(), own),
+        ];
+        let sandbox = Sandbox::new(Setting::Own("box".into()), all);
+        assert_eq!(sandbox.start(), (State::Own(1), None));
+        let command = |state| sandbox.command(state, words(&["a", "b c"]), &p.place);
+        let (cwd, base) = (p.place.cwd.display(), p.base.display());
+        let home = env::home_dir().unwrap();
+        let expected = [
+            installed("sh").unwrap(),
+            "-w".into(),
+            format!("1={cwd}"),
+            "-w".into(),
+            format!("2={base}/{{n}}{{tmp}}"),
+            format!("--tmp={base}/temp"),
+            format!("{cwd}:{{{{.x}}}}"),
+            format!("{}/a", home.display()),
+            format!("{}/b", home.display()),
+            "--".into(),
+            "a".into(),
+            "b c".into(),
+        ];
+        assert_eq!(command(State::Own(1)).unwrap(), expected);
+        assert_eq!(command(State::Off).unwrap(), ["a", "b c"]);
+        // Nothing runs without the right one.
+        for wrong in [State::Own(0), State::Own(2)] {
+            assert!(command(wrong).unwrap_err().contains("Nothing runs without"));
+        }
+        // They are beside ours.
+        assert_eq!(sandbox.state("offline"), Some(State::Offline));
+        assert_eq!(sandbox.state("other"), Some(State::Own(0)));
+        assert_eq!(sandbox.state("nothing"), None);
+        let option = sandbox.option(State::Own(1));
+        assert_eq!((option.choices.len(), option.current.as_str()), (5, "box"));
+        for (name, why) in [("other", "no-such-box"), ("gone", "it is not configured")] {
+            let sandbox = Sandbox::new(Setting::Own(name.into()), sandbox.own.clone());
+            let (state, warning) = sandbox.start();
+            let warning = warning.unwrap();
+            assert!(warning.contains("commands cannot run") && warning.contains(why));
+            assert_ne!(state, State::Off);
+        }
     }
 
     #[test]
@@ -435,6 +560,7 @@ mod tests {
         let p = Project::new();
         let broken = |setting| Sandbox {
             setting,
+            own: Vec::new(),
             works: OnceLock::from(Err("no".to_string())),
         };
         // Nobody asked for one: a warning. Who did gets nothing without it.
@@ -450,7 +576,8 @@ mod tests {
         assert_eq!(broken(Setting::Off).start(), (State::Off, None));
     }
 
-    /// H5: every example in docs/SANDBOX.md does what it says. This is the one built in.
+    /// H5: what docs/SANDBOX.md says about the one built in. `the_examples_of_sandboxes` in
+    /// tests/harness.rs has those of the user.
     #[test]
     fn what_the_builtin_one_does() {
         if let Err(why) = builtin::probe() {
@@ -460,7 +587,7 @@ mod tests {
             return;
         }
         let mut p = Project::new();
-        p.place.sandbox = Sandbox::new(Setting::On).into();
+        p.place.sandbox = Sandbox::new(Setting::On, Vec::new()).into();
         p.place.sandboxed = State::On;
         let other = p.base.join("other");
         fs::create_dir(&other).unwrap();

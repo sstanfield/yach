@@ -57,7 +57,8 @@ and yach does not change it.
 | `model` | The one to start with: a name in `models`, or `NAME/MODEL` for any model of that server | The first name in the alphabet |
 | `mode` | `plan`, `ask`, `edit` or `auto`, what may happen without a question | `ask` |
 | `effort` | How much the model thinks, one of its `efforts` | `default` |
-| `sandbox` | `on`, `offline` (no network), `off`, or a list with a program | `on` if the system has one, else `off` with a warning |
+| `sandbox` | `on`, `offline` (no network), `off`, or a name in `sandboxes`, see below | `on` if the system has one, else `off` with a warning |
+| `sandboxes` | Names, each with a program of your own that is put in front of commands, see below | None |
 | `shell` | `on` or `off`, whether the model can run any command. `/shell` changes it for a session. | `on` |
 | `read` | A list of directories that may be read without a question | Only what [SANDBOX.md](SANDBOX.md) lists |
 | `write` | A list of directories that count as projects, besides the one yach starts in | None |
@@ -67,15 +68,56 @@ and yach does not change it.
 | `trusted` | A list of directories. Projects in them may bring tools and MCP servers of their own. | None |
 | `auto` | `steps` and `minutes`, limits of a turn in the mode `auto` | No limits |
 
-What a session starts with can be changed in it: `/model`, `/mode`, `/effort`, `/sandbox` and
-`/project add DIR`. `/jobs` shows the commands that run in the background, and `/jobs stop NUMBER`
-stops one. A session that goes on with `--resume` keeps its model, the rest is as in
+What a session starts with can be changed in it: `/model`, `/mode`, `/effort`, `/sandbox`, `/shell`
+and `/project add DIR`. `/skills` and `/mcp` show what the model has, `/jobs` the commands that run
+in the background, and `/jobs stop NUMBER` stops one. `/help` lists all commands. A session that goes on with `--resume` keeps its model, the rest is as in
 the file.
 
 With `mode: auto`, `yach --print` runs commands without a question too.
 
-Directories start with `/` or `~/`. `sandbox` with a program of your own is in
-[SANDBOX.md](SANDBOX.md).
+Directories start with `/` or `~/`.
+
+### The sandbox
+
+**By default the commands of the model run in a sandbox**, in every mode, without anything in the
+configuration. yach puts a program of the system in front of each command: `sandbox-exec` on macOS,
+which is always there, and `bwrap` on Linux, from the package `bubblewrap`. If there is none, or the
+system does not allow it, yach warns at the start and commands run without one.
+
+| | `on` | `offline` | `off` |
+|---|---|---|---|
+| Change files in the project, `$TMPDIR`, and caches such as `~/.cache` and `~/.cargo/registry` | yes | yes | yes |
+| Change `.git/hooks` and `.git/config` of the project | no | no | yes |
+| Change all other files, also `/tmp` | no | no | yes |
+| Use the network | yes | no | yes |
+| **Read all of your files, keys and passwords too** | yes | yes | yes |
+
+- `/sandbox` shows and changes it for a session, from the next command on. The status line shows it.
+- `sandbox: offline` in the configuration is what every session starts with.
+- With `on`, `offline` or a name here, no command runs if the sandbox does not work. Without the key
+  they run, with the warning. `off` says that this is fine, for example in a container.
+- More directories to change: `write` in the configuration, or `/project add DIR`.
+- It is for accidents, and does not hold a program that wants to get out. For that use a virtual
+  machine or a container for all of yach.
+- `read`, `write` and `edit` do not run in it. yach checks their paths itself, and asks.
+
+**Your own.** Any program that runs the command after it can be a sandbox. Each has a name, for
+`sandbox` and for `/sandbox NAME`:
+
+```yaml
+sandbox: tight
+sandboxes:
+  tight: [bwrap, --ro-bind, /, /, --dev, /dev, --proc, /proc, --unshare-net,
+          --bind, "{tmp}", "{tmp}", [--bind, "{project}", "{project}"], --]
+  script: [~/bin/my-sandbox, "{cwd}"]
+```
+
+`{project}`, `{cache}` and `{protected}` go into a list inside of the list, which is there once for
+each directory. `{cwd}`, `{tmp}` and `{home}` can be anywhere. [SANDBOX.md](SANDBOX.md), section 5,
+has all rules, and examples for Linux and macOS that hide `~/.ssh`.
+
+A program is in `PATH`, or a path from `/` or `~/`. If it is not there, no command runs.
+Only your own file can have sandboxes, a project cannot bring one.
 
 ### Skills
 

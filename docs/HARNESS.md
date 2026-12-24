@@ -1,6 +1,7 @@
 # yach: plan for the built-in harness and its tools
 
-Status: steps 0 to 7 of section 7 are built, the rest is a plan. It expands milestones 6 (MCP) and 7 (built-in
+Status, 2026-12-24: steps 0 to 7 of section 7 are built, with several models, helpers at the same
+time, `/btw` and `/skills`. Step 8 is a plan. How to use it is in [CONFIG.md](CONFIG.md). This expands milestones 6 (MCP) and 7 (built-in
 harness) of [DESIGN.md](DESIGN.md), section 9. Requirement ids here start with H.
 
 Facts about other programs come from reading their source on 2026-12-22 and 23, at the
@@ -84,8 +85,8 @@ file tools are 80 to 730 lines each.
 | Edit | Exact text that must be there once. `\r\n`, BOM, typographic quotes and spaces at line ends are forgiven, in that order. | Same |
 | Failed edit | goose adds a similar place from the file, and the lines of the matches when there are several | Same: the next try costs less |
 | Two edits of one file | pi, opencode: a queue or lock for each file | Run them one after another |
-| Several calls at once | pi: at the same time, unless one of them says it must be alone | Later. In order at first. |
-| Long commands | opencode: 2 min, then background. crush: 60 s, then background. pi: no limit. | 2 min, then stopped, at first |
+| Several calls at once | pi: at the same time, unless one of them says it must be alone | In order. Only helpers run at the same time. |
+| Long commands | opencode: 2 min, then background. crush: 60 s, then background. pi: no limit. | 2 min, then stopped. `background` is there for longer ones. |
 | Bad arguments | opencode repairs them with the schema: `"20"` for 20, a list as a string, null for a missing field. crush repairs broken JSON and names of tools. | Both, see 4.3 |
 | Call written as text | crush finds an answer that is only a call in text, and asks again | Same: local models do this |
 | Loops | crush stops when more than 5 of the last 10 steps are the same call with the same result | Same |
@@ -473,8 +474,8 @@ command for `sandbox-exec` and `bwrap`, and uses it by default. **The network is
 sandbox** too. What it allows, the setting and its limits are in [SANDBOX.md](SANDBOX.md), section
 5. Commands from the configuration and MCP servers get it too, unless their entry says no.
 
-Candidates, from their own pages on 2026-12-23. yach has the first two built in, the others can
-be configured and were not tried:
+Candidates, from their own pages on 2026-12-23. yach has the first two built in. The others can
+be configured, in `sandboxes`, and were not tried:
 
 | | System | How | For us |
 |---|---|---|---|
@@ -656,6 +657,8 @@ backend/
     session.rs    the file of a session
     skills.rs     the list of skills, and /skills
     permission.rs modes, rules, what "always" covers
+    places.rs     which directories are projects, free to read, or caches
+    sandbox.rs    what is put in front of commands, ours or the user's
     repair.rs     bad calls
     prompt.md     the instructions
     model/
@@ -663,7 +666,7 @@ backend/
       chat.rs     OpenAI chat completions
     tools/
       mod.rs      Tool, registry, limits
-      read.rs write.rs edit.rs shell.rs plan.rs
+      read.rs write.rs edit.rs shell.rs plan.rs, and files.rs for what they share
       background.rs jobs, and the tool job
       ask.rs agent.rs  only what the model sees: turn.rs and agent.rs do it
       search.rs     grep and find, and glob.rs for the patterns of names
@@ -734,7 +737,7 @@ read" cannot be promised, and nothing needs it. Open:
 | H2 | Every call in the history has exactly one result, whatever happens. | random test: cancel, crash, refusal and bad calls at every step |
 | H3 | Cancel ends the turn within 1 s, and no process of a command is left. Those in the background end with the session, in the same way. | test with a command that ignores `SIGTERM`, for both |
 | H4 | A tool that needs permission does nothing before the answer. Not by a repair, a link, `..`, or a second call in the same step. | tests for each |
-| H5 | With a sandbox set, no command runs outside of it, also when it is missing or fails. Every example in `SANDBOX.md` does what it says. | test with a prefix that records, one that fails, and one that is missing; the script on macOS and Linux |
+| H5 | With a sandbox set, no command runs outside of it, also when it is missing or fails. Every example in `SANDBOX.md` does what it says. | tests with a prefix that records, one that fails, and one that is missing; the examples, read from the document, on macOS and Linux |
 | H6 | `edit` changes nothing but the places it names: line ends, BOM, mode and the last newline stay. | random test against a simple reference |
 | H7 | A file that changed after it was read is not overwritten. | test |
 | H8 | Any bytes from the model or a tool give an error for the model or the user, never a panic or endless memory. | random bytes at the stream, the arguments and the output |
@@ -755,7 +758,7 @@ read" cannot be promised, and nothing needs it. Open:
 | 1 | HTTPS for hosted models | **Decided: `rustls` with `graviola`,** as the feature `tls`, on by default. Without it, yach runs `curl` for `https` addresses. |
 | 2 | Local server | **Decided: the same client** over plain TCP |
 | 3 | Search in layer 2 | **Decided: run `rg`**, else `git grep` |
-| 4 | Sandbox | **Decided: programs that exist,** as a prefix that the user sets, with examples that were tried. No setuid program and no sandbox of our own. The network is part of it. |
+| 4 | Sandbox | **Decided: programs that exist,** as a prefix. Ours is on by default, and the user can define others by name, with examples that a test runs. No setuid program and no sandbox of our own. The network is part of it. |
 | 5 | Default mode | **Decided: `ask` at first.** The aim is to work on without questions, inside a sandbox, and no lists of commands. The modes are in 4.5 and the rules for `auto` in 4.6. |
 | 6 | Order | **Decided: steps 0 to 4 before MCP** |
 
@@ -774,7 +777,7 @@ which gives the answer as it came, with headers and chunks. The same code reads 
 
 Counts are for `rustls` 0.23.49 with `webpki-roots` on macOS, 2026-12-23, and include `libc`,
 which yach has. Root certificates are part of the program, so a server with a private
-certificate will need a field in the configuration, which is not there yet.
+certificate needs a field in the configuration, which is not there yet.
 
 ## 9. What was tried
 

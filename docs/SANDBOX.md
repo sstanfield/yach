@@ -1,7 +1,17 @@
 # yach: what its own agent may touch
 
 Status: built, except `/project switch` and `back` in section 3. What the owner decided is
-marked.
+marked. This is about yach's own agent. Others, such as goose, have their own rules.
+
+**In short, without any configuration:**
+
+- The model can **read** the project and some known places. For everything else `read` asks.
+- It asks before it **changes** a file. In the modes `edit` and `auto` it does not ask in the project.
+- **Commands** ask too, except in `auto`. They run in a sandbox, if the system has one: they can
+  change only the project, temporary files and caches. They **can read all of your files** and use
+  the network.
+- `/sandbox offline` takes the network away, `/sandbox off` the sandbox. [Your own
+  programs](#another-program) can be the sandbox too.
 
 There are two different things here:
 
@@ -106,7 +116,7 @@ it as `TMPDIR`, the built-in tools understand `$TMPDIR/name`, and nothing in it 
 
 - `.git` stays refused for changes.
 - `.agents` asks before a change, in every mode. What is in there tells later sessions what to
-  do, and later starts programs (`.agents/yach.json`). Free to read.
+  do, and can start programs (`.agents/yach.yaml`). Free to read.
 - `AGENTS.md` is a file like others: to change it is normal work.
 
 ### Starting in the home directory
@@ -239,7 +249,10 @@ configuration gets no command without it.
 
 - `/sandbox` shows and changes it, for this session and from the next command on. The status line
   has it too, and a click there does the same.
-- `sandbox: on`, `offline` or `off` in the configuration is what a session starts with.
+- `sandbox: on`, `offline`, `off` or the name of your own in the configuration is what a session
+  starts with.
+- On Linux it needs the package `bubblewrap`. Ubuntu since 24.04 may also forbid what it does, see
+  its AppArmor setting `kernel.apparmor_restrict_unprivileged_userns`. The warning has the reason.
 - **Caches** are what tools have downloaded or built: `registry` and `git` in `$CARGO_HOME`,
   `$XDG_CACHE_HOME` (`~/.cache`), `$GOMODCACHE` (`~/go/pkg`), `~/.npm` and `~/Library/Caches`. Not
   `~/.cargo/bin`: what is in there runs later. So `cargo install` fails.
@@ -259,7 +272,8 @@ Known limits:
 
 - Only the repository of a project itself has its hooks and `config` protected. Submodules, and
   repositories that commands make or that are further down, do not.
-- **Reading secrets.** To hide `~/.ssh` would break `git push`. Open: a list of places to hide.
+- **Reading secrets.** To hide `~/.ssh` would break `git push` over ssh, so it is not hidden. The
+  examples below do that.
 - **Unix sockets are a way out.** With the socket of docker a command can start programs outside.
 - **`/tmp` cannot be changed.** An empty one for each command was tried on Linux: what a command
   leaves in there is gone without a word for the next one. An error is better.
@@ -271,24 +285,101 @@ Known limits:
 
 ### Another program
 
-A list is a command that is put in front instead. A list inside of the list is repeated for each
-directory that the work is in. In it `{project}` is the directory and `{n}` its number, from 1.
-`{tmp}` is the directory for temporary files.
+You can use your own programs instead: another sandbox, a container, a script. Give each a name in
+`sandboxes`. `/sandbox NAME` takes it for a session, and `sandbox: NAME` says what a session
+starts with. `on`, `offline` and `off` are always there too.
+
+The value is a list with a program and its arguments. yach puts it in front of every command, and
+`sh -c COMMAND` follows. So a program has to run what comes after its own arguments, in the
+directory where it was started, with the same environment, and give back its exit code.
+
+| In the list | Stands for |
+|---|---|
+| `{cwd}` | The directory of the session |
+| `{tmp}` | The directory for temporary files, `$TMPDIR` |
+| `{home}`, or `~/` at the start of a word | Your home directory |
+| `[..., "{project}", ...]` | A list inside of the list is there once for each directory. `{project}`: all projects, and git repositories that they are in |
+| `[..., "{cache}", ...]` | The caches from above. Not all of them have to exist. |
+| `[..., "{protected}", ...]` | `hooks`, `config` and `config.worktree` of these git repositories. Not all of them have to exist. |
+| `{n}` | In such a list: the number of the directory, from 1 |
+
+The quotes are needed: `{` means something in YAML.
+
+**Example for Linux.** The same as `on`, but commands cannot see `~/.ssh`:
 
 ```yaml
-sandbox: [bwrap, --ro-bind, /, /, --dev, /dev, --proc, /proc,
-          --bind, "{tmp}", "{tmp}", [--bind, "{project}", "{project}"], --]
+# Linux
+sandbox: strict
+sandboxes:
+  strict: [bwrap, --ro-bind, /, /, --dev, /dev, --proc, /proc, --unshare-pid, --die-with-parent,
+           --tmpfs, ~/.ssh,
+           --bind, "{tmp}", "{tmp}",
+           [--bind, "{project}", "{project}"],
+           [--bind-try, "{cache}", "{cache}"],
+           [--ro-bind-try, "{protected}", "{protected}"],
+           --]
 ```
 
-`sh -c COMMAND` follows. yach knows nothing about the program, so there is no `offline` then. If
-it does not start, the command fails.
+For one without the network as well, add another name with `--unshare-net` before the `--`.
+
+**Example for macOS.** The same, with the rules in a file `~/.config/yach/strict.sb`:
+
+```scheme
+(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write* (subpath "/dev") (subpath (param "TMP")))
+; A rule for each PROJECT1, PROJECT2 and so on that there is. The last rule that fits counts.
+(define (each name rule)
+  (let next ((n 1))
+    (let ((dir (param (string-append name (number->string n)))))
+      (if dir (begin (rule dir) (next (+ n 1)))))))
+(each "PROJECT" (lambda (dir) (allow file-write* (subpath dir))))
+(each "CACHE" (lambda (dir) (allow file-write* (subpath dir))))
+(each "PROTECTED" (lambda (dir) (deny file-write* (subpath dir))))
+(deny file-read* file-write* (subpath (string-append (param "HOME") "/.ssh")))
+; Without the network: (deny network*)
+```
+
+```yaml
+# macOS
+sandbox: strict
+sandboxes:
+  strict: [/usr/bin/sandbox-exec, -D, "HOME={home}", -D, "TMP={tmp}",
+           [-D, "PROJECT{n}={project}"], [-D, "CACHE{n}={cache}"],
+           [-D, "PROTECTED{n}={protected}"],
+           -f, ~/.config/yach/strict.sb]
+```
+
+**A container** (this one was not tried). It has only what the image has, and the environment has
+to be passed on. `--init` lets yach stop a command:
+
+```yaml
+sandboxes:
+  docker: [docker, run, --rm, -i, --init, --user, "1000:1000", -e, TMPDIR, -w, "{cwd}",
+           -v, "{tmp}:{tmp}", [-v, "{project}:{project}"], rust:latest]
+```
+
+**What yach does not do for your own program:**
+
+- It cannot tell what the program allows. `/sandbox` says only which one runs. Whether the network
+  is there and `.git/config` is protected is up to you.
+- It does not try the program when it starts, only whether it is there. If it is not, yach says so
+  and no command runs. If it fails later, the command fails.
+- `grep`, `find`, your `tools` and MCP servers start with it too. In a container the image needs
+  `rg`, `git` or `grep` at the same path as your machine. For a tool or a server there is
+  `sandbox: false`.
+- `read`, `write` and `edit` do not go through it. They are part of yach, and section 1 holds.
+
+A list directly at `sandbox:` works as well. That one is called `own`.
 
 ### How it was checked
 
 A test in `sandbox.rs` runs commands in the real one, on macOS and on Linux, and in CI on both:
 writing inside and outside of the project, through a link, to a hook, to `.git/config` and to `/tmp`, reading
 outside, git, the network with and without, exit codes, and that nothing stays behind after a
-limit. By hand on 2026-12-23, macOS 15: a local model ran `cargo test` of yach in it, with all
+limit. The two examples for your own program are taken from this document and run by
+`the_examples_of_sandboxes` in `tests/harness.rs`, each on its system. By hand on 2026-12-23, macOS 15: a local model ran `cargo test` of yach in it, with all
 tests and without a question, and could not write to the home directory.
 
 ### A shell of our own, with limits
@@ -301,7 +392,7 @@ cannot be the sandbox:**
   they do nearly all of the work.
 - To limit which programs start would be a list of names, which was decided against. And
   `python -c` or a build script does everything else anyway.
-- Only the kernel can limit a program and what it starts. That is what both examples use, and it
+- Only the kernel can limit a program and what it starts. That is what both programs use, and it
   does not matter which shell runs in it.
 
 What it could be good for, later and apart from this: it **reads** a command as a shell does.

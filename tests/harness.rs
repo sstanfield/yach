@@ -726,7 +726,8 @@ fn commands_run_in_the_sandbox() {
         let server = steps(steps_);
         let mut settings = server.settings();
         let words = program.iter().map(|word| Word::One((*word).into()));
-        settings.sandbox = Setting::Own(words.collect());
+        settings.sandbox = Setting::Own("box".into());
+        settings.sandboxes = vec![("box".into(), words.collect())];
         (project.agent(settings), server)
     };
     let end = || vec![Say::Text("end")];
@@ -747,9 +748,9 @@ fn commands_run_in_the_sandbox() {
     let options = |event: &AgentEvent| matches!(event, AgentEvent::Options { .. });
     assert!(format!("{:?}", agent.wait_for(options).last()).contains("current: \"off\""));
     work(&mut agent, "yes");
-    set(&mut agent, "on").unwrap();
-    // What it cannot do is not offered, and refused.
-    assert_eq!(set(&mut agent, "offline"), Err(BackendError::UnknownOption));
+    set(&mut agent, "box").unwrap();
+    // What is not there is refused.
+    assert_eq!(set(&mut agent, "bax"), Err(BackendError::UnknownOption));
     work(&mut agent, "yes");
     assert_eq!(results(&server), ["in 1\n", "in none\n", "in 1\n"]);
 
@@ -757,7 +758,7 @@ fn commands_run_in_the_sandbox() {
     let calls = || vec![vec![shell("touch ran")]];
     let (mut agent, server) = agent_with(&["/no/such/box"], calls());
     work(&mut agent, "yes");
-    assert!(results(&server)[0].starts_with("Cannot run a command"));
+    assert!(results(&server)[0].contains("\"box\" needs /no/such/box, which is not there"));
     let (mut agent, server) = agent_with(&["false"], calls());
     work(&mut agent, "yes");
     assert!(results(&server)[0].contains("exit code 1"));
@@ -871,7 +872,8 @@ fn searches_without_a_question() {
     let words = ["sh", "-c", &program, "box"].map(|word| Word::One(word.into()));
     let mut settings = server.settings();
     settings.read = vec![library.into()];
-    settings.sandbox = Setting::Own(words.into());
+    settings.sandbox = Setting::Own("box".into());
+    settings.sandboxes = vec![("box".into(), words.into())];
     let mut agent = project.agent(settings);
     agent.prompt("go").unwrap();
     let events = agent.wait_for(is_question);
@@ -1563,6 +1565,105 @@ fn a_configuration_in_yaml() {
         code == Some(1) && err.contains("two configuration files"),
         "{err}"
     );
+}
+
+/// The whole program with sandboxes of the user, one of them chosen.
+#[test]
+fn sandboxes_in_the_configuration() {
+    let project = Project::new();
+    let server = steps(vec![vec![shell("echo \"in ${BOX:-none}\"")], vec![]]);
+    let config = project.0.join("config/yach");
+    fs::create_dir_all(&config).unwrap();
+    let run = |sandbox: &str| {
+        let yaml = format!(
+            "agent: yach\nmode: auto\nmodels: {{m: {{url: {:?}, model: x}}}}\nsandbox: \
+             {sandbox}\nsandboxes:\n  one: [env, BOX=1]\n  two: [env, \"BOX={{cwd}}\"]\n  gone: \
+             [/no/such/box]\n",
+            server.url()
+        );
+        fs::write(config.join("config.yaml"), yaml).unwrap();
+        let mut yach = Process::new(env!("CARGO_BIN_EXE_yach"));
+        yach.args(["-p", "go"]);
+        yach.env("XDG_CONFIG_HOME", project.0.join("config"));
+        yach.env("XDG_STATE_HOME", project.0.join("state"));
+        let out = yach.current_dir(project.cwd()).output().unwrap();
+        String::from_utf8(out.stderr).unwrap()
+    };
+    run("two");
+    let cwd = project.cwd().canonicalize().unwrap();
+    assert_eq!(results(&server), [format!("in {}\n", cwd.display())]);
+    let err = run("gone");
+    assert!(err.contains("commands cannot run, the sandbox does not work: \"gone\" needs"));
+    let err = run("three");
+    assert!(err.contains("config.yaml, line 4: ") && err.contains("there is no \"three\""));
+}
+
+/// H5: the examples in docs/SANDBOX.md, copied as they are into a home directory.
+#[test]
+fn the_examples_of_sandboxes() {
+    let is_mac = cfg!(target_os = "macos");
+    let probe: &[&str] = if is_mac {
+        &["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)"]
+    } else {
+        &["bwrap", "--ro-bind", "/", "/"]
+    };
+    let probe = Process::new(probe[0])
+        .args(&probe[1..])
+        .arg("true")
+        .output();
+    if !probe.is_ok_and(|out| out.status.success()) {
+        // One sandbox does not start in another, and yach is written with yach.
+        assert!(std::env::var_os("CI").is_none(), "there is no sandbox");
+        eprintln!("skipped, there is no sandbox here");
+        return;
+    }
+    let docs = include_str!("../docs/SANDBOX.md");
+    let piece = |start: &str| {
+        let (_, rest) = docs.split_once(start).unwrap();
+        rest.split("```").next().unwrap()
+    };
+    let project = Project::new();
+    let home = project.0.canonicalize().unwrap().join("home");
+    let config = home.join(".config/yach");
+    for dir in [&config, &home.join(".ssh"), &home.join("added")] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(home.join(".ssh/key"), "hidden").unwrap();
+    fs::write(config.join("strict.sb"), piece("```scheme\n")).unwrap();
+    let example = if is_mac { "# macOS\n" } else { "# Linux\n" };
+    let example = piece(&format!("```yaml\n{example}"));
+    let good = "git init -q && echo a > f && echo b > ~/added/f && echo c > $TMPDIR/f && cat f \
+                ~/added/f $TMPDIR/f";
+    let commands = [
+        good,
+        "cat ~/.ssh/key",
+        "echo a > ~/f",
+        "echo a >> .git/config",
+        "exit 7",
+    ];
+    let server = steps(vec![commands.map(shell).into(), vec![]]);
+    let yaml = format!(
+        "agent: yach\nmode: auto\nwrite: [~/added]\nmodels: {{m: {{url: {:?}, model: \
+         x}}}}\n{example}",
+        server.url()
+    );
+    fs::write(config.join("config.yaml"), yaml).unwrap();
+    let mut yach = Process::new(env!("CARGO_BIN_EXE_yach"));
+    yach.args(["-p", "go"]).env("HOME", &home);
+    yach.env("XDG_STATE_HOME", project.0.join("state"));
+    yach.env_remove("XDG_CONFIG_HOME");
+    let out = yach.current_dir(project.cwd()).output().unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(!err.contains("sandbox does not work"), "{err}");
+    let got = results(&server);
+    assert_eq!(got[0], "a\nb\nc\n", "{got:?}");
+    for (command, text) in commands.iter().zip(&got).skip(1) {
+        let is_refused = text.contains("exit code") && !text.contains("hidden");
+        assert!(is_refused, "{command}: {text}");
+    }
+    assert!(got[4].contains("exit code 7"), "{got:?}");
+    assert!(!home.join("f").exists());
+    assert_eq!(fs::read(home.join(".ssh/key")).unwrap(), b"hidden");
 }
 
 fn list_of(server: &ModelServer, ids: &[&str]) {
@@ -2338,7 +2439,8 @@ fn commands_in_the_background() {
     let mut settings = server.settings();
     settings.sessions = Some(sessions.clone());
     let words = ["env", "MARK=in the box"].map(|word| Word::One(word.into()));
-    settings.sandbox = Setting::Own(words.into());
+    settings.sandbox = Setting::Own("box".into());
+    settings.sandboxes = vec![("box".into(), words.into())];
     let mut agent = project.agent(settings);
     // H4: a question as for any command. Nothing for the tool that looks after them.
     agent.prompt("go").unwrap();

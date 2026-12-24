@@ -90,6 +90,8 @@ pub struct Settings {
     pub write: Vec<String>,
     /// What limits commands. Off if nobody says something else.
     pub sandbox: sandbox::Setting,
+    /// Programs of the user that can be the sandbox.
+    pub sandboxes: Vec<sandbox::Own>,
     /// Whether a session starts with the tool `shell`.
     pub shell: bool,
     /// Directories with skills, besides those of the project.
@@ -129,6 +131,7 @@ impl Settings {
             read: Vec::new(),
             write: Vec::new(),
             sandbox: sandbox::Setting::Off,
+            sandboxes: Vec::new(),
             shell: true,
             skills: Vec::new(),
             tools: Vec::new(),
@@ -364,6 +367,7 @@ impl HarnessBackend {
             read,
             write,
             sandbox,
+            sandboxes,
             shell,
             skills,
             tools,
@@ -424,7 +428,7 @@ impl HarnessBackend {
                 hidden,
                 read,
                 write,
-                sandbox: Arc::new(Sandbox::new(sandbox)),
+                sandbox: Arc::new(Sandbox::new(sandbox, sandboxes)),
                 shell,
                 skills,
                 tools,

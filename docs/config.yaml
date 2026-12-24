@@ -52,8 +52,16 @@ helpers:
     model: cloud
     description: Questions about how the code works
 
-# Commands run in a sandbox: on, offline (no network), off, or a program.
+# Commands run in a sandbox: on, offline (no network), off, or a name of "sandboxes".
+# Without this it is on if the system has one.
 sandbox: on
+
+# Your own ones, for "sandbox" and /sandbox NAME: programs that run the command after them.
+# docs/SANDBOX.md has the marks, and examples for macOS too.
+sandboxes:
+  tight: [bwrap, --ro-bind, /, /, --dev, /dev, --proc, /proc, --unshare-net,
+          --bind, "{tmp}", "{tmp}", [--bind, "{project}", "{project}"], --]
+  script: [~/bin/my-sandbox, "{cwd}"]
 
 # Whether the model can run commands at all. /shell changes it for a session.
 shell: on

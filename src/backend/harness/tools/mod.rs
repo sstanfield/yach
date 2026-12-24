@@ -11,7 +11,7 @@ mod glob;
 pub mod mcp;
 pub mod plan;
 mod read;
-mod search;
+pub mod search;
 pub mod shell;
 mod write;
 

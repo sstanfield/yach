@@ -45,7 +45,9 @@ server with an OpenAI chat API:
       model: NAME               # without it, /model shows what the server has
       key: KEY                  # or key_env: VARIABLE, if it needs one
 
-Its commands run in a sandbox of the system if there is one. All keys, with
+Its commands run in a sandbox of the system if there is one: they can read your
+files, but change only the project, temporary files and caches. /sandbox changes
+that, and \"sandboxes\" in the file can have programs of your own. All keys, with
 examples: https://github.com/sstanfield/yach/blob/main/docs/CONFIG.md
 
 Files: the history of prompts and a log are in $XDG_STATE_HOME/yach, by default

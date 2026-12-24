@@ -347,8 +347,8 @@ mod tests {
 
         let words = ["sh", "-c", "echo box; exec \"$@\"", "box"];
         let own = words.map(|word| Word::One(word.into()));
-        p.place.sandbox = Sandbox::new(Setting::Own(own.into())).into();
-        p.place.sandboxed = State::On;
+        p.place.sandbox = Sandbox::new(Setting::Unset, vec![("box".into(), own.into())]).into();
+        p.place.sandboxed = State::Own(0);
         assert_eq!(run(&entry, json!({"a": 1}), &p.place), "box\n1\n");
         entry.in_sandbox = false;
         assert_eq!(run(&entry, json!({"a": 1}), &p.place), "1\n");

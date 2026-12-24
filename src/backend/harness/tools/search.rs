@@ -89,7 +89,7 @@ impl Program {
 }
 
 /// The path of a program. Not one from a directory such as `.`: the project could bring it.
-fn installed(name: &str) -> Option<String> {
+pub fn installed(name: &str) -> Option<String> {
     let path = std::env::var_os("PATH")?;
     let mut files = std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())

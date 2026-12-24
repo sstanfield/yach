@@ -415,7 +415,8 @@ fn in_the_sandbox() {
     let program = format!("echo \"$2\" >> {}; exec \"$@\"", started.display());
     let words = ["sh", "-c", &program, "box"].map(|word| Word::One(word.into()));
     let mut settings = server.settings();
-    settings.sandbox = Setting::Own(words.into());
+    settings.sandbox = Setting::Own("box".into());
+    settings.sandboxes = vec![("box".into(), words.into())];
     let mut theirs = project.entry("new");
     theirs.name = "theirs".into();
     theirs.is_from_project = true;

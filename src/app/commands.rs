@@ -44,7 +44,7 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("/mode [NAME]", "change how the agent asks for permission"),
     (
-        "/sandbox [on|offline|off]",
+        "/sandbox [on|offline|off|NAME]",
         "show or change what limits the commands of the agent",
     ),
     ("/model [NAME]", "change the model"),

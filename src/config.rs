@@ -72,7 +72,7 @@ pub struct Helper {
     pub description: String,
 }
 
-/// A part of a command: a word, or some that are there once for each project.
+/// A part of a command: a word, or some that are there once for each directory of a kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Word {
     One(String),
@@ -85,8 +85,8 @@ pub enum Sandbox {
     On,
     Offline,
     Off,
-    /// A program that is put in front of each command.
-    Own(Vec<Word>),
+    /// The one with this name in `sandboxes`.
+    Own(String),
 }
 
 /// A command that is a tool of the agent that is built in.
@@ -160,6 +160,8 @@ pub struct Config {
     pub effort: Option<String>,
     /// `None` if the file says nothing about it.
     pub sandbox: Option<Sandbox>,
+    /// Programs of the user that are put in front of each command.
+    pub sandboxes: BTreeMap<String, Vec<Word>>,
     /// Whether its model can run any command.
     pub shell: bool,
     pub tools: BTreeMap<String, Tool>,
@@ -191,6 +193,7 @@ impl Default for Config {
             mode: None,
             effort: None,
             sandbox: None,
+            sandboxes: BTreeMap::new(),
             shell: true,
             tools: BTreeMap::new(),
             servers: BTreeMap::new(),
@@ -300,9 +303,31 @@ impl Config {
                     }
                 }
                 "sandbox" => {
-                    let sandbox = parse_sandbox(value);
-                    let what = "on, offline, off or a list with a program and its arguments";
-                    config.sandbox = Some(sandbox.ok_or_else(|| wrong(what))?);
+                    config.sandbox = Some(match (value.bool(), value.text()) {
+                        (Some(true), _) => Sandbox::On,
+                        (Some(false), _) => Sandbox::Off,
+                        (_, Some("offline")) => Sandbox::Offline,
+                        (_, Some(name)) if !name.is_empty() => Sandbox::Own(name.into()),
+                        _ if value.list().is_some() => {
+                            let program = parse_program(key, value)?;
+                            config.sandboxes.insert(UNNAMED.into(), program);
+                            Sandbox::Own(UNNAMED.into())
+                        }
+                        _ => {
+                            let what = "on, offline, off, a name of \"sandboxes\", or a list with \
+                                        a program and its arguments";
+                            return Err(wrong(what));
+                        }
+                    });
+                }
+                "sandboxes" => {
+                    let all = value.map();
+                    let what = "names of sandboxes and their programs";
+                    for (name, program) in all.ok_or_else(|| wrong(what))? {
+                        check_name(name)?;
+                        let program = parse_program(name, program)?;
+                        config.sandboxes.insert(name.name.clone(), program);
+                    }
                 }
                 "tools" => config.tools = parse_tools(key, value)?,
                 "mcpServers" => config.servers = parse_servers(key, value)?,
@@ -357,6 +382,15 @@ impl Config {
                 return Err(error(line_of("helpers"), text));
             }
         }
+        if let Some(Sandbox::Own(name)) = &config.sandbox
+            && !config.sandboxes.contains_key(name)
+        {
+            let text = format!(
+                "\"sandbox\" must be on, offline, off or a name of \"sandboxes\", there is no \
+                 {name:?}"
+            );
+            return Err(error(line_of("sandbox"), text));
+        }
         match &config.model {
             Some(name) if config.server_of(name).is_none() => {
                 let text = format!("there is no model {name:?} in \"models\"");
@@ -392,7 +426,7 @@ impl Config {
 /// All keys of the file, and those of a model.
 const HELPER_KEYS: [&str; 2] = ["description", "model"];
 
-const KEYS: [&str; 17] = [
+const KEYS: [&str; 18] = [
     "agent",
     "agents",
     "auto",
@@ -405,6 +439,7 @@ const KEYS: [&str; 17] = [
     "models",
     "read",
     "sandbox",
+    "sandboxes",
     "shell",
     "thinking",
     "tools",
@@ -782,21 +817,64 @@ pub fn effort(name: &str) -> (String, Map<String, Value>) {
     )
 }
 
-fn parse_sandbox(value: &Node) -> Option<Sandbox> {
-    match value.bool() {
-        Some(true) => return Some(Sandbox::On),
-        Some(false) => return Some(Sandbox::Off),
-        None if value.text() == Some("offline") => return Some(Sandbox::Offline),
-        None => {}
+/// The name of a sandbox that is written where a name could be.
+const UNNAMED: &str = "own";
+
+/// A name that can be typed after `/sandbox`, and is none of ours.
+fn check_name(key: &Key) -> Result<(), ConfigError> {
+    let name = &key.name;
+    if ["on", "off", "offline", "true", "false", UNNAMED].contains(&name.as_str()) {
+        let text = format!("a sandbox cannot be called {name:?}, that means something else");
+        return Err(error(key.line, text));
     }
+    let is_fine = |c: char| c.is_alphanumeric() || "-_.".contains(c);
+    if name.is_empty() || !name.chars().all(is_fine) {
+        let text = format!("the name of a sandbox has letters, numbers, - _ and ., not {name:?}");
+        return Err(error(key.line, text));
+    }
+    Ok(())
+}
+
+/// A program that is put in front of commands. A mark in the wrong place would be a word for
+/// the program, and the sandbox another one than the user thinks.
+fn parse_program(key: &Key, value: &Node) -> Result<Vec<Word>, ConfigError> {
     let word = |word: &Node| match &word.kind {
         Kind::List(_) => words_of(word).map(Word::Each),
         Kind::Text(word) => Some(Word::One(word.clone())),
         _ => word.text().map(|word| Word::One(word.into())),
     };
-    let words: Vec<Word> = value.list()?.iter().map(word).collect::<Option<_>>()?;
-    let is_program = matches!(words.first(), Some(Word::One(name)) if !name.is_empty());
-    is_program.then_some(Sandbox::Own(words))
+    let words = value.list().map(|words| words.iter().map(word).collect());
+    let words: Option<Vec<Word>> = words.flatten();
+    let what = "a list with a program and its arguments";
+    let words = words.ok_or_else(|| wrong(key, what))?;
+    match words.first() {
+        Some(Word::One(name)) if name.contains('/') && !name.starts_with(['/', '~']) => {
+            let text = format!("{name:?} must be a name, or a path from / or ~/");
+            return Err(error(value.line, text));
+        }
+        Some(Word::One(name)) if !name.is_empty() => {}
+        _ => return Err(wrong(key, what)),
+    }
+    const LISTED: [&str; 3] = ["{project}", "{cache}", "{protected}"];
+    for word in &words {
+        let wrong = match word {
+            Word::One(word) => LISTED.iter().any(|mark| word.contains(mark)),
+            Word::Each(words) => {
+                let is_in = |mark: &&&str| words.iter().any(|word| word.contains(**mark));
+                LISTED.iter().filter(is_in).count() != 1
+            }
+        };
+        if wrong {
+            let text = format!(
+                "{:?}: {} belong into a list inside of the list, one kind in each: \
+                 [--bind, \"{{project}}\", \"{{project}}\"]",
+                key.name,
+                LISTED.join(", ")
+            );
+            return Err(error(value.line, text));
+        }
+    }
+    Ok(words)
 }
 
 fn words_of(value: &Node) -> Option<Vec<String>> {
@@ -1238,11 +1316,26 @@ write: [/a]
         assert_eq!(sandbox("true"), Ok(Some(Sandbox::On)));
         assert_eq!(sandbox("\"offline\""), Ok(Some(Sandbox::Offline)));
         assert_eq!(sandbox("false"), Ok(Some(Sandbox::Off)));
-        let own = Sandbox::Own(vec![
+        let own = [
             Word::One("box".into()),
             Word::Each(vec!["-w".into(), "{project}".into()]),
-        ]);
-        assert_eq!(sandbox(r#"["box", ["-w", "{project}"]]"#), Ok(Some(own)));
+        ];
+        // With a name before or after it, or without one.
+        for (text, name) in [
+            ("sandbox: [box, [-w, \"{project}\"]]", "own"),
+            (
+                "sandbox: a-1\nsandboxes: {a-1: [box, [-w, \"{project}\"]], b: [c]}",
+                "a-1",
+            ),
+            (
+                "sandboxes: {b: [c], a: [box, [-w, \"{project}\"]]}\nsandbox: a",
+                "a",
+            ),
+        ] {
+            let config = Config::parse(text).unwrap();
+            assert_eq!(config.sandbox, Some(Sandbox::Own(name.into())), "{text}");
+            assert_eq!(config.sandboxes[name], own, "{text}");
+        }
         for wrong in [
             "1",
             "\"yes\"",
@@ -1251,8 +1344,26 @@ write: [/a]
             "[[\"a\"]]",
             "[\"a\", null]",
             "[\"a\", [{}]]",
+            "[\"./a\"]",
+            "[\"a/b\"]",
+            // Not where they mean something.
+            "[\"a\", \"{project}\"]",
+            "[\"a\", [\"b\"]]",
+            "[\"a\", [\"{project}\", \"{cache}\"]]",
         ] {
             assert!(sandbox(wrong).is_err(), "{wrong}");
+        }
+        for (text, line, part) in [
+            ("mode: ask\nsandbox: box", 2, "there is no \"box\""),
+            ("sandboxes:\n  off: [a]", 2, "cannot be called \"off\""),
+            ("sandboxes:\n  own: [a]", 2, "cannot be called \"own\""),
+            ("sandboxes:\n  \"a b\": [a]", 2, "the name of a sandbox"),
+            ("sandboxes:\n  a: b", 2, "\"a\" must be a list"),
+            ("sandboxes: [a]", 1, "\"sandboxes\" must be names"),
+        ] {
+            let error = Config::parse(text).expect_err(text);
+            assert_eq!(error.line, line, "{text}: {error}");
+            assert!(error.message.contains(part), "{text}: {error}");
         }
     }
 

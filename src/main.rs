@@ -166,14 +166,15 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
         Some(Sandbox::On) => sandbox::Setting::On,
         Some(Sandbox::Offline) => sandbox::Setting::Offline,
         Some(Sandbox::Off) => sandbox::Setting::Off,
-        Some(Sandbox::Own(words)) => {
-            let word = |word: &Word| match word {
-                Word::One(word) => sandbox::Word::One(word.clone()),
-                Word::Each(words) => sandbox::Word::Each(words.clone()),
-            };
-            sandbox::Setting::Own(words.iter().map(word).collect())
-        }
+        Some(Sandbox::Own(name)) => sandbox::Setting::Own(name.clone()),
     };
+    let word = |word: &Word| match word {
+        Word::One(word) => sandbox::Word::One(word.clone()),
+        Word::Each(words) => sandbox::Word::Each(words.clone()),
+    };
+    let own = config.sandboxes.iter();
+    let own = own.map(|(name, words)| (name.clone(), words.iter().map(word).collect()));
+    settings.sandboxes = own.collect();
     settings.shell = config.shell;
     // Other agents use the second one.
     let home = std::env::home_dir().unwrap_or_default();
