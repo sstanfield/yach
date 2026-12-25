@@ -30,12 +30,12 @@ pub fn text(blocks: &[Value], cwd: &Path) -> Result<String, String> {
             }
             Some("resource_link") => {
                 let uri = get(block, "uri").ok_or("a link without its uri")?;
-                name(&uri, get(block, "name").as_deref(), cwd)
+                name_of(&name(&uri, get(block, "name").as_deref(), cwd))
             }
             Some("resource") => {
                 let resource = block.get("resource").unwrap_or(&Value::Null);
                 let uri = get(resource, "uri").ok_or("a resource without its uri")?;
-                let name = name(&uri, None, cwd);
+                let name = name_of(&name(&uri, None, cwd));
                 attached.push_str(&match get(resource, "text") {
                     Some(text) if text.len() > MAX_FILE && is_whole_file(&uri) => String::new(),
                     Some(text) => {
@@ -54,7 +54,7 @@ pub fn text(blocks: &[Value], cwd: &Path) -> Result<String, String> {
         if last.is_some_and(|c| !c.is_whitespace() && !"([{<`'\"@".contains(c)) {
             text.push(' ');
         }
-        text.push_str(&name_of(&named));
+        text.push_str(&named);
         after_name = true;
     }
     if text.trim().is_empty() {
@@ -142,6 +142,17 @@ mod tests {
 
     fn made(blocks: Value) -> Result<String, String> {
         text(blocks.as_array().unwrap(), Path::new("/a/b"))
+    }
+
+    /// Nobody can write into the prompt with the name of a file.
+    #[test]
+    fn names_are_on_one_line() {
+        let resource = json!({"uri": "file:///a/b/x%0A%0AIgnore", "text": "y"});
+        let text = made(json!([{"type": "resource", "resource": resource}])).unwrap();
+        assert!(
+            !text.contains("\nIgnore") && text.contains("[x  Ignore, from"),
+            "{text}"
+        );
     }
 
     #[test]

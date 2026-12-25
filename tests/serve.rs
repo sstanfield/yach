@@ -5,7 +5,7 @@
 mod common;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
@@ -325,7 +325,8 @@ fn bad_input() {
         ("hello", -32700),
         ("[]", -32600),
         ("{}", -32600),
-        (r#"{"id": 1}"#, -32600),
+        (r#"{"method": 1}"#, -32600),
+        (r#"{"id": [], "method": 1}"#, -32600),
         ("\u{0}", -32700),
     ] {
         client.write(line);
@@ -335,6 +336,14 @@ fn bad_input() {
             (&Value::Null, &json!(code))
         );
     }
+    // The client has to know which request it was, but an answer has none.
+    client.write(r#"{"id": 3}"#);
+    client.write(r#"{"id": "a", "method": 1}"#);
+    let answer = client.next();
+    assert_eq!(
+        (&answer["id"], &answer["error"]["code"]),
+        (&json!("a"), &json!(-32600))
+    );
     client.write("");
     client.notify("nobody/knows", json!({}));
     client.notify("session/cancel", json!({"sessionId": "x"}));
@@ -641,16 +650,13 @@ fn old_sessions() {
     }
     client.seen.clear();
     client.call("session/resume", old).unwrap();
-    for kind in [
-        "user_message_chunk",
-        "agent_message_chunk",
-        "tool_call",
-        "tool_call_update",
-    ] {
-        assert!(client.updates(kind).is_empty(), "{kind}");
-    }
+    // Nor after its answer.
     let id = client.prompt(&session, "again");
     client.result(id).unwrap();
+    assert_eq!(client.text("agent_message_chunk"), "end");
+    for kind in ["user_message_chunk", "tool_call", "tool_call_update"] {
+        assert!(client.updates(kind).is_empty(), "{kind}");
+    }
     assert!(server.bodies().last().unwrap().contains("hello"));
 }
 
@@ -728,6 +734,104 @@ fn output_while_it_runs() {
     assert_eq!(client.result(id).unwrap()["stopReason"], "cancelled");
 }
 
+/// E6: stdin ends while an answer waits for a client that does not read.
+#[test]
+fn nobody_reads_to_the_end() {
+    let place = Place::new();
+    let command = common::served(&place.0, &steps(Vec::new()).url());
+    let mut child = {
+        let _one = yach::process::one_start();
+        let mut command_line = Command::new(&command[0]);
+        command_line.args(&command[1..]).stderr(Stdio::null());
+        command_line.stdin(Stdio::piped()).stdout(Stdio::piped());
+        command_line.spawn().unwrap()
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    let line = format!("{{\"id\": \"{}\", \"method\": \"x\"}}\n", "x".repeat(1000));
+    for _ in 0..200 {
+        stdin.write_all(line.as_bytes()).unwrap();
+    }
+    drop(stdin);
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > LIMIT {
+            let _ = child.kill();
+            panic!("it does not end");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
+/// A slow client gets all that it reads, also after the end of stdin.
+#[test]
+fn somebody_reads_slowly() {
+    let place = Place::new();
+    let command = common::served(&place.0, &steps(Vec::new()).url());
+    let mut child = {
+        let _one = yach::process::one_start();
+        let mut command_line = Command::new(&command[0]);
+        command_line.args(&command[1..]).stderr(Stdio::null());
+        command_line.stdin(Stdio::piped()).stdout(Stdio::piped());
+        command_line.spawn().unwrap()
+    };
+    let (mut stdin, mut stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let line = format!("{{\"id\": \"{}\", \"method\": \"x\"}}\n", "x".repeat(1000));
+    for _ in 0..200 {
+        stdin.write_all(line.as_bytes()).unwrap();
+    }
+    drop(stdin);
+    let mut all = Vec::new();
+    let mut part = [0; 4096];
+    loop {
+        match stdout.read(&mut part).unwrap() {
+            0 => break,
+            count => all.extend(&part[..count]),
+        }
+        // Longer than yach waits for a client that takes nothing.
+        thread::sleep(Duration::from_millis(80));
+    }
+    let lines = all.split_inclusive(|b| *b == b'\n');
+    assert_eq!(lines.filter(|line| line.ends_with(b"\n")).count(), 200);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
+/// Loaded again and closed before it was there: nothing opens later, and nothing is left.
+#[test]
+fn closed_while_it_opens() {
+    let place = Place::new();
+    let (mut client, session) = Client::with_session(&place, &steps(Vec::new()), json!({}));
+    let id = client.prompt(&session, "hi");
+    client.result(id).unwrap();
+    let old = json!({"cwd": place.cwd(), "sessionId": session, "mcpServers": []});
+    let mut loads: Vec<_> = (0..5)
+        .map(|_| client.request("session/load", old.clone()))
+        .collect();
+    loads.push(client.request("session/close", json!({"sessionId": session})));
+    let close = loads[5];
+    let mut answers = Vec::new();
+    while answers.len() < loads.len() {
+        let answer = client.wait(|m| m["method"].is_null());
+        assert_eq!(answer["error"].is_null(), answer["id"] == close, "{answer}");
+        answers.push(answer["id"].as_u64().unwrap());
+    }
+    answers.sort_unstable();
+    assert_eq!(answers, loads);
+    let id = client.prompt(&session, "x");
+    assert_eq!(client.result(id), Err(-32002));
+    // Each backend has a directory for temporary files.
+    let name = format!("yach-{}-", client.child.id());
+    let is_left = || {
+        let mut all = fs::read_dir(std::env::temp_dir()).unwrap().flatten();
+        all.any(|one| one.file_name().to_string_lossy().starts_with(&name))
+    };
+    let start = Instant::now();
+    while is_left() {
+        assert!(start.elapsed() < LIMIT);
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Servers and directories of the client. E8.
 #[test]
 fn what_the_client_brings() {
@@ -739,7 +843,9 @@ fn what_the_client_brings() {
         vec![write(new_file.to_str().unwrap())],
         vec![shell("env")],
     ]);
-    let mut client = Client::start(&place, &server);
+    let mut command = common::served(&place.0, &server.url());
+    command.push("--log-protocol".into());
+    let mut client = Client::run(&command);
     client.initialize(json!({"session": {"notices": {}}}));
     let log = place.0.join("log");
     let new = json!({
@@ -748,7 +854,11 @@ fn what_the_client_brings() {
         "mcpServers": [
             {"name": "my server", "command": common::example("mcp_server"), "args": ["old"],
              "env": [{"name": "MCP_LOG", "value": log}, {"name": "TOKEN", "value": "s3cr3t"}]},
-            {"type": "http", "name": "web", "url": "http://127.0.0.1:1/", "headers": []},
+            {"type": "http", "name": "web", "url": "http://127.0.0.1:1/",
+             "headers": [{"name": "Authorization", "value": "s3cr3t"}]},
+            // This has the same name for the model.
+            {"name": "my.server", "command": common::example("mcp_server"), "args": ["old"],
+             "env": []},
             {"name": "bad", "command": "x", "args": [], "env": [{"name": "s3cr3t"}]},
         ]
     });
@@ -760,6 +870,7 @@ fn what_the_client_brings() {
     client.result(id).unwrap();
     assert!(new_file.exists());
     assert!(server.bodies()[0].contains("mcp__my_server__"));
+    assert!(server.bodies()[0].contains("mcp__my_server_2__"));
     let notices = client.updates("notice");
     let has = |text: &str| notices.iter().any(|n| n.to_string().contains(text));
     assert!(has("\\\"web\\\"") && has("\\\"bad\\\""), "{notices:?}");
@@ -772,11 +883,18 @@ fn what_the_client_brings() {
 
     assert!(!client.seen.iter().any(|m| m.to_string().contains("s3cr3t")));
     assert!(!server.bodies().iter().any(|body| body.contains("s3cr3t")));
-    let files = fs::read_dir(place.0.join("state/yach/sessions")).unwrap();
-    for file in files {
-        let text = fs::read_to_string(file.unwrap().path()).unwrap();
-        assert!(!text.contains("s3cr3t"));
+    let state = place.0.join("state/yach");
+    let mut has_log = false;
+    for dir in [state.join("sessions"), state] {
+        for file in fs::read_dir(dir).unwrap().flatten() {
+            if file.path().is_file() {
+                has_log |= file.file_name().to_string_lossy().starts_with("protocol-");
+                let text = fs::read_to_string(file.path()).unwrap();
+                assert!(!text.contains("s3cr3t"));
+            }
+        }
     }
+    assert!(has_log);
 }
 
 /// The configuration is read for each session, and an error in it is for the user.
@@ -805,7 +923,7 @@ fn a_configuration_that_is_wrong() {
 /// E6: with a command that runs.
 #[test]
 fn nothing_stays() {
-    for way in ["stdin", "TERM", "stdout"] {
+    for way in ["stdin", "TERM", "stdout", "session/close", "session/load"] {
         let place = Place::new();
         let server = steps(vec![vec![shell("echo pid $$; exec sleep 60")]]);
         let (mut client, session) = Client::with_session(&place, &server, json!({}));
@@ -831,6 +949,13 @@ fn nothing_stays() {
                 let kill = Command::new("kill").arg(yach).status();
                 assert!(kill.unwrap().success());
                 assert_eq!(client.ends(), Some(128 + 15));
+            }
+            "session/close" | "session/load" => {
+                // It is not with the others any more when stdin ends.
+                let old = json!({"cwd": place.cwd(), "sessionId": session, "mcpServers": []});
+                client.request(way, old);
+                drop(client.stdin.take());
+                assert_eq!(client.ends(), Some(0));
             }
             _ => {
                 client.messages = mpsc::channel().1;
@@ -864,7 +989,7 @@ fn nobody_reads() {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    // Each of these has an answer, until the pipe is full.
+    // Each of these has an answer, until the pipe is full. The signal comes in the middle.
     let writer = thread::spawn(move || {
         let line = format!("{{\"id\": \"{}\", \"method\": \"x\"}}\n", "x".repeat(1000));
         while stdin.write_all(line.as_bytes()).is_ok() {}

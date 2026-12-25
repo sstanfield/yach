@@ -48,7 +48,8 @@ What works:
 - More than one thread at once, each with its own directory.
 - The MCP servers of Zed that are programs. They run in the sandbox, as those in yach's own
   configuration do. If one does not work there, put a server with the same name into yach's
-  configuration, with `sandbox: false`: yours is used then.
+  configuration, with `sandbox: false`: yours is used then. In its name, write `_` for
+  everything but letters from A to Z, digits, `_` and `-`: `my server` is `my_server`.
 
 What is different, or missing:
 
@@ -62,7 +63,8 @@ What is different, or missing:
 
 A change in yach's configuration counts for the next thread. If a thread does not start, its error
 says why. For more: `zed: open log` has what yach writes to stderr, `dev: open acp logs` shows the
-messages, and with `"args": ["--acp", "--log-protocol"]` yach writes them to a file.
+messages, and with `"args": ["--acp", "--log-protocol"]` yach writes them to a file. That has your prompts and
+files, but no values of `env` or `headers` of MCP servers.
 
 Other editors with ACP should work as well. Nothing here knows about Zed.
 
@@ -103,13 +105,13 @@ and shows its `AgentEvent`s, only as JSON. The harness knows nothing about it.
 | Id | Requirement | Check |
 |---|---|---|
 | E1 | Stdout has nothing but messages of the protocol. | `tests/serve.rs` parses every line |
-| E2 | Each request gets exactly one answer, also one that is wrong or that comes at a bad time. A bad line does not end yach. | `tests/serve.rs`: bad input |
+| E2 | Each request gets exactly one answer, also one that is wrong or that comes at a bad time. A bad line does not end yach, unless it has more than 64 MiB. | `tests/serve.rs`: bad input |
 | E3 | The answer to a prompt is sent after all its updates. A cancelled one is `cancelled`, not an error. | `tests/serve.rs`, and `tests/contract.rs` with yach as the agent of yach |
 | E4 | Nothing is allowed without `selected` and one of the offered options: not after an error, a cancel, or something unknown. | `tests/serve.rs`: answers |
 | E5 | `session/load` shows the old conversation before its answer, `session/resume` does not. | `tests/serve.rs` |
-| E6 | When stdin ends, stdout breaks or a signal comes, yach ends, and nothing that it started stays. | `tests/serve.rs` |
+| E6 | When stdin ends, stdout breaks or a signal comes, yach ends, and nothing that it started stays, also of sessions that were just closed. Not even yach can clean up after `kill -9`. | `tests/serve.rs` |
 | E7 | Paths are absolute. | unit tests in `encode.rs` |
-| E8 | Values of `env` from the client are in no message, error or session file. | `tests/serve.rs` |
+| E8 | Values of `env` from the client are in no message, error, session file or protocol log. | `tests/serve.rs` |
 
 ### Later
 

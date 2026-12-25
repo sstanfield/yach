@@ -11,9 +11,9 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -84,8 +84,8 @@ type Key = u64;
 /// Something for the main thread.
 enum Input {
     Message(Message),
-    /// A line that is no message.
-    Bad(Refusal),
+    /// A line that is no message, and the id for the answer.
+    Bad(Value, Refusal),
     Agent(Key, AgentEvent),
     /// The backend is there, or not.
     Started(Key, Result<(), Refusal>),
@@ -95,50 +95,126 @@ enum Input {
     End(Result<(), String>),
 }
 
-type Backends = HashMap<Key, Box<dyn Backend>>;
+#[derive(Default)]
+struct Backends {
+    all: HashMap<Key, Box<dyn Backend>>,
+    /// Those that are out of `all` and not stopped yet.
+    leaving: usize,
+    /// No more may run.
+    is_closed: bool,
+}
 
-/// The backends that run. `None` when no more may.
-#[derive(Clone)]
-struct Pool(Arc<Mutex<Option<Backends>>>);
+/// The backends that run.
+#[derive(Clone, Default)]
+struct Pool(Arc<(Mutex<Backends>, Condvar)>);
 
 impl Pool {
-    fn with<T>(&self, work: impl FnOnce(&mut Option<HashMap<Key, Box<dyn Backend>>>) -> T) -> T {
-        work(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    fn lock(&self) -> MutexGuard<'_, Backends> {
+        self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn leaving(&self, all: &mut Backends, backend: Box<dyn Backend>) -> Leaving {
+        all.leaving += 1;
+        Leaving {
+            pool: self.clone(),
+            backend: Some(backend),
+        }
     }
 
     fn add(&self, key: Key, backend: Box<dyn Backend>) {
-        let refused = self.with(|all| match all {
-            Some(all) => all.insert(key, backend),
-            None => Some(backend),
-        });
-        if let Some(backend) = refused {
-            backend.shutdown(GRACE);
+        let mut all = self.lock();
+        if all.is_closed {
+            let backend = self.leaving(&mut all, backend);
+            drop(all);
+            drop(backend);
+        } else {
+            all.all.insert(key, backend);
         }
     }
 
-    fn take(&self, key: Key) -> Option<Box<dyn Backend>> {
-        self.with(|all| all.as_mut()?.remove(&key))
+    fn take(&self, key: Key) -> Option<Leaving> {
+        let mut all = self.lock();
+        let backend = all.all.remove(&key)?;
+        Some(self.leaving(&mut all, backend))
     }
 
     fn submit(&self, key: Key, command: Command) -> Result<(), BackendError> {
-        self.with(|all| {
-            let backend = all.as_mut().and_then(|all| all.get_mut(&key));
-            backend.ok_or(BackendError::Closed)?.submit(command)
-        })
+        let mut all = self.lock();
+        let backend = all.all.get_mut(&key).ok_or(BackendError::Closed)?;
+        backend.submit(command)
     }
 
-    /// Stop all of them at once. False if somebody else does.
+    /// Stop all of them at once, and wait also for those that were leaving already. False if
+    /// somebody else does.
     fn stop(&self) -> bool {
-        let Some(all) = self.with(Option::take) else {
+        let mut all = self.lock();
+        if std::mem::replace(&mut all.is_closed, true) {
             return false;
-        };
-        let stop = |backend: Box<dyn Backend>| thread::spawn(move || backend.shutdown(GRACE));
-        let threads: Vec<_> = all.into_values().map(stop).collect();
-        for thread in threads {
-            let _ = thread.join();
         }
+        for (_, backend) in std::mem::take(&mut all.all) {
+            self.leaving(&mut all, backend).stop();
+        }
+        // Each has only its grace, so this is for one that hangs.
+        let gone = self
+            .0
+            .1
+            .wait_timeout_while(all, GRACE * 2, |all| all.leaving > 0);
+        drop(gone);
         true
     }
+}
+
+/// A backend that nobody has any more. It is stopped when this is dropped, which takes time.
+/// yach does not end before that.
+struct Leaving {
+    pool: Pool,
+    backend: Option<Box<dyn Backend>>,
+}
+
+impl Leaving {
+    fn stop(self) {
+        thread::spawn(move || drop(self));
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if let Some(backend) = self.backend.take() {
+            backend.shutdown(GRACE);
+        }
+        self.pool.lock().leaving -= 1;
+        self.pool.0.1.notify_all();
+    }
+}
+
+/// Stdout, and when the client has last taken something of it.
+struct Watched<W> {
+    out: W,
+    last: Arc<Mutex<Instant>>,
+}
+
+impl<W: Write> Write for Watched<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        // In parts, so that a long message does not look like a client that is gone.
+        let part = &bytes[..bytes.len().min(16 * 1024)];
+        let count = self.out.write(part)?;
+        self.out.flush()?;
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// End the program, whatever the main thread waits for.
+fn quit(pool: &Pool, code: i32) -> ! {
+    if !pool.stop() {
+        // The main thread does it, and is over soon. If not, this is.
+        thread::sleep(Duration::from_secs(10));
+    }
+    std::process::exit(code)
 }
 
 /// Serve the client on stdin and stdout until it goes away. The error is a message for the
@@ -147,24 +223,40 @@ pub fn run(host: Host) -> Result<(), String> {
     let mut signals = sys::catch_signals(&[sys::SIGINT, sys::SIGTERM, sys::SIGHUP])
         .map_err(|err| format!("cannot handle signals: {err}"))?;
     let (sender, inputs) = mpsc::sync_channel(QUEUE);
-    let pool = Pool(Arc::new(Mutex::new(Some(HashMap::new()))));
+    let pool = Pool::default();
 
     // This works also when the main thread waits for stdout.
     let to_stop = pool.clone();
     let on_signal = thread::spawn(move || {
         let mut signal = [0];
         if signals.read_exact(&mut signal).is_ok() {
-            if !to_stop.stop() {
-                // The main thread does it, and is over soon. If not, this is.
-                thread::sleep(Duration::from_secs(10));
-            }
-            std::process::exit(128 + i32::from(signal[0]));
+            quit(&to_stop, 128 + i32::from(signal[0]));
         }
     });
-    let (to_main, tap) = (sender.clone(), host.tap.clone());
-    thread::spawn(move || read(io::stdin(), &to_main, tap.as_ref()));
+    let (to_main, tap, to_stop) = (sender.clone(), host.tap.clone(), pool.clone());
+    let last = Arc::new(Mutex::new(Instant::now()));
+    let out = Watched {
+        out: io::stdout(),
+        last: Arc::clone(&last),
+    };
+    thread::spawn(move || {
+        let end = read(io::stdin(), &to_main, tap.as_ref());
+        let code = i32::from(end.is_err());
+        // The main thread may wait for a client that does not read any more.
+        thread::spawn(move || {
+            loop {
+                thread::sleep(GRACE);
+                let last = last.lock().unwrap_or_else(PoisonError::into_inner);
+                if last.elapsed() >= GRACE {
+                    break;
+                }
+            }
+            quit(&to_stop, code);
+        });
+        let _ = to_main.send(Input::End(end));
+    });
 
-    let mut server = Server::new(io::stdout(), host, pool.clone(), sender);
+    let mut server = Server::new(out, host, pool.clone(), sender);
     let result = loop {
         let input = match server.has_more_output() {
             true => inputs.recv_timeout(encode::LIVE),
@@ -192,11 +284,64 @@ pub fn run(host: Host) -> Result<(), String> {
     result
 }
 
-/// The thread that reads stdin.
-fn read(stdin: impl Read, to_main: &SyncSender<Input>, tap: Option<&Tap>) {
+/// A line for the protocol log, which has the values of `env` and `headers` only as "…".
+fn without_secrets(line: &[u8]) -> Vec<u8> {
+    let message = serde_json::from_slice::<Value>(line).ok();
+    let Some(mut message) = message.filter(Value::is_object) else {
+        // It cannot be searched, and helps nobody much.
+        return match line.windows(10).any(|part| part == b"mcpServers") {
+            true => b"\"no message, and maybe with secrets\"".to_vec(),
+            false => line.to_vec(),
+        };
+    };
+    let servers = message.pointer_mut("/params/mcpServers");
+    for server in servers.and_then(Value::as_array_mut).into_iter().flatten() {
+        for key in ["env", "headers"] {
+            let Some(field) = server.get_mut(key) else {
+                continue;
+            };
+            let Some(all) = field.as_array_mut() else {
+                *field = json!("…");
+                continue;
+            };
+            for one in all {
+                match one.get_mut("value") {
+                    Some(value) => *value = json!("…"),
+                    None => *one = json!("…"),
+                }
+            }
+        }
+    }
+    message.to_string().into_bytes()
+}
+
+/// What to do with a line that is no message.
+fn wrong(line: &[u8], why: String) -> Input {
+    let Ok(message) = serde_json::from_slice::<Value>(line) else {
+        return Input::Bad(Value::Null, (PARSE_ERROR, why));
+    };
+    let id = message
+        .get("id")
+        .filter(|id| id.is_string() || id.is_number());
+    let id = id.cloned().unwrap_or_default();
+    if message.get("method").is_some() || id.is_null() {
+        return Input::Bad(id, (INVALID_REQUEST, why));
+    }
+    // An answer without a result. It has an end too, and is no yes.
+    let result = Err(RpcError {
+        code: 0,
+        message: why,
+        data: None,
+    });
+    Input::Message(Message::Response { id, result })
+}
+
+/// The thread that reads stdin. Returns when nobody asks any more, with a message for the user
+/// if that is an error.
+fn read(stdin: impl Read, to_main: &SyncSender<Input>, tap: Option<&Tap>) -> Result<(), String> {
     let mut reader = BufReader::with_capacity(64 * 1024, stdin);
     let mut line = Vec::new();
-    let end = loop {
+    loop {
         let end = match rpc::read_line(&mut reader, &mut line, MAX_LINE) {
             Ok(LineEnd::TooLong) => {
                 // What follows is no message.
@@ -207,15 +352,14 @@ fn read(stdin: impl Read, to_main: &SyncSender<Input>, tap: Option<&Tap>) {
         };
         if !line.trim_ascii().is_empty() {
             if let Some(tap) = tap {
-                tap(Way::ToAgent, &line);
+                tap(Way::ToAgent, &without_secrets(&line));
             }
             let input = match rpc::parse(&line) {
                 Ok(message) => Input::Message(message),
-                Err(why) if why.starts_with("not JSON:") => Input::Bad((PARSE_ERROR, why)),
-                Err(why) => Input::Bad((INVALID_REQUEST, why)),
+                Err(why) => wrong(&line, why),
             };
             if to_main.send(input).is_err() {
-                return;
+                return Ok(());
             }
         }
         if end == LineEnd::Eof {
@@ -223,8 +367,7 @@ fn read(stdin: impl Read, to_main: &SyncSender<Input>, tap: Option<&Tap>) {
         }
         // Do not keep the memory of a huge message.
         line.shrink_to(1024 * 1024);
-    };
-    let _ = to_main.send(Input::End(end));
+    }
 }
 
 /// How a session comes to be.
@@ -252,6 +395,8 @@ struct Turn {
 /// A request to change an option.
 struct Setting {
     request: Value,
+    option: String,
+    value: String,
     /// With `session/set_mode`, the older way.
     is_mode: bool,
 }
@@ -403,12 +548,15 @@ impl<W: Write> Server<W> {
                 self.notification(&method, &params);
             }
             Input::Message(Message::Response { id, result }) => self.response(&id, &result),
-            Input::Bad(why) => self.answer(&Value::Null, Err(why)),
+            Input::Bad(id, why) => self.answer(&id, Err(why)),
             Input::Agent(key, event) => self.event(key, event),
             Input::Started(key, Ok(())) => {
                 if let Some(opening) = self.opening(key) {
                     opening.has_backend = true;
                     self.open_when_ready(key);
+                } else if let Some(backend) = self.pool.take(key) {
+                    // Closed in the meantime.
+                    backend.stop();
                 }
             }
             Input::Started(key, Err(why)) => self.not_opened(key, why),
@@ -453,14 +601,15 @@ impl<W: Write> Server<W> {
                 self.set(id, params, option.id.clone(), "modeId")?;
             }
             "session/close" => {
-                // One that is not open is closed.
-                let key = self.find(params).ok();
+                // One that is not open is closed. One that is about to open too.
+                let id_of = session_id(params)?;
+                let mut all = self.sessions.iter();
+                let found = all.find(|(_, one)| one.id.as_ref() == Some(&id_of));
+                let key = found.map(|(key, _)| *key);
                 let backend = key.and_then(|key| self.forget(key));
                 let (request, sender) = (id.clone(), self.sender.clone());
                 thread::spawn(move || {
-                    if let Some(backend) = backend {
-                        backend.shutdown(GRACE);
-                    }
+                    drop(backend);
                     let _ = sender.send(Input::Answer(request, json!({})));
                 });
             }
@@ -549,7 +698,19 @@ impl<W: Write> Server<W> {
         let (mut servers, mut later) = (Vec::new(), Vec::new());
         for value in list(params, "mcpServers")? {
             match server(value) {
-                Ok(server) => servers.push(server),
+                Ok(mut server) => {
+                    let name = server.name.clone();
+                    let mut number = 2;
+                    // Two names can be the same one here.
+                    while servers
+                        .iter()
+                        .any(|one: &mcp::Entry| one.name == server.name)
+                    {
+                        server.name = format!("{name}_{number}");
+                        number += 1;
+                    }
+                    servers.push(server);
+                }
                 Err(why) => later.push(AgentEvent::Warning(why)),
             }
         }
@@ -585,9 +746,7 @@ impl<W: Write> Server<W> {
         let (pool, sender) = (self.pool.clone(), self.sender.clone());
         // This can look for servers with models.
         thread::spawn(move || {
-            if let Some(before) = before {
-                before.shutdown(GRACE);
-            }
+            drop(before);
             let is_there = |id: &SessionId| list(None).iter().any(|one| one.id == *id);
             let result = if old.is_some_and(|id| !is_there(&id)) {
                 Err(unknown())
@@ -606,10 +765,6 @@ impl<W: Write> Server<W> {
 
     fn open_when_ready(&mut self, key: Key) {
         let Some(session) = self.sessions.get(&key) else {
-            // Closed in the meantime.
-            if let Some(backend) = self.pool.take(key) {
-                thread::spawn(move || backend.shutdown(GRACE));
-            }
             return;
         };
         let Some(opening) = &session.opening else {
@@ -635,7 +790,7 @@ impl<W: Write> Server<W> {
         let session = self.sessions.get_mut(&key);
         let opening = session.and_then(|session| session.opening.take());
         if let Some(backend) = self.forget(key) {
-            thread::spawn(move || backend.shutdown(GRACE));
+            backend.stop();
         }
         if let Some(opening) = opening {
             self.answer(&opening.request, Err(why));
@@ -667,7 +822,7 @@ impl<W: Write> Server<W> {
 
     /// Drop everything about a session, and answer all that waits for it. The backend is for
     /// the caller to stop.
-    fn forget(&mut self, key: Key) -> Option<Box<dyn Backend>> {
+    fn forget(&mut self, key: Key) -> Option<Leaving> {
         self.cancel_questions(key, None);
         if let Some(mut session) = self.sessions.remove(&key) {
             for turn in &session.turns {
@@ -724,7 +879,7 @@ impl<W: Write> Server<W> {
         let value = value.ok_or_else(|| bad(format!("{field} is no text")))?;
         let command = Command::SetOption {
             session: session.id.clone().ok_or_else(unknown)?,
-            option,
+            option: option.clone(),
             value: value.into(),
         };
         self.pool.submit(key, command).map_err(|err| match err {
@@ -734,6 +889,8 @@ impl<W: Write> Server<W> {
         // Leads to `Options`.
         session.settings.push_back(Setting {
             request: request.clone(),
+            option,
+            value: value.into(),
             is_mode: field == "modeId",
         });
         Ok(())
@@ -933,7 +1090,12 @@ impl<W: Write> Server<W> {
             }
             return;
         }
-        let setting = session.settings.pop_front();
+        // These can also be from before the change. Each change leads to some with its value.
+        let has = |setting: &Setting| {
+            let mut options = session.options.iter();
+            options.any(|one| one.id == setting.option && one.current == setting.value)
+        };
+        let setting = session.settings.pop_front_if(|setting| has(setting));
         let all = encode::options(&session.options);
         let update = encode::options_update(&session.options);
         let has_all = setting.as_ref().is_some_and(|setting| !setting.is_mode);
@@ -1156,4 +1318,93 @@ fn session_id(params: &Value) -> Result<SessionId, Refusal> {
 
 fn unknown() -> Refusal {
     (NOT_FOUND, "there is no such session".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AgentInfo, Choice, Features};
+
+    struct Fake;
+
+    impl Backend for Fake {
+        fn submit(&mut self, _: Command) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        fn shutdown(self: Box<Self>, _: Duration) {}
+    }
+
+    /// Options can be on their way when the client changes one: they are no answer to that.
+    #[test]
+    fn old_options_are_no_answer() {
+        let (sender, _inputs) = mpsc::sync_channel(100);
+        let pool = Pool::default();
+        let host = Host {
+            start: Arc::new(|_, _| Ok(Box::new(Fake))),
+            list: Arc::new(|_| Vec::new()),
+            tap: None,
+            note: |_| {},
+        };
+        let mut server = Server::new(Vec::new(), host, pool.clone(), sender);
+        let session = SessionId("s".into());
+        let choice = |value: &str| Choice {
+            value: value.into(),
+            name: value.into(),
+            description: None,
+        };
+        let mode = |now: &str| {
+            let option = SessionOption {
+                id: "mode".into(),
+                name: "Mode".into(),
+                category: Some("mode".into()),
+                current: now.into(),
+                choices: vec![choice("ask"), choice("plan")],
+            };
+            let session = session.clone();
+            let options = vec![option];
+            Input::Agent(1, AgentEvent::Options { session, options })
+        };
+        let message = |text: &str| Input::Message(rpc::parse(text.as_bytes()).unwrap());
+        let set = |id: u32, value: &str| {
+            message(&format!(
+                r#"{{"id":{id},"method":"session/set_config_option","params":
+                    {{"sessionId":"s","configId":"mode","value":"{value}"}}}}"#
+            ))
+        };
+        server.take(message(
+            r#"{"id":1,"method":"session/new","params":{"cwd":"/"}}"#,
+        ));
+        pool.add(1, Box::new(Fake));
+        server.take(Input::Started(1, Ok(())));
+        let agent = AgentInfo {
+            name: "y".into(),
+            version: None,
+        };
+        let features = Features::default();
+        server.take(Input::Agent(1, AgentEvent::Ready { agent, features }));
+        let started = session.clone();
+        server.take(Input::Agent(
+            1,
+            AgentEvent::SessionStarted { session: started },
+        ));
+        server.take(mode("ask"));
+        server.out.clear();
+        for input in [set(2, "plan"), set(3, "ask"), mode("ask")] {
+            server.take(input);
+        }
+        assert!(server.out.is_empty());
+        server.take(mode("plan"));
+        server.take(mode("ask"));
+        let out = String::from_utf8(server.out).unwrap();
+        let lines = out.lines().map(|line| serde_json::from_str(line).unwrap());
+        let answers: Vec<(u64, String)> = lines
+            .filter(|line: &Value| line["id"].is_u64())
+            .map(|line| {
+                let now = &line["result"]["configOptions"][0]["currentValue"];
+                (line["id"].as_u64().unwrap(), now.as_str().unwrap().into())
+            })
+            .collect();
+        assert_eq!(answers, [(2, "plan".into()), (3, "ask".into())]);
+    }
 }
