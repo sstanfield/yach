@@ -13,14 +13,15 @@ use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
 use super::places;
 use super::session;
-use super::tools::{Need, Place, ToolError, files, need_to_write};
+use super::tools::{Cancel, Need, Place, ToolError, files, need_to_write};
 use crate::process::Process;
 
 /// The most that is copied: without git all of it, with git the files that it does not know,
@@ -33,6 +34,9 @@ const MOST_MERGED: usize = 5 * 1024 * 1024;
 
 /// So long work that nobody took is kept.
 pub const KEEP_WORK: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// How often to look whether git has to stop.
+const TICK: Duration = Duration::from_millis(50);
 
 const LOCK: &str = "lock";
 const ABOUT: &str = "about.json";
@@ -177,7 +181,53 @@ fn text(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("the name {} is no UTF-8", path.display()))
 }
 
+/// When git has to stop. It can take long: with much that is new, or a slow filter of the user.
+#[derive(Default)]
+enum Until {
+    #[default]
+    Done,
+    Cancelled(Cancel),
+    Time(Instant),
+}
+
+thread_local! {
+    /// For all that git does on this thread.
+    static UNTIL: RefCell<Until> = const { RefCell::new(Until::Done) };
+}
+
+/// How long to look for work to keep after a stop. After it the whole copy is kept.
+const SAVE: Duration = Duration::from_secs(2);
+
+fn within<T>(until: Until, work: impl FnOnce() -> T) -> T {
+    let before = UNTIL.replace(until);
+    let result = work();
+    UNTIL.set(before);
+    result
+}
+
+/// git stops when this is cancelled, and what it was needed for fails.
+pub fn until_cancelled<T>(cancel: &Cancel, work: impl FnOnce() -> T) -> T {
+    within(Until::Cancelled(cancel.clone()), work)
+}
+
+/// The same with a short time for all of it.
+pub fn not_long<T>(work: impl FnOnce() -> T) -> T {
+    within(Until::Time(Instant::now() + SAVE), work)
+}
+
+fn has_to_stop() -> bool {
+    UNTIL.with_borrow(|until| match until {
+        Until::Done => false,
+        Until::Cancelled(cancel) => cancel.is_cancelled(),
+        Until::Time(end) => Instant::now() >= *end,
+    })
+}
+
 fn run_git(cwd: &Path, at: Where, args: &[&str]) -> io::Result<Ran> {
+    let stopped = || io::Error::other("it was stopped, or took too long");
+    if has_to_stop() {
+        return Err(stopped());
+    }
     let mut command: Vec<String> = [
         "git",
         "-c",
@@ -227,8 +277,24 @@ fn run_git(cwd: &Path, at: Where, args: &[&str]) -> io::Result<Ran> {
         let _ = stderr.read_to_end(&mut err);
         String::from_utf8_lossy(&err).trim().to_string()
     });
-    let mut out = Vec::new();
-    stdout.read_to_end(&mut out)?;
+    let (sender, output) = mpsc::channel();
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let result = stdout.read_to_end(&mut out).map(|_| out);
+        let _ = sender.send(result);
+    });
+    let out = loop {
+        match output.recv_timeout(TICK) {
+            Ok(out) => break out?,
+            Err(RecvTimeoutError::Timeout) if has_to_stop() => {
+                // With what it has started.
+                process.stop(Duration::ZERO, Duration::from_millis(200))?;
+                return Err(stopped());
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other("no output")),
+        }
+    };
     let status = process.stop(Duration::from_secs(60), Duration::from_secs(1))?;
     Ok(Ran {
         code: status.code().unwrap_or(-1),

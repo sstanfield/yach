@@ -618,7 +618,10 @@ impl HarnessBackend {
             };
             let mut warnings = Vec::new();
             let journal = match (&common.journals, is_old) {
-                (Some(dir), true) => load(dir, &id, &cwd, &mut warnings),
+                (Some(dir), true) => {
+                    let is_over = || session.lock().is_closed;
+                    load(dir, &id, (&cwd, &mut warnings), is_over)
+                }
                 (dir, _) => Ok(Loaded {
                     journal: Journal::new(dir.clone(), id.clone(), cwd.clone()),
                     entries: Vec::new(),
@@ -868,6 +871,10 @@ impl HarnessBackend {
     }
 
     fn stop(&mut self, grace: Duration) {
+        if self.events.is_none() {
+            // `shutdown` has done it, and `drop` follows.
+            return;
+        }
         self.events = None;
         self.alive = None;
         for session in self.sessions.values() {
@@ -999,10 +1006,10 @@ pub fn delete_session(dir: &Path, id: &SessionId) -> Result<(), String> {
 fn load(
     dir: &Path,
     id: &SessionId,
-    cwd: &Path,
-    warnings: &mut Vec<String>,
+    (cwd, warnings): (&Path, &mut Vec<String>),
+    is_over: impl Fn() -> bool,
 ) -> Result<Loaded, String> {
-    let loaded = Journal::load(dir, id)?;
+    let loaded = Journal::load(dir, id, is_over)?;
     let old = loaded.journal.cwd().to_path_buf();
     if old.is_dir() && old != cwd {
         // The model knows paths there, and would change files here.

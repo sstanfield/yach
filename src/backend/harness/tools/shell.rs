@@ -392,16 +392,22 @@ impl Kept {
             return;
         };
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("output-{}-{number}", std::process::id()));
         let made = DirBuilder::new().recursive(true).mode(0o700).create(dir);
         let file = made.and_then(|()| {
-            let _ = std::fs::remove_file(&path);
             let mut options = OpenOptions::new();
-            options.write(true).create_new(true).mode(0o600).open(&path)
+            options.write(true).create_new(true).mode(0o600);
+            loop {
+                let number = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = dir.join(format!("output-{}-{number}", std::process::id()));
+                match options.open(&path) {
+                    // Of an older yach with the same number, and a session can name it.
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    file => break file.map(|file| (file, path)),
+                }
+            }
         });
         match file {
-            Ok(file) => {
+            Ok((file, path)) => {
                 self.file = Some((file, path));
                 let all = std::mem::take(&mut self.tail);
                 self.write(&all);

@@ -523,3 +523,107 @@ fn a_yes_that_came_too_late() {
     );
     assert_eq!(fs::read_to_string(&file).unwrap(), "one\nboth\nthree\n");
 }
+
+/// a.txt goes through a filter of the user (as git-lfs or git-crypt), which does this.
+fn with_filter(project: &Project, script: &str) {
+    let file = project.0.join("filter.sh");
+    fs::write(&file, script).unwrap();
+    git(
+        project,
+        &format!(
+            "echo '*.txt filter=slow' > .gitattributes; git config filter.slow.clean 'sh {}'; \
+             git config filter.slow.smudge cat",
+            file.display()
+        ),
+    );
+}
+
+fn wait_for_file(path: &std::path::Path) {
+    let start = Instant::now();
+    while !path.exists() {
+        assert!(start.elapsed() < Duration::from_secs(20), "{path:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// H3: a cancel does not wait for git, here with a filter that takes 8 s. Looking for work to keep
+/// may take 2 s.
+#[test]
+fn a_cancel_while_the_copy_is_made() {
+    let project = repository();
+    let mark = project.0.join("mark");
+    with_filter(
+        &project,
+        &format!("touch {}; sleep 8; cat\n", mark.display()),
+    );
+    fs::write(project.cwd().join("a.txt"), "changed\n").unwrap();
+    let (_server, settings) = start(&project, |task, _, _| match task {
+        None => vec![build("work")],
+        _ => vec![Say::Text("done")],
+    });
+    let mut agent = project.agent(settings);
+    agent.prompt("go").unwrap();
+    wait_for_file(&mark);
+    let start = Instant::now();
+    agent.cancel();
+    agent.wait_for(is_idle);
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+/// A4: nothing is left when it ends, and it ends within its grace.
+#[test]
+fn to_quit_while_the_copy_is_made() {
+    let project = repository();
+    let mark = project.0.join("mark");
+    with_filter(
+        &project,
+        &format!("echo $$ > {}; sleep 30; cat\n", mark.display()),
+    );
+    fs::write(project.cwd().join("a.txt"), "changed\n").unwrap();
+    let (_server, settings) = start(&project, |task, _, _| match task {
+        None => vec![build("work")],
+        _ => vec![Say::Text("done")],
+    });
+    let mut agent = project.agent(settings);
+    agent.prompt("go").unwrap();
+    wait_for_file(&mark);
+    std::thread::sleep(Duration::from_millis(50));
+    let pid = fs::read_to_string(&mark).unwrap();
+    let start = Instant::now();
+    agent.backend.shutdown(Duration::from_secs(3));
+    let took = start.elapsed();
+    let runs = common::is_running(pid.trim());
+    assert!(!runs && took < Duration::from_secs(4), "{took:?} {runs}");
+}
+
+/// The user stops the turn while the changes are compared: they must not come in after that.
+#[test]
+fn a_cancel_while_it_merges() {
+    let project = repository();
+    let (flag, mark) = (project.0.join("flag"), project.0.join("mark"));
+    let script = format!(
+        "if [ -e {} ]; then touch {}; sleep 1; fi; cat\n",
+        flag.display(),
+        mark.display()
+    );
+    with_filter(&project, &script);
+    let set = format!("touch {}", flag.display());
+    let (_server, settings) = start(&project, move |task, step, _| match (task, step) {
+        (None, 0) => vec![build("work")],
+        (None, _) => vec![Say::Text("end")],
+        (_, 0) => vec![read("a.txt")],
+        (_, 1) => vec![edit("a.txt", "two", "2")],
+        (_, 2) => vec![shell(&set)],
+        _ => vec![Say::Text("done")],
+    });
+    let mut agent = project.agent(settings);
+    agent.prompt("go").unwrap();
+    wait_for_file(&mark);
+    let before = fs::read_to_string(project.cwd().join("a.txt")).unwrap();
+    assert!(before.contains("two"));
+    agent.cancel();
+    agent.wait_for(is_idle);
+    let after = fs::read_to_string(project.cwd().join("a.txt")).unwrap();
+    assert_eq!(before, after, "changed after the cancel");
+}

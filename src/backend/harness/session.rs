@@ -335,7 +335,8 @@ impl Journal {
     }
 
     /// Open a session to go on with it. The error is for the user.
-    pub fn load(dir: &Path, id: &SessionId) -> Result<Loaded, String> {
+    /// Nobody waits for it any more if `is_over`.
+    pub fn load(dir: &Path, id: &SessionId, is_over: impl Fn() -> bool) -> Result<Loaded, String> {
         let path = path_of(dir, id).ok_or("this is no id of a session")?;
         let failed = |err: io::Error| match err.kind() {
             io::ErrorKind::NotFound => format!("there is no session {}", id.0),
@@ -348,7 +349,7 @@ impl Journal {
             .open(&path)
             .map_err(failed)?;
         // This thread or program may be about to leave it.
-        if let Err(TryLockError::WouldBlock) = lock(&file, LEAVE) {
+        if let Err(TryLockError::WouldBlock) = lock(&file, LEAVE, is_over) {
             return Err("another yach works in this session".into());
         }
         if file.metadata().is_ok_and(|data| data.nlink() == 0) {
@@ -388,11 +389,13 @@ impl Journal {
 }
 
 /// Wait at most so long until nobody else has the file.
-fn lock(file: &File, most: Duration) -> Result<(), TryLockError> {
+fn lock(file: &File, most: Duration, is_over: impl Fn() -> bool) -> Result<(), TryLockError> {
     let start = Instant::now();
     loop {
         match file.try_lock() {
-            Err(TryLockError::WouldBlock) if start.elapsed() < most => thread::sleep(TICK),
+            Err(TryLockError::WouldBlock) if start.elapsed() < most && !is_over() => {
+                thread::sleep(TICK);
+            }
             result => return result,
         }
     }
@@ -460,7 +463,7 @@ fn remove(
     if !is_it(&file) {
         return Ok(false);
     }
-    match lock(&file, patience) {
+    match lock(&file, patience, || false) {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
             return Err("it is open, in this yach or another one".into());
@@ -635,11 +638,11 @@ mod tests {
         let Loaded {
             mut journal,
             entries: found,
-        } = Journal::load(&dir, &id).unwrap();
+        } = Journal::load(&dir, &id, || false).unwrap();
         assert_eq!((found, journal.cwd()), (entries(), Path::new("/x")));
         journal.add(&Entry::Prompt("more".into())).unwrap();
         drop(journal);
-        assert_eq!(Journal::load(&dir, &id).unwrap().entries.len(), 9);
+        assert_eq!(Journal::load(&dir, &id, || false).unwrap().entries.len(), 9);
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(
             (mode(&dir), mode(&path_of(&dir, &id).unwrap())),
@@ -658,7 +661,7 @@ mod tests {
         let first = whole.iter().position(|b| *b == b'\n').unwrap();
         for end in 0..=whole.len() {
             fs::write(&path, &whole[..end]).unwrap();
-            let loaded = Journal::load(&dir, &id);
+            let loaded = Journal::load(&dir, &id, || false);
             if end < first {
                 assert!(loaded.unwrap_err().contains("is damaged"), "{end}");
                 continue;
@@ -674,7 +677,7 @@ mod tests {
             let more = Entry::Prompt("more".into());
             journal.add(&more).unwrap();
             drop(journal);
-            let again = Journal::load(&dir, &id).unwrap().entries;
+            let again = Journal::load(&dir, &id, || false).unwrap().entries;
             assert_eq!(again, [found, vec![more]].concat(), "{end}");
         }
     }
@@ -684,7 +687,7 @@ mod tests {
         let p = Project::new();
         let dir = p.base.join("sessions");
         let id = written(&dir, Path::new("/x"));
-        let error = |id: &str| Journal::load(&dir, &SessionId(id.into())).unwrap_err();
+        let error = |id: &str| Journal::load(&dir, &SessionId(id.into()), || false).unwrap_err();
         fs::write(p.base.join("x.jsonl"), "{}").unwrap();
         for bad in ["", "../x", "/etc/passwd", "a.b"] {
             assert!(error(bad).contains("no id"), "{bad}");
@@ -695,13 +698,13 @@ mod tests {
         fs::write(dir.join("bad.jsonl"), b"\xff\0\n{}\n[]\n").unwrap();
         assert!(error("bad").contains("damaged"));
         // Only one at a time, and it waits a moment for the other one.
-        let first = Journal::load(&dir, &id).unwrap();
+        let first = Journal::load(&dir, &id, || false).unwrap();
         let leaves = thread::spawn(move || {
             thread::sleep(Duration::from_millis(200));
             drop(first);
         });
         let start = Instant::now();
-        assert!(Journal::load(&dir, &id).is_ok() && start.elapsed() > TICK);
+        assert!(Journal::load(&dir, &id, || false).is_ok() && start.elapsed() > TICK);
         leaves.join().unwrap();
     }
 
@@ -712,10 +715,10 @@ mod tests {
         let id = new_id();
         let mut journal = Journal::new(Some(p.base.clone()), id.clone(), "/".into());
         journal.keep().unwrap();
-        let why = Journal::load(&p.base, &id).err().unwrap();
+        let why = Journal::load(&p.base, &id, || false).err().unwrap();
         assert!(why.contains("another yach works"), "{why}");
         drop(journal);
-        assert!(Journal::load(&p.base, &id).is_ok());
+        assert!(Journal::load(&p.base, &id, || false).is_ok());
     }
 
     #[test]
@@ -744,7 +747,7 @@ mod tests {
         assert!(p.base.join("x.jsonl").exists() && dir.join("other.jsonl").exists());
         assert!(dir.join("link.jsonl").exists());
 
-        let open = Journal::load(&dir, &one).unwrap();
+        let open = Journal::load(&dir, &one, || false).unwrap();
         assert!(delete(&dir, &one).unwrap_err().contains("it is open"));
         assert!(real.exists());
         // It waits a moment for a session that was just left.
@@ -766,7 +769,7 @@ mod tests {
         let file = OpenOptions::new().append(true).open(&path).unwrap();
         file.lock().unwrap();
         let (dir, wanted) = (p.base.clone(), id.clone());
-        let waits = thread::spawn(move || Journal::load(&dir, &wanted));
+        let waits = thread::spawn(move || Journal::load(&dir, &wanted, || false));
         thread::sleep(Duration::from_millis(300));
         fs::remove_file(&path).unwrap();
         drop(file);
@@ -791,7 +794,7 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now() - DAY * 90)
             .unwrap();
-        let _journal = Journal::load(&p.base, &open).unwrap();
+        let _journal = Journal::load(&p.base, &open, || false).unwrap();
         assert_eq!(delete_older(&p.base, Duration::MAX), 0);
         assert_eq!(delete_older(&p.base, DAY * 30), 1);
         let left: Vec<_> = list(&p.base, None).into_iter().map(|one| one.id).collect();

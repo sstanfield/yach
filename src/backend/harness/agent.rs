@@ -13,6 +13,7 @@ use super::Session;
 use super::client::{Client, Failure};
 use super::compact::{self, room};
 use super::context::Context;
+use super::copy;
 use super::model::Model;
 use super::model::chat::Reply;
 use super::permission::{self, Decision, Mode, Rules};
@@ -547,7 +548,12 @@ impl Helper {
             self.place.jobs = Jobs::default();
             if failed {
                 text = writer.for_others(&text);
-                if let Some(kept) = writer.give_up() {
+                let kept = match self.cancel.is_cancelled() {
+                    // The user waits.
+                    true => copy::not_long(|| writer.give_up()),
+                    false => writer.give_up(),
+                };
+                if let Some(kept) = kept {
                     text.push_str(&format!("\n\n[yach: {kept}]"));
                 }
             }
@@ -652,7 +658,10 @@ impl Helper {
             Some(project) => {
                 let name = self.name.clone().unwrap_or_default();
                 let user = &self.client.common.user;
-                let (writer, place, system) = Writer::start(name, project, (user, &self.day))?;
+                let started = copy::until_cancelled(&self.cancel, || {
+                    Writer::start(name, project, (user, &self.day))
+                });
+                let (writer, place, system) = started?;
                 (self.writer, self.place) = (Some(writer), place);
                 system
             }

@@ -110,6 +110,8 @@ What is still hard about it:
 - **One local server** does not get faster with more writers. It pays with several servers, or in the cloud.
 - **If git does not want to work in the repository** (it belongs to somebody else, its configuration is broken), no copy is
   made, and the helper does not start. A copy without git would bring in what git ignores too.
+- **After a stop** yach looks for at most 2 s for what the helper has changed. In a repository where git takes longer the
+  whole copy is kept for 30 days, and the answer says where it is.
 - **Only the case of a name**: on a disk that does not care about it (macOS), a file that is renamed from `a` to `A` keeps its
   old name.
 - **The way back is by file**: who renames a file that somebody else changes meanwhile gets a conflict.

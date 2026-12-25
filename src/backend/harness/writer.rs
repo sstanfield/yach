@@ -2,13 +2,14 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::PoisonError;
+use std::sync::TryLockError;
+use std::thread;
 
 use super::agent::{Helper, STOPPED};
-use super::copy::{Change, Copy, Entry, Merge, some};
+use super::copy::{self, Change, Copy, Entry, Merge, some};
 use super::permission::{self, Decision};
 use super::tools::files::MAX_SHOWN;
-use super::tools::{Intent, Jobs, Need, Place, ToolError};
+use super::tools::{Intent, Jobs, Need, Place, TICK, ToolError};
 use super::{context, turn};
 use crate::model::{
     AgentEvent, Asker, Diff, Location, PermissionAsk, ToolId, ToolKind, ToolPatch, ToolStatus,
@@ -212,14 +213,26 @@ impl Helper {
         let mut tries = 0;
         let session = self.session.clone();
         let result = loop {
-            let merging = session
-                .merging
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if self.cancel.is_cancelled() {
-                break Err(ToolError(STOPPED.into()));
+            let stopped = || Err(ToolError(STOPPED.into()));
+            // Another one can be at it for long.
+            let merging = loop {
+                match session.merging.try_lock() {
+                    Ok(merging) => break Some(merging),
+                    Err(TryLockError::Poisoned(merging)) => break Some(merging.into_inner()),
+                    Err(TryLockError::WouldBlock) if self.cancel.is_cancelled() => break None,
+                    Err(TryLockError::WouldBlock) => thread::sleep(TICK),
+                }
+            };
+            if merging.is_none() || self.cancel.is_cancelled() {
+                break stopped();
             }
-            let merge = match writer.copy.merge(&writer.project) {
+            let project = &writer.project;
+            let merge = copy::until_cancelled(&self.cancel, || writer.copy.merge(project));
+            // Also if it got to the end: nothing changes after the user has stopped it.
+            if self.cancel.is_cancelled() {
+                break stopped();
+            }
+            let merge = match merge {
                 Ok(merge) => merge,
                 Err(why) => break Err(failed(why)),
             };
@@ -230,7 +243,7 @@ impl Helper {
                     break Err(ToolError(text.into()));
                 }
                 writer.has_tried = true;
-                match writer.copy.renew(&merge) {
+                match copy::until_cancelled(&self.cancel, || writer.copy.renew(&merge)) {
                     Ok(list) => {
                         if agreed.is_some() {
                             // The user said yes to something that does not come any more.
@@ -245,6 +258,7 @@ impl Helper {
                         }
                         return Ok(Next::Again(format!("[yach: {AGAIN}]\n{list}")));
                     }
+                    Err(_) if self.cancel.is_cancelled() => break stopped(),
                     Err(why) => break Err(failed(why)),
                 }
             }

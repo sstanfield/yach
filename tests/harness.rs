@@ -6231,5 +6231,55 @@ fn the_effort_of_a_mode_at_the_start() {
     assert_eq!((warned(Some("low")), warned(None)), (0, 1));
 }
 
+/// The same process number as an old yach, as always in a container.
+#[test]
+fn an_output_of_another_yach() {
+    let project = Project::new();
+    let outputs = project.0.join("outputs");
+    fs::create_dir_all(&outputs).unwrap();
+    for n in 0..5 {
+        fs::write(
+            outputs.join(format!("output-{}-{n}", std::process::id())),
+            "of an old session",
+        )
+        .unwrap();
+    }
+    let server = steps(vec![vec![shell("seq 1 200000")]]);
+    let mut settings = server.settings();
+    settings.outputs = Some(outputs.clone());
+    let mut agent = project.agent(settings);
+    set_mode(&mut agent, "auto");
+    work(&mut agent, "yes");
+    let first =
+        fs::read_to_string(outputs.join(format!("output-{}-0", std::process::id()))).unwrap();
+    assert_eq!(first, "of an old session");
+}
+
+/// Another yach has the session open, and this one waits for it.
+#[test]
+fn to_quit_while_a_session_is_loaded() {
+    let project = Project::new();
+    let server = steps(vec![]);
+    let make = || {
+        let mut settings = server.settings();
+        settings.sessions = Some(project.0.join("sessions"));
+        settings
+    };
+    let mut agent = project.agent(make());
+    work(&mut agent, "yes");
+    let id = agent.session.clone();
+    // This one stays open: as another yach.
+    let mut other = project.agent(make());
+    other.submit(Command::LoadSession {
+        id,
+        cwd: project.cwd(),
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let start = Instant::now();
+    other.backend.shutdown(Duration::from_secs(3));
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(1), "{took:?}");
+}
+
 #[path = "harness/writers.rs"]
 mod writers;
