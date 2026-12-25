@@ -311,6 +311,8 @@ Known limits:
 - If `.agents`, something right in it or in its `skills`, or `.git/hooks` is a link, what it leads to is
   protected too. On Linux a command can
   still replace the link itself.
+- The directories of caches themselves cannot be deleted, renamed or replaced, only what is in them. One that
+  is not there yet can be made as a link on macOS. If that leads to your home directory, yach does not open it.
 - On Linux a cache can be changed only if its directory is there. The first `npm install` for example
   cannot make `~/.npm`.
 - **Reading secrets.** To hide `~/.ssh` would break `git push` over ssh, so it is not hidden. The

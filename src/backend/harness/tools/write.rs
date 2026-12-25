@@ -68,6 +68,8 @@ fn before(path: &Path, shown: &str, place: &Place) -> Result<Option<fs::Metadata
     }
 }
 
+const LONGEST: u64 = MAX_SHOWN as u64;
+
 /// Whether `read` and `edit` would take it.
 fn is_text(path: &Path) -> bool {
     let mut start = Vec::new();
@@ -120,10 +122,11 @@ impl Tool for Write {
         let path = files::target(given, place)?;
         let need = need(given, &path, place)?;
         let shown = files::shown(&path, place);
-        let old = before(&path, &shown, place)?
-            .filter(|data| data.len() <= MAX_SHOWN as u64)
-            .and_then(|_| fs::read(&path).ok())
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        let old = before(&path, &shown, place)?.and_then(|data| match data.len() {
+            0..=LONGEST => Some(String::from_utf8_lossy(&fs::read(&path).ok()?).into_owned()),
+            // Without this it looks like a new file.
+            len => Some(format!("(too long to show, {len} bytes)\n")),
+        });
         Ok(Intent {
             title: shown.clone(),
             need,

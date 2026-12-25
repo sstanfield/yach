@@ -93,8 +93,16 @@ pub fn caches() -> Vec<PathBuf> {
         home.join(".npm"),
         home.join("Library/Caches"),
     ]);
-    let real = |path: PathBuf| path.canonicalize().unwrap_or(path);
-    all.into_iter().map(real).collect()
+    // A command could put a link in the place of one, for all that come after it. One of the user
+    // counts, but a file is never one, and no cache is the home directory.
+    let real = |path: PathBuf| match (path.is_dir(), path.parent(), path.file_name()) {
+        (false, Some(dir), Some(name)) => dir
+            .canonicalize()
+            .map_or(path.clone(), |dir| dir.join(name)),
+        _ => path.canonicalize().unwrap_or(path),
+    };
+    let all = all.into_iter().map(real);
+    all.filter(|dir| !has_home(dir)).collect()
 }
 
 /// Where clang and Swift put modules that they have compiled, within the caches. `None` if the

@@ -511,6 +511,17 @@ mod builtin {
             ));
             params.extend(["-D".to_string(), format!("{name}={}", dir.display())]);
         }
+        // What is in a cache may go, but not itself: a link in its place would open what that
+        // leads to for the next command.
+        let first = access.work.len() + access.temp.iter().count();
+        for (at, dir) in access.caches.iter().enumerate() {
+            if dir.is_dir() {
+                let name = format!("P{}", first + at);
+                rules.push_str(&format!(
+                    "(deny file-write-unlink (literal (param \"{name}\")))\n"
+                ));
+            }
+        }
         if is_offline {
             rules.push_str("(deny network*)\n");
         }
@@ -768,6 +779,35 @@ mod tests {
         let ps = Command::new("ps").args(["-axo", "args="]).output().unwrap();
         let ps = String::from_utf8_lossy(&ps.stdout).into_owned();
         assert!(!ps.lines().any(|line| line == sleep), "{ps}");
+    }
+
+    /// A command can empty a cache, but not put a link in its place: the next one could write where
+    /// that leads to.
+    #[test]
+    fn a_cache_stays_one() {
+        if let Err(why) = builtin::probe() {
+            assert!(std::env::var_os("CI").is_none(), "{why}");
+            return;
+        }
+        let p = Project::new();
+        let cache = p.base.canonicalize().unwrap().join("cache");
+        fs::create_dir_all(cache.join("a")).unwrap();
+        let access = Access {
+            caches: vec![cache.clone()],
+            ..Access::default()
+        };
+        let mut command = builtin::prefix(&access, false);
+        let script = "echo x > \"$0/b\"; rm -r \"$0/a\"; mv \"$0\" \"$0.old\"; rm -r \"$0\"; \
+                      ln -s / \"$0\"; true";
+        command.extend(words(&["sh", "-c", script]));
+        command.push(cache.display().to_string());
+        let out = std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(!cache.is_symlink() && cache.is_dir(), "{out:?}");
+        assert!(!cache.join("a").exists());
     }
 
     /// A server is started by a thread that ends when it knows the tools.

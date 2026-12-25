@@ -38,6 +38,36 @@ pub enum Next {
     Again(String),
 }
 
+/// How a file was and is, for the eyes of the user. What cannot be shown is said, and never looks
+/// as if nothing changes.
+fn shown(both: [&Option<Entry>; 2]) -> [Option<String>; 2] {
+    let texts = both.map(|entry| match entry {
+        Some(Entry::File { bytes, runs }) => {
+            let why = match std::str::from_utf8(bytes) {
+                _ if bytes.len() > MAX_SHOWN => "too long to show",
+                Ok(text) if !text.contains('\0') => return Some((text.to_string(), *runs)),
+                _ => "no text",
+            };
+            Some((format!("({why}, {} bytes)\n", bytes.len()), *runs))
+        }
+        _ => None,
+    });
+    let is_same = both[0] != both[1] && texts[0] == texts[1];
+    let [old, new] = texts.clone();
+    // Only one of the two can be a file, or only this differs.
+    let runs = |text: &Option<(String, bool)>| text.as_ref().is_some_and(|(_, runs)| *runs);
+    let differs = old.is_some() && new.is_some() && runs(&old) != runs(&new);
+    let add = |text: Option<(String, bool)>, is_new: bool| {
+        text.map(|(text, runs)| match (is_same, differs) {
+            (true, _) if is_new => format!("{text}(other content)\n"),
+            (_, true) if runs => format!("(can be run)\n{text}"),
+            (_, true) => format!("(cannot be run)\n{text}"),
+            _ => text,
+        })
+    };
+    [add(old, false), add(new, true)]
+}
+
 impl Writer {
     /// Make the copy. The place is the one in there, and the text what the helper starts with.
     pub fn start(
@@ -90,9 +120,14 @@ impl Writer {
 
     fn list(&self, changes: &[Change]) -> String {
         let name = |change: &Change| {
+            let runs =
+                |entry: &Option<Entry>| matches!(entry, Some(Entry::File { runs: true, .. }));
             let how = match (&change.before, &change.after) {
+                (None, new) if runs(new) => " (new, can be run)",
                 (None, _) => " (new)",
                 (_, None) => " (deleted)",
+                (old, new) if runs(new) && !runs(old) => " (can be run now)",
+                (old, new) if runs(old) && !runs(new) => " (cannot be run any more)",
                 _ => "",
             };
             format!("{}{how}", self.copy.name(&change.path))
@@ -102,19 +137,14 @@ impl Writer {
 
     /// What the user sees of changes.
     fn details(&self, changes: &[Change]) -> ToolPatch {
-        let text = |entry: &Option<Entry>| match entry {
-            Some(Entry::File { bytes, .. }) if bytes.len() > MAX_SHOWN => {
-                Some("(too long to show)\n".into())
+        let diff = |change: &Change| {
+            let [old, new] = shown([&change.before, &change.after]);
+            Diff {
+                path: self.copy.name(&change.path),
+                old,
+                new: new.unwrap_or_default(),
+                is_part: false,
             }
-            Some(Entry::File { bytes, .. }) if bytes.contains(&0) => Some("(no text)\n".into()),
-            Some(Entry::File { bytes, .. }) => Some(String::from_utf8_lossy(bytes).into_owned()),
-            _ => None,
-        };
-        let diff = |change: &Change| Diff {
-            path: self.copy.name(&change.path),
-            old: text(&change.before),
-            new: text(&change.after).unwrap_or_default(),
-            is_part: false,
         };
         let location = |change: &Change| Location {
             path: self.copy.name(&change.path),
@@ -292,5 +322,42 @@ impl Helper {
             "{}\n\n{report}",
             writer.for_others(text)
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The user allows what they see: a change that cannot be shown is one too.
+    #[test]
+    fn what_a_question_shows() {
+        let file = |bytes: &[u8], runs| {
+            Some(Entry::File {
+                bytes: bytes.into(),
+                runs,
+            })
+        };
+        let long = |c: u8| vec![c; MAX_SHOWN + 1];
+        for (old, new, part) in [
+            (file(b"a\0", false), file(b"b\0", false), "other content"),
+            (
+                file(&long(b'a'), false),
+                file(&long(b'b'), false),
+                "other content",
+            ),
+            (file(b"\xff", false), file(b"\xfe", false), "other content"),
+            (file(b"a\0", false), file(b"bb\0", false), "3 bytes"),
+            (file(b"a\n", false), file(b"a\n", true), "(can be run)"),
+            (file(b"a\0", true), file(b"b\0", false), "(cannot be run)"),
+            (None, file(b"a\0", false), "no text"),
+        ] {
+            let [before, after] = shown([&old, &new]);
+            assert_ne!(before, after);
+            assert!(after.unwrap().contains(part), "{part}");
+        }
+        let texts = shown([&file(b"a", true), &file(b"b", true)]);
+        assert_eq!(texts, [Some("a".into()), Some("b".into())]);
+        assert_eq!(shown([&file(b"a", false), &None]), [Some("a".into()), None]);
     }
 }
