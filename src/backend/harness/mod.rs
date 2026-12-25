@@ -652,7 +652,10 @@ impl HarnessBackend {
             session.lock().chosen = chosen.clone();
             let model = common.models.get(chosen.model);
             let keep_thoughts = model.as_ref().is_none_or(|m| m.thoughts);
-            if let (Some(model), Some(effort)) = (&model, &common.effort) {
+            // A mode can have an effort of its own.
+            let effort = chosen.effort.as_ref();
+            let effort = effort.filter(|effort| common.effort.as_ref() == Some(*effort));
+            if let (Some(model), Some(effort)) = (&model, effort) {
                 warnings.extend(models::known_effort(model, effort).err());
             }
             let is_home = places::has_home(&cwd);

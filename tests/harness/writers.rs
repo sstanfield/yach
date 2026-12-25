@@ -430,6 +430,7 @@ fn it_stays_in_its_copy() {
     );
     assert!(!project.cwd().join("x.txt").exists() && !project.cwd().join(".agents").exists());
     if !seen[4].contains("ok") && cfg!(target_os = "linux") {
+        assert!(std::env::var_os("CI").is_none(), "{}", seen[4]);
         eprintln!("the rest is skipped, there is no sandbox here: {}", seen[4]);
         return;
     }

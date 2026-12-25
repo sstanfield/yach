@@ -167,8 +167,18 @@ pub const KINDS: [&str; 8] = [
 ];
 
 /// Names of the tools that are built in.
-const TOOLS: [&str; 10] = [
-    "read", "write", "edit", "grep", "find", "plan", "shell", "job", "ask", "agent",
+const TOOLS: [&str; 11] = [
+    "read",
+    "write",
+    "edit",
+    "grep",
+    "find",
+    "plan",
+    "shell",
+    "job",
+    "ask",
+    "agent",
+    "hand_over",
 ];
 
 /// The configuration file.
@@ -494,7 +504,11 @@ impl Config {
             let entry = self.server_of(model).and_then(|name| self.models.get(name));
             entry.ok_or_else(|| format!("{who} needs the model {model:?}, it is not in \"models\""))
         };
-        let entries = models.iter().map(entry).collect::<Result<Vec<_>, _>>()?;
+        let entries = match models {
+            // It works with what is chosen then.
+            [] => self.models.values().collect(),
+            models => models.iter().map(entry).collect::<Result<Vec<_>, _>>()?,
+        };
         let Some(effort) = effort.filter(|effort| *effort != DEFAULT_EFFORT) else {
             return Ok(());
         };
@@ -502,9 +516,17 @@ impl Config {
             Some(efforts) => efforts.iter().any(|(name, _)| name == effort),
             None => EFFORTS.contains(&effort),
         };
-        match entries.is_empty() || entries.iter().any(has_it) {
-            true => Ok(()),
-            false => Err(format!(
+        let is_known = match entries.as_slice() {
+            // Those that yach finds have these.
+            [] => EFFORTS.contains(&effort),
+            entries => entries.iter().any(has_it),
+        };
+        match (is_known, models) {
+            (true, _) => Ok(()),
+            (_, []) => Err(format!(
+                "{who} has the effort {effort:?}, no model has that"
+            )),
+            _ => Err(format!(
                 "{who} has the effort {effort:?}, but its model does not"
             )),
         }
@@ -1505,6 +1527,11 @@ write: [/a]
                 "modes: {plan: {model: a, effort: low}}",
                 "its model does not",
             ),
+            ("modes: {auto: {effort: hihg}}", "no model has that"),
+            (
+                "helpers: {h: {description: d, effort: hihg}}",
+                "no model has that",
+            ),
             (
                 "modes: {plan: {then: plan}}",
                 "\"then\" must be ask, edit or auto",
@@ -1662,6 +1689,11 @@ write: [/a]
                 "{\"agents\": {\n\"yach\": [\"x\"]}}",
                 2,
                 "\"yach\" is built in",
+            ),
+            (
+                "tools:\n  hand_over: {command: [x], description: d}",
+                2,
+                "\"hand_over\" is built in",
             ),
             ("{\n\"models\": 1}", 2, "\"models\" must be"),
             ("{\"models\": {\n\"a\": 1}}", 2, "\"a\" must have"),

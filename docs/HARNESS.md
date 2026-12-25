@@ -129,7 +129,7 @@ programs for it exist (4.5).
 
 ## 3. Tools
 
-[TOOLS.md](TOOLS.md) has all ten tools with their arguments and limits, for users. Here is why they
+[TOOLS.md](TOOLS.md) has all tools with their arguments and limits, for users. Here is why they
 are so.
 
 ### Layer 1: the core

@@ -816,7 +816,9 @@ fn cancel_is_quick() {
 
     // While the server thinks: it is told by the end of the connection.
     agent.prompt("more").unwrap();
+    let start = Instant::now();
     while server.bodies().len() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(20));
         std::thread::sleep(Duration::from_millis(10));
     }
     let start = Instant::now();
@@ -4659,7 +4661,9 @@ fn the_steps_of_another_mode() {
     let mut agent = project.agent(settings);
     set_mode(&mut agent, "auto");
     agent.prompt("go").unwrap();
+    let start = Instant::now();
     while server.bodies().len() < 7 {
+        assert!(start.elapsed() < Duration::from_secs(20));
         std::thread::sleep(Duration::from_millis(20));
     }
     set_mode(&mut agent, "ask");
@@ -6203,6 +6207,28 @@ fn an_image_refused_in_the_stream() {
     let mut agent = project.agent(settings);
     let (_, reason) = work(&mut agent, "yes");
     assert_eq!(reason, StopReason::Done);
+}
+
+/// The effort of the file does not matter for a model whose mode has an own one.
+#[test]
+fn the_effort_of_a_mode_at_the_start() {
+    let project = Project::new();
+    let server = steps(Vec::new());
+    let warned = |own: Option<&str>| {
+        let mut settings = server.settings();
+        settings.models[0].efforts = vec![("low".into(), serde_json::Map::new())];
+        settings.effort = Some("xhigh".into());
+        settings.mode = Mode::Plan;
+        let mode = ModeModel {
+            effort: own.map(String::from),
+            ..ModeModel::default()
+        };
+        settings.modes = vec![(Mode::Plan, mode)];
+        let (events, _) = work(&mut project.agent(settings), "yes");
+        let is_it = |event: &AgentEvent| matches!(event, AgentEvent::Warning(text) if text.contains("no effort"));
+        count(&events, is_it)
+    };
+    assert_eq!((warned(Some("low")), warned(None)), (0, 1));
 }
 
 #[path = "harness/writers.rs"]

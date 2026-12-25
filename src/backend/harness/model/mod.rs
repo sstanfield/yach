@@ -113,9 +113,9 @@ impl Model {
     }
 
     /// Another model of the same server. The size of the context is that of this one only,
-    /// unless this is no certain model.
+    /// unless this is no certain model, or the same one with its full name.
     pub fn other(&self, id: &str, context: Option<u64>) -> Self {
-        let own = self.context.filter(|_| self.id.is_empty());
+        let own = self.context.filter(|_| self.id.is_empty() || self.id == id);
         Self {
             name: format!("{}/{id}", self.server),
             id: id.into(),
@@ -144,5 +144,23 @@ impl Model {
             }
         }
         model
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `NAME/MODEL` can be the model that the entry has anyway.
+    #[test]
+    fn the_size_belongs_to_a_model() {
+        let mut entry = Model::new("local", "http://localhost/v1", "a", None).unwrap();
+        entry.context = Some(12_000);
+        assert_eq!(entry.other("a", None).context, Some(12_000));
+        assert_eq!(entry.other("a", Some(5)).context, Some(12_000));
+        assert_eq!(entry.other("b", None).context, None);
+        assert_eq!(entry.other("b", Some(5)).context, Some(5));
+        entry.id.clear();
+        assert_eq!(entry.other("b", None).context, Some(12_000));
     }
 }

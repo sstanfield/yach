@@ -130,7 +130,11 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
             None => model.key.clone(),
         };
         let id = model.model.as_deref().unwrap_or_default();
-        let mut made = model::Model::new(name, &model.url, id, key)?;
+        let made = model::Model::new(name, &model.url, id, key);
+        let mut made = made.map_err(|why| {
+            let file = config::config_path().unwrap_or_default();
+            format!("{}: the model {name:?}: {why}", file.display())
+        })?;
         made.context = model.context;
         if model.is_responses {
             made.api = model::Api::Responses;

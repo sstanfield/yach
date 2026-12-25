@@ -83,7 +83,7 @@ and yach does not change it.
 What a session starts with can be changed in it: `/model`, `/mode`, `/effort`, `/sandbox`, `/shell`
 and `/project add DIR`. `/skills` and `/mcp` show what the model has, `/jobs` the commands that run
 in the background, and `/jobs stop NUMBER` stops one. `/help` lists all commands. A session that goes on with
-`--resume` keeps the model of its last answer and added projects, and a shell that was turned off stays off. The rest is
+`--resume` keeps the model of its last answer (unless that is one of `modes`) and added projects, and a shell that was turned off stays off. The rest is
 as in the file.
 
 With `mode: auto`, `yach --print` runs commands without a question too.
@@ -106,7 +106,7 @@ They need no configuration. The model gets these files, at most 64 KiB of each:
   forgotten, and come again with the next file from there.
 - `grep`, `find` and commands do not bring them. If the first thing in a directory is a new file, the
   model gets them right after that, and is told to change what does not fit.
-- One that git ignores does not count, such as those in `node_modules`: they are about work on that
+- One in a subdirectory that git ignores does not count, such as those in `node_modules`: they are about work on that
   package.
 - One of a project that is a link has to lead to a file that is free to read, see
   [SANDBOX.md](SANDBOX.md#links).
@@ -332,7 +332,8 @@ modes:
 | `then` | Only in `plan`: `ask`, `edit` or `auto`, the mode that builds the plan, see below | You change the mode yourself |
 
 `/mode plan` takes Opus, and `/mode edit` goes back to the model and the effort from before. The conversation
-stays. `/model` works in every mode; what you take in a mode that is listed here is only until you leave it.
+stays. `/model` works in every mode; what you take in a mode that is listed here is only until you leave it, or until you come back with `--resume`
+if the last answer is from it.
 
 **One model plans, another one builds**, without a `/mode` in between:
 
@@ -562,4 +563,4 @@ Not supported: texts over several lines (`|`, `>`), anchors (`&`, `*`), tags (`!
 one document. They are errors, and never read as something else.
 
 A key that yach does not know, one that is there twice, or a wrong value is an error with the file
-and the line, and yach does not start.
+and the line (for an address or a key with the name of the model), and yach does not start.
