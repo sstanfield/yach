@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::backend::{Backend, BackendError, EventSink};
-use crate::cli::VERSION;
+use crate::cli::{VERSION, VERSION_LONG};
 use crate::clock;
 use crate::config;
 use crate::log::{self, Log};
@@ -702,6 +702,10 @@ impl App {
                     item(&option.name, current.map_or(&option.current, |c| &c.name))
                 });
                 self.show("Settings", items.collect(), 0, List::Options(options));
+            }
+            Own::Version => {
+                self.state
+                    .notice(Level::Quiet, &format!("yach {VERSION_LONG}"));
             }
             Own::Btw(text) => self.btw(text, now),
             Own::Agents => self.show_agents(now),

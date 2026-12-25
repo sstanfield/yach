@@ -663,6 +663,17 @@ fn click_the_plan() {
     t.wait_for("] fix it");
 }
 
+/// More than the line at the start: also how it was built.
+#[test]
+fn the_version_is_shown() {
+    skip_without_tmux!();
+    let t = Tmux::demo((120, 30));
+    t.prompt("/version");
+    let screen = t.wait_for("debug build");
+    let version = concat!("yach ", env!("CARGO_PKG_VERSION"));
+    assert_eq!(screen.matches(version).count(), 2, "{screen}");
+}
+
 /// Hidden thoughts leave nothing behind, not for the keyboard and not in what is
 /// copied.
 #[test]

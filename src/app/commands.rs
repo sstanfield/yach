@@ -36,6 +36,7 @@ pub enum Own {
     /// Go through the places with this text.
     Find(String),
     Restart,
+    Version,
 }
 
 const HELP: &[(&str, &str)] = &[
@@ -76,6 +77,7 @@ const HELP: &[(&str, &str)] = &[
         "/restart",
         "stop the agent, start it again and load the session",
     ),
+    ("/version", "show which yach this is, and how it was built"),
     ("/quit", "leave yach"),
 ];
 
@@ -144,6 +146,7 @@ pub fn parse(prompt: &str) -> Option<Result<Own, String>> {
         "stop" => alone(Own::Stop),
         "status" => alone(Own::Status),
         "restart" => alone(Own::Restart),
+        "version" => alone(Own::Version),
         "mode" => Ok(Own::Option("mode", text)),
         "sandbox" => Ok(Own::Option("sandbox", text)),
         "model" => Ok(Own::Option("model", text)),

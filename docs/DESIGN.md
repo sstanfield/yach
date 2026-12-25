@@ -584,6 +584,7 @@ with `i` or `n`, for insert and normal mode.
 | `/copy [code]` | Copy the last answer, or the last code block |
 | `/save [file]` | Write the whole transcript as Markdown, unfolded, with mode 0600. Asks before it overwrites a file. |
 | `/restart` | Stop the agent, start another one and load the session |
+| `/version` | What `yach --version` prints, as a line in the transcript |
 | `/quit` | Leave |
 | `/find text` | Go through the places with this text, from the last one up. Unfolds what it is in. Capitals count only if there are some. |
 
