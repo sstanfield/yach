@@ -26,6 +26,11 @@ pub fn one_start() -> MutexGuard<'static, ()> {
     STARTING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The user that this process belongs to, as files have it.
+pub fn user() -> u32 {
+    sys::user()
+}
+
 /// A child process in a session of its own.
 #[derive(Debug)]
 pub struct Process {

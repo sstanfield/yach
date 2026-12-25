@@ -8,7 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use crate::sys;
+use crate::process;
 
 pub const CLANG_CACHE: &str = "CLANG_MODULE_CACHE_PATH";
 
@@ -125,7 +125,7 @@ pub fn keep_temp(dir: &Path) -> Result<(), String> {
     // Others can write next to it.
     let data = dir.symlink_metadata();
     let data = data.map_err(|err| failed(&err.to_string()))?;
-    match data.is_dir() && data.uid() == sys::user() {
+    match data.is_dir() && data.uid() == process::user() {
         true => Ok(()),
         false => Err(failed("it belongs to somebody else now")),
     }
