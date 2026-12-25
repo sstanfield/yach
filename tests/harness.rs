@@ -4277,11 +4277,26 @@ fn an_active_command_turns_in_a_terminal() {
     // On the line of the command, and in the status line.
     let marks = ['◐', '◓', '◑', '◒'];
     let start = Instant::now();
-    for mark in marks.iter().chain(&marks) {
-        t.wait("two marks", |screen| screen.matches(*mark).count() == 2);
+    // The marks that were seen, each with a time before it came and one after that.
+    let mut seen: Vec<(char, Instant, Instant)> = Vec::new();
+    let mut before = start;
+    loop {
+        let now = Instant::now();
+        let screen = t.screen();
+        let mark = marks.iter().find(|m| screen.matches(**m).count() == 2);
+        if let Some(mark) = mark.filter(|m| seen.last().is_none_or(|last| last.0 != **m)) {
+            seen.push((*mark, before, Instant::now()));
+        }
+        before = now;
+        // Three turns take 0.6 s. With the clock, once a second, they would be 3 s. A slow
+        // machine does not see all of them, so any three will do.
+        let mut turns = seen.windows(4).skip(1);
+        if turns.any(|some| some[3].2 - some[0].1 < Duration::from_millis(2500)) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "{seen:?}");
+        std::thread::sleep(Duration::from_millis(10));
     }
-    // Two rounds are 1.6 s. With the clock, once a second, they would be 7 s at least.
-    assert!(start.elapsed() < Duration::from_secs(5));
     fs::write(project.cwd().join("go"), "").unwrap();
     t.wait_for("an answer");
     let screen = t.wait_for("idle");
