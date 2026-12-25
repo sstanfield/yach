@@ -364,6 +364,20 @@ fn bad_in_a_call() {
     }
 }
 
+/// The protocol of 2025-03-26 can have answers in a list.
+#[test]
+fn a_batch() {
+    let project = Project::new();
+    let server = steps(vec![vec![call("echo", "hi")]]);
+    let mut settings = server.settings();
+    let mut entry = project.entry("batch");
+    entry.timeout = Duration::from_secs(5);
+    settings.servers = vec![entry];
+    let mut agent = project.agent(settings);
+    work(&mut agent, "go", "yes");
+    assert_eq!(results(&server), ["hi"]);
+}
+
 /// H3, and nothing is left when yach ends.
 #[test]
 fn cancelled_and_stopped() {

@@ -682,26 +682,28 @@ fn read(stdout: ChildStdout, shared: &Mutex<Shared>) -> String {
             Err(err) => return format!("its output cannot be read: {err}"),
         }
         // Some print other things too, those are not for us.
-        let message = rpc::parse(&line);
+        let messages = rpc::parse_batch(&line);
         let mut shared = lock(shared);
         shared.flood += line.len() + 1;
-        match message {
-            Ok(Message::Response { id, result }) => {
-                let sender = id.as_u64().and_then(|id| shared.waiting.remove(&id));
-                if let Some(sender) = sender {
-                    shared.flood = 0;
-                    let _ = sender.send(result);
+        for message in messages {
+            match message {
+                Ok(Message::Response { id, result }) => {
+                    let sender = id.as_u64().and_then(|id| shared.waiting.remove(&id));
+                    if let Some(sender) = sender {
+                        shared.flood = 0;
+                        let _ = sender.send(result);
+                    }
                 }
+                // Only in the old protocol. We have said that we can do none of it.
+                Ok(Message::Request { id, method, .. }) => {
+                    let answer = match method.as_str() {
+                        "ping" => rpc::response(&id, json!({})),
+                        _ => rpc::error_response(&id, rpc::METHOD_NOT_FOUND, "yach cannot do this"),
+                    };
+                    shared.send(answer);
+                }
+                Ok(Message::Notification { .. }) | Err(_) => {}
             }
-            // Only in the old protocol. We have said that we can do none of it.
-            Ok(Message::Request { id, method, .. }) => {
-                let answer = match method.as_str() {
-                    "ping" => rpc::response(&id, json!({})),
-                    _ => rpc::error_response(&id, rpc::METHOD_NOT_FOUND, "yach cannot do this"),
-                };
-                shared.send(answer);
-            }
-            Ok(Message::Notification { .. }) | Err(_) => {}
         }
         if shared.flood > MAX_FLOOD {
             return format!("it sent over {} MiB without an answer", MAX_FLOOD >> 20);

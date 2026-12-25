@@ -650,12 +650,13 @@ impl Helper {
         self.client.tell(Role::User, task.into());
         let mut last = VecDeque::new();
         let most = self.client.common.helper_steps;
-        for step in 1..=most {
+        let (mut step, mut is_last) = (1, false);
+        while step <= most {
             self.work.step(step);
             if self.until.is_some_and(|until| Instant::now() >= until) {
                 return Err(no_answer("the time for this turn is over"));
             }
-            if step == most {
+            if step == most && !std::mem::replace(&mut is_last, true) {
                 context.add(&Entry::Note(LAST_STEP.into()), true);
             }
             let room = room(&model);
@@ -690,6 +691,8 @@ impl Helper {
                 }
                 reply => reply.map_err(why)?,
             };
+            // Only now: a server that did not answer costs none.
+            step += 1;
             if let Some(count) = reply.count {
                 self.tokens.total += count.read + count.written;
                 self.tokens.written += count.written;

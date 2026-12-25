@@ -591,7 +591,9 @@ Work should go on without the user as far as it can. In every mode:
 
 - A server that is away or busy: try again with growing pauses, for up to an hour after the first failure. It can say so in
   the middle of an answer too, when it is too late for a status. One
-  that has never answered gets 3 tries: its address may be wrong.
+  that has never answered gets 3 tries: its address may be wrong. "Busy" (429, 503, 529) is an answer too.
+  When a part of the answer was already shown, the user is told each time, as it comes again from the start. With
+  `--print` both are on stdout, and stderr says why.
 - A full context: compact and go on.
 - A loop: first tell the model, stop only if it goes on.
 

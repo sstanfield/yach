@@ -61,6 +61,8 @@ pub struct Client {
     pub work: Option<Arc<Work>>,
     /// What the user has seen of an answer that was cancelled.
     pub partial: Option<String>,
+    /// The user has seen text of this answer.
+    pub has_shown: bool,
 }
 
 impl Client {
@@ -76,6 +78,7 @@ impl Client {
             is_helper: true,
             work: Some(Arc::clone(work)),
             partial: None,
+            has_shown: false,
         }
     }
 
@@ -140,10 +143,10 @@ impl Client {
                 work.tries_again();
             }
             let text = format!("{why}. Trying again in {:.0} s", pause.as_secs_f32().ceil());
-            // The user needs to know once.
-            self.send(match tries {
-                1 => AgentEvent::Warning(text),
-                _ => AgentEvent::Log(text),
+            // The user needs to know once, and why the answer starts again after a part of it.
+            self.send(match tries == 1 || self.has_shown {
+                true => AgentEvent::Warning(text),
+                false => AgentEvent::Log(text),
             });
             let until = Instant::now() + pause;
             loop {
@@ -191,6 +194,7 @@ impl Client {
             tap(Way::ToAgent, body);
         }
         self.next_message += 1;
+        self.has_shown = false;
         let answer = http::post(
             &model.target,
             model.api.path(),
@@ -237,13 +241,19 @@ impl Client {
             }
             match (piece, &mut refusal) {
                 (Piece::Status(200..=299, _), _) => {}
-                (Piece::Status(status, later), _) => refusal = Some((status, later, Vec::new())),
+                (Piece::Status(status, later), _) => {
+                    // It is the right address, and it says itself that it will come back.
+                    self.has_worked |= matches!(status, 429 | 503 | 529);
+                    refusal = Some((status, later, Vec::new()));
+                }
                 (Piece::Data(part), Some((_, _, text))) => {
                     let room = (64 * 1024_usize).saturating_sub(text.len());
                     text.extend(part.into_iter().take(room));
                 }
                 (Piece::Data(part), None) => {
                     let deltas = parser.feed(&part).map_err(|fault| failure(model, fault))?;
+                    // Not every page with the status 200 is from a model.
+                    self.has_worked |= !deltas.is_empty();
                     self.show(deltas);
                     if parser.is_done() {
                         return self.complete(model, parser);
@@ -257,7 +267,7 @@ impl Client {
         }
     }
 
-    fn complete(&self, model: &Model, parser: Parser) -> Result<Reply, Failure> {
+    fn complete(&mut self, model: &Model, parser: Parser) -> Result<Reply, Failure> {
         let (reply, deltas) = parser.finish().map_err(|fault| failure(model, fault))?;
         self.show(deltas);
         Ok(reply)
@@ -283,12 +293,13 @@ impl Client {
         });
     }
 
-    fn show(&self, deltas: Vec<Delta>) {
+    fn show(&mut self, deltas: Vec<Delta>) {
         for delta in deltas {
             let (role, text) = match delta {
                 Delta::Text(text) => (Role::Agent, text),
                 Delta::Thought(text) => (Role::Thought, text),
             };
+            self.has_shown |= role == Role::Agent;
             if self.is_helper {
                 self.tell(role, text.clone());
             }
@@ -343,7 +354,8 @@ fn refused(model: &Model, status: u16, later: Option<Duration>, body: &[u8]) -> 
         400 | 413 | 422 | 500 if chat::is_too_long(&said) => Failure::TooLong(format!(
             "{server} says that the context is too long: {said}"
         )),
-        408 | 429 | 500 | 502..=504 | 529 => {
+        // From 520 on they are of proxies whose server is away or slow.
+        408 | 429 | 500 | 502..=504 | 520..=524 | 529 => {
             Failure::Later(format!("{server} cannot answer now: {said}"), later)
         }
         401 | 403 => Failure::Final(format!(

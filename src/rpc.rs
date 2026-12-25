@@ -36,7 +36,19 @@ pub enum Message {
 
 /// Parse one line. The error says what is wrong with it, without its content.
 pub fn parse(line: &[u8]) -> Result<Message, String> {
-    let value: Value = serde_json::from_slice(line).map_err(|err| format!("not JSON: {err}"))?;
+    message(serde_json::from_slice(line).map_err(|err| format!("not JSON: {err}"))?)
+}
+
+/// The messages of a line that can be a batch. Only the MCP of 2025-03-26 has them.
+pub fn parse_batch(line: &[u8]) -> Vec<Result<Message, String>> {
+    match serde_json::from_slice(line) {
+        Ok(Value::Array(all)) => all.into_iter().map(message).collect(),
+        Ok(one) => vec![message(one)],
+        Err(err) => vec![Err(format!("not JSON: {err}"))],
+    }
+}
+
+fn message(value: Value) -> Result<Message, String> {
     let Value::Object(mut object) = value else {
         return Err("not a JSON object".into());
     };

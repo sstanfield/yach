@@ -318,15 +318,20 @@ fn parse(text: &str) -> Result<Skill, String> {
         description.truncate(description.floor_char_boundary(MAX_DESCRIPTION));
     }
     Ok(Skill {
-        name: field("name"),
+        // No name has a comment in it, a description may well.
+        name: field("name").map(|name| without_comment(&name).into()),
         description,
         is_for_user: field("disable-model-invocation").is_some_and(|value| {
-            let value = value.split(" #").next().unwrap_or_default().trim();
+            let value = without_comment(&value);
             ["true", "on", "yes"]
                 .iter()
                 .any(|yes| value.eq_ignore_ascii_case(yes))
         }),
     })
+}
+
+fn without_comment(value: &str) -> &str {
+    value.split(" #").next().unwrap_or_default().trim()
 }
 
 /// A value on one line: a text, one in quotes, or a block with `>` or `|`.
@@ -343,7 +348,14 @@ fn value(parts: &[&str]) -> String {
         .chain(rest)
         .flat_map(|line| line.split_whitespace());
     let text = words.collect::<Vec<_>>().join(" ");
-    let inner = |quote: char| text.strip_prefix(quote)?.strip_suffix(quote);
+    let inner = |quote: char| {
+        let text = text.strip_prefix(quote)?;
+        // After the last quote there can be a comment.
+        let comments = text.match_indices(" #").map(|(at, _)| &text[..at]);
+        std::iter::once(text)
+            .chain(comments)
+            .find_map(|text| text.trim_end().strip_suffix(quote))
+    };
     let text = match (is_block, inner('"'), inner('\'')) {
         (false, Some(inner), _) => inner.replace("\\\"", "\""),
         (false, _, Some(inner)) => inner.replace("''", "'"),
@@ -383,6 +395,12 @@ mod tests {
                 "one two",
             ),
             ("description: > 5 files", None, "> 5 files"),
+            (
+                "name: deploy # ours\ndescription: \"Ship #1 it\" # x",
+                Some("deploy"),
+                "Ship #1 it",
+            ),
+            ("description: 'a' # b # c", None, "a"),
             ("tools: [a,\n  b]\ndescription: d\nname:", None, "d"),
         ] {
             let skill = parse(&format!("---\n{text}\n---\nbody: x")).unwrap();

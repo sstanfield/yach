@@ -62,12 +62,13 @@ pub fn tools(
         let name = full_name(&entry.name, &tool.name);
         let end = tool.description.floor_char_boundary(MAX_DESCRIPTION);
         tool.description.truncate(end);
-        size += tool.description.len() + tool.input.to_string().len();
+        let more = tool.description.len() + tool.input.to_string().len();
         let problem = if !known.insert(name.clone()) {
             "another one has the same name after it was shortened"
-        } else if size > MAX_SERVER {
+        } else if size + more > MAX_SERVER {
             "the descriptions are too long"
         } else {
+            size += more;
             tools.push(Remote {
                 spec: Spec {
                     name,
@@ -249,6 +250,21 @@ fn part(part: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One that is too long is left out, and only that one.
+    #[test]
+    fn a_huge_tool() {
+        let one = |name: &str, size: usize| Described {
+            name: name.into(),
+            description: "d".into(),
+            input: json!({"properties": {"x": {"description": "y".repeat(size)}}}),
+        };
+        let described = vec![one("a", 300_000), one("b", 1), one("c", 1)];
+        let entry = Entry::new("s", Vec::new());
+        let (tools, warnings) = super::tools(&entry, described, &Arc::new(Servers::new()));
+        let names: Vec<_> = tools.iter().map(Remote::name).collect();
+        assert_eq!((names, warnings.len()), (vec!["b", "c"], 1));
+    }
 
     #[test]
     fn names_and_choices() {

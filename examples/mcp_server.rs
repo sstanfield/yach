@@ -48,7 +48,14 @@ fn receive() -> Value {
 }
 
 fn answer(id: &Value, result: Value) {
-    send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    let message = json!({"jsonrpc": "2.0", "id": id, "result": result});
+    match std::env::args().nth(1).as_deref() {
+        Some("batch") => {
+            let note = json!({"jsonrpc": "2.0", "method": "notifications/message"});
+            send(&json!([note, message]));
+        }
+        _ => send(&message),
+    }
 }
 
 fn refuse(id: &Value, code: i64, message: &str) {
@@ -103,10 +110,10 @@ fn main() {
             forever();
         }
         assert!(first["params"]["capabilities"].is_object());
-        let version = if mode == "future" {
-            "2099-01-01"
-        } else {
-            "2025-06-18"
+        let version = match mode.as_str() {
+            "future" => "2099-01-01",
+            "batch" => "2025-03-26",
+            _ => "2025-06-18",
         };
         let info = json!({"name": "test", "version": "1"});
         let result =

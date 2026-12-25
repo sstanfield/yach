@@ -1390,11 +1390,37 @@ fn a_server_with_problems() {
     let (events, reason) = work(&mut agent, "");
     assert_eq!(
         (reason, warnings(&events)),
-        (StopReason::Done, 1),
+        // One at first, and one for the half answer.
+        (StopReason::Done, 2),
         "{events:?}"
     );
     let bodies = server.bodies();
     assert!(bodies[1..].iter().all(|body| *body == bodies[1]) && bodies.len() == 6);
+
+    // Busy from the start, for longer than an address that may be wrong gets.
+    let busy = |status| vec![Say::Status(status, r#"{"error": {"message": "Loading"}}"#)];
+    let half = vec![Say::Text("half of"), Say::Drop];
+    let more = [vec![Say::Drop], vec![Say::Drop]];
+    for first in [
+        vec![busy(503); 5],
+        vec![busy(429); 5],
+        [&[half.clone(), half][..], &more].concat(),
+    ] {
+        let count = first.len();
+        // Text that was seen comes again, so the user is told each time.
+        let told = if count == 4 { 2 } else { 1 };
+        let server = steps(first);
+        let mut agent = project.agent(server.settings());
+        let (events, reason) = work(&mut agent, "");
+        assert_eq!((reason, warnings(&events)), (StopReason::Done, told));
+        assert_eq!(server.bodies().len(), count + 1);
+    }
+    // A proxy that does not reach its server.
+    for status in 520..=524 {
+        let server = steps(vec![busy(status)]);
+        let mut agent = project.agent(server.settings());
+        assert_eq!(work(&mut agent, "").1, StopReason::Done, "{status}");
+    }
 
     // Errors that another try does not change. The session goes on after them.
     for (status, body, part) in [
@@ -5357,6 +5383,34 @@ fn named(server: &ModelServer, name: &str) -> Model {
 }
 
 /// Two servers for the helper that gets the tasks that name nobody.
+/// A server without an answer costs a helper none of its steps.
+#[test]
+fn another_model_at_the_last_step() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a.txt"), "word").unwrap();
+    let requests = AtomicUsize::new(0);
+    let a = ModelServer::start(move |_| match requests.fetch_add(1, Ordering::Relaxed) {
+        0 => vec![read("a.txt")],
+        _ => vec![Say::Status(503, "busy")],
+    });
+    let b = ModelServer::start(|_| vec![Say::Text("found")]);
+    let main = steps(vec![vec![helper("x")]]);
+    let mut settings = with_pool(&main, [&a, &b], Pick::Order);
+    settings.helper_steps = 2;
+    let mut agent = project.agent(settings);
+    work(&mut agent, "yes");
+    assert_eq!(results(&main), ["found"]);
+    let bodies = b.bodies();
+    assert_eq!(bodies.len(), 1);
+    // It is told once that this is the last step.
+    assert_eq!(
+        bodies[0].matches("your last step").count(),
+        1,
+        "{}",
+        bodies[0]
+    );
+}
+
 fn with_pool(main: &ModelServer, pool: [&ModelServer; 2], pick: Pick) -> Settings {
     let mut settings = main.settings();
     let mut helper = HelperEntry::new("scout", "a", "for searches");
