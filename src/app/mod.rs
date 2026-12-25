@@ -304,8 +304,9 @@ enum List {
     Help(Vec<Option<String>>),
     /// Whether to overwrite this file.
     Overwrite(PathBuf),
-    /// Whether to delete the session with this index. The others are for the list after that.
-    Delete(Vec<SessionSummary>, usize),
+    /// Whether to delete the session with this index. The others, and what the user has searched,
+    /// are for the list after that.
+    Delete(Vec<SessionSummary>, usize, String),
 }
 
 /// Characters of a title in the list of tasks.
@@ -354,6 +355,7 @@ impl App {
             if self.state.ignores_cancel(now) {
                 let text = "the agent does not stop, /restart kills it";
                 self.state.notice(Level::Error, text);
+                self.say_if_hidden(text, now);
             }
             // A frame now, or as soon as the last one is old enough.
             let rest = last_frame.map_or(Duration::ZERO, |last| {
@@ -493,12 +495,10 @@ impl App {
                     self.ui.stop_picking();
                 }
             }
-            // The transcript that has it is not on the screen.
-            AgentEvent::Warning(text) if self.state.side.is_some() => {
-                self.ui.say(SafeText::one_line(text).as_str(), now);
-            }
+            AgentEvent::Warning(text) => self.say_if_hidden(text, now),
             AgentEvent::Sessions(sessions) if self.waits_for_sessions() => {
-                self.show_sessions(sessions.clone(), 0);
+                let typed = self.ui.picking().unwrap_or_default().0;
+                self.show_sessions(sessions.clone(), 0, &typed);
             }
             AgentEvent::Deleted(id) => self.is_deleted(id, now),
             _ => {}
@@ -516,6 +516,10 @@ impl App {
         // The event may close the side conversation.
         self.take_left();
         self.state.apply(event, now);
+        if is_failure && let Some(block) = self.state.blocks.last() {
+            let text = block.text().to_string();
+            self.say_if_hidden(&text, now);
+        }
         if before != self.state.session
             && let Some(session) = before.filter(|_| self.state.session.is_some())
         {
@@ -967,6 +971,13 @@ impl App {
         (items, views)
     }
 
+    /// Something that is in the transcript, which is not on the screen now.
+    fn say_if_hidden(&mut self, text: &str, now: Instant) {
+        if self.state.side.is_some() || self.ui.watching().is_some() {
+            self.ui.say(SafeText::one_line(text).as_str(), now);
+        }
+    }
+
     fn waits_for_sessions(&self) -> bool {
         self.ui.is_picking() && matches!(self.list, Some(List::NoSessions))
     }
@@ -989,25 +1000,50 @@ impl App {
         let title = session.title.as_deref().unwrap_or(&session.id.0);
         let title = format!("Delete for good: {title}");
         let sessions = sessions.clone();
+        let typed = self.ui.picking().unwrap_or_default().0;
         let items = vec![item("No", ""), item("Yes, delete it", "")];
-        self.show(&title, items, 0, List::Delete(sessions, index));
+        self.show(&title, items, 0, List::Delete(sessions, index, typed));
     }
 
     fn is_deleted(&mut self, id: &SessionId, now: Instant) {
-        self.ui.say("the session is deleted", now);
-        if !self.ui.is_picking() {
+        let picking = self.ui.picking();
+        let sessions = match self.list.as_mut().filter(|_| picking.is_some()) {
+            Some(List::Sessions(sessions) | List::Delete(sessions, ..)) => sessions,
+            _ => return self.ui.say("the session is deleted", now),
+        };
+        let Some(gone) = sessions.iter().position(|session| session.id == *id) else {
             return;
-        }
-        if let Some(List::Sessions(mut sessions)) =
-            self.list.take_if(|list| matches!(list, List::Sessions(_)))
-        {
-            let at = sessions.iter().position(|session| session.id == *id);
-            sessions.retain(|session| session.id != *id);
-            self.show_sessions(sessions, at.unwrap_or(0));
+        };
+        let title = sessions.remove(gone).title.unwrap_or_else(|| id.0.clone());
+        let title = SafeText::one_line(&title);
+        self.ui.say(format!("the session is deleted: {title}"), now);
+        // The user may have gone on to another one, or be asked about it.
+        let after = |at: usize| at - usize::from(at > gone);
+        match (self.list.take(), picking) {
+            (Some(List::Sessions(sessions)), Some((typed, chosen))) => {
+                let at = chosen.map_or(0, after);
+                self.show_sessions(sessions, at, &typed);
+                let is_empty = self
+                    .ui
+                    .picking()
+                    .is_some_and(|(_, chosen)| chosen.is_none());
+                if let Some(List::Sessions(sessions)) = self.list.take_if(|_| is_empty) {
+                    // It was the last one that the user has searched.
+                    self.show_sessions(sessions, at, "");
+                }
+            }
+            (Some(List::Delete(sessions, at, typed)), _) if at == gone => {
+                self.show_sessions(sessions, at, &typed);
+            }
+            (Some(List::Delete(sessions, at, typed)), _) => {
+                self.list = Some(List::Delete(sessions, after(at), typed));
+            }
+            (list, _) => self.list = list,
         }
     }
 
-    fn show_sessions(&mut self, sessions: Vec<SessionSummary>, chosen: usize) {
+    /// The list with the text that the user has typed to search in it.
+    fn show_sessions(&mut self, sessions: Vec<SessionSummary>, chosen: usize, typed: &str) {
         let ours = &self.state.cwd;
         let items = sessions.iter().map(|session| {
             // To the minute, the rest is noise.
@@ -1034,8 +1070,8 @@ impl App {
             Some(all) if all > 0 => format!("Sessions, {}", megabytes(all)),
             _ => "Sessions".into(),
         };
-        let chosen = chosen.min(items.len().saturating_sub(1));
-        let mut picker = Picker::new(&title, items, chosen);
+        let mut picker = Picker::new(&title, items, 0);
+        picker.search(typed, chosen);
         picker.can_delete = self.state.features.delete_sessions;
         self.ui.pick(picker);
         self.list = Some(List::Sessions(sessions));
@@ -1064,7 +1100,7 @@ impl App {
                     self.save(path, true, now);
                 }
             }
-            Some(List::Delete(sessions, at)) => {
+            Some(List::Delete(sessions, at, typed)) => {
                 if index == 1
                     && let Some(session) = sessions.get(at)
                 {
@@ -1072,7 +1108,7 @@ impl App {
                     self.submit(Command::DeleteSession { id }, now);
                 }
                 // It goes from the list when it is gone.
-                self.show_sessions(sessions, at);
+                self.show_sessions(sessions, at, &typed);
             }
             Some(List::Status(fields)) => {
                 let field = fields.get(index);

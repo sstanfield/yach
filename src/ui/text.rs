@@ -51,6 +51,8 @@ pub fn clusters(line: &str) -> impl Iterator<Item = Cluster<'_>> {
 
 /// The length of the first cluster in bytes.
 fn cluster_len(text: &str) -> usize {
+    // Only these become one with others. Letters would be hidden, as one is drawn in two columns.
+    let is_picture = |c| matches!(c, '\u{2190}'..='\u{2bff}' | '\u{1f000}'..='\u{1faff}');
     let is_flag = |c| ('\u{1f1e6}'..='\u{1f1ff}').contains(&c);
     let mut chars = text.char_indices();
     let Some((_, first)) = chars.next() else {
@@ -59,7 +61,7 @@ fn cluster_len(text: &str) -> usize {
     let mut joined = false;
     let mut flag = is_flag(first);
     for (at, c) in chars {
-        let belongs = joined
+        let belongs = (joined && is_picture(first) && is_picture(c))
             || c == '\u{200d}'
             || (flag && is_flag(c))
             // Marks, variation selectors and skin tones.
@@ -360,6 +362,27 @@ fn row_end(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_joiner_hides_nothing() {
+        let all = |text| {
+            clusters(text)
+                .map(|c| (c.text, c.width))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            all("a\u{200d}b\u{200d}\tc"),
+            [("a\u{200d}", 1), ("b\u{200d}", 1), ("\t", 6), ("c", 1)]
+        );
+        for one in [
+            "\u{1f469}\u{200d}\u{1f4bb}",
+            "\u{2764}\u{fe0f}\u{200d}\u{1f525}",
+            "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "\u{1f469}\u{1f3fd}\u{200d}\u{2695}\u{fe0f}",
+        ] {
+            assert_eq!(all(one), [(one, 2)]);
+        }
+    }
 
     fn layout(width: usize, wrap: Wrap) -> Layout<'static> {
         Layout {

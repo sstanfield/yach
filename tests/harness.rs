@@ -2925,6 +2925,45 @@ fn a_question_in_a_terminal() {
     assert_eq!(results(&server)[1], "The user answers: stop");
 }
 
+/// The old prompts are there for an answer too, but one that waits for its turn still runs.
+#[test]
+fn an_old_prompt_as_an_answer() {
+    skip_without_tmux!();
+    let project = Project::new();
+    let go = project.0.join("go");
+    let is_there = go.clone();
+    let script = Mutex::new(vec![vec![question("Which?", &["one"])]].into_iter());
+    let server = ModelServer::start(move |_| {
+        let start = Instant::now();
+        while !is_there.exists() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let next = script.lock().unwrap().next();
+        next.unwrap_or_else(|| vec![Say::Text("end")])
+    });
+    let t = Tmux::new((60, 16), &in_shell(&project, &server));
+    t.wait_for("idle");
+    t.prompt("begin");
+    t.prompt("!echo x > made");
+    fs::write(&go, "").unwrap();
+    t.wait_for("2. Write an answer");
+    std::thread::sleep(Duration::from_millis(800));
+    t.keys(&["2"]);
+    t.wait_for("Enter sends the answer");
+    t.keys(&["Up"]);
+    let screen = t.wait_for("> !echo x > made");
+    assert!(!screen.contains("not queued"), "{screen}");
+    t.keys(&["C-u"]);
+    t.typed("mine");
+    t.keys(&["Enter"]);
+    let start = Instant::now();
+    while !project.cwd().join("made").exists() {
+        assert!(start.elapsed() < Duration::from_secs(20), "{}", t.screen());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(results(&server), ["The user answers: mine"]);
+}
+
 /// Whether a request is one of a helper.
 fn is_helper(body: &str) -> bool {
     offered(body) == ["read", "write", "edit", "grep", "find"]
@@ -4735,16 +4774,19 @@ fn deleting_in_a_terminal() {
     t.keys(&["C-d"]);
     let screen = t.wait_for("Delete for good: the second words");
     assert!(screen.contains("> No"), "{screen}");
-    // Enter alone does nothing.
+    // Enter alone does nothing, and what was typed to search stays.
     t.keys(&["Enter"]);
-    t.wait_for("> the second words");
+    let screen = t.wait_for("> the second words");
+    assert!(screen.contains("search: second"), "{screen}");
+    assert!(!screen.contains("the third words"), "{screen}");
     assert_eq!(count(), 4);
     t.keys(&["DC"]);
     t.wait_for("Delete for good: the second words");
     t.keys(&["Down", "Enter"]);
-    t.wait_for("the session is deleted");
+    t.wait_for("the session is deleted: the second words");
+    // Nothing is left of the search, so all are there again.
     let screen = t.wait("the list without it", |s| {
-        !s.contains("second") && s.contains("> the first")
+        !s.contains("> the second") && s.contains("> the first")
     });
     assert!(screen.contains("the third words"), "{screen}");
     assert_eq!(count(), 3);

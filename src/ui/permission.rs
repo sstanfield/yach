@@ -51,6 +51,38 @@ fn with_returns(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\u{fffd}")
 }
 
+fn columns(text: &str) -> usize {
+    text::clusters(text).map(|cluster| cluster.width).sum()
+}
+
+/// A text without its middle, if that is needed to fit: what an answer allows is said at its end.
+fn without_middle(text: &str, width: usize, look: Look) -> String {
+    if columns(text) <= width {
+        return text.into();
+    }
+    let gap = look.symbol("…", "...");
+    let room = width.saturating_sub(columns(gap));
+    let all: Vec<_> = text::clusters(text).collect();
+    let fit = |clusters: &mut dyn Iterator<Item = &text::Cluster>, mut room: usize| {
+        let fits = |cluster: &&text::Cluster| match room.checked_sub(cluster.width) {
+            Some(left) => {
+                room = left;
+                true
+            }
+            None => false,
+        };
+        clusters.take_while(fits).count()
+    };
+    let end = fit(&mut all.iter().rev(), room.div_ceil(2));
+    let start = fit(&mut all.iter(), room / 2);
+    let (start, end) = (all.iter().take(start), all.iter().skip(all.len() - end));
+    let part = |part: &mut dyn Iterator<Item = &text::Cluster>| -> String {
+        part.map(|cluster| cluster.text).collect()
+    };
+    let (mut start, mut end) = (start, end);
+    format!("{}{gap}{}", part(&mut start), part(&mut end))
+}
+
 /// The details of a request as text, and the style from a byte on. With the title if it is given.
 fn details(ask: &Ask, title: Option<&str>) -> (String, Marks) {
     let details = &ask.ask.details;
@@ -153,11 +185,26 @@ impl Panel {
             },
         )];
 
-        let (text, marks) = match question {
+        let (mut text, mut marks) = match question {
             Some(text) => (SafeText::new(text).as_str().into(), Marks::default()),
             // Some agents say what they want to do only there.
             None => details(ask, (!fits && !has_all(ask, whole)).then_some(whole)),
         };
+        let names = ask.ask.options.iter().map(|option| option.name.as_str());
+        let names = names.chain(question.map(|_| WRITE)).enumerate();
+        let names =
+            names.map(|(index, name)| format!("{}. {}", index + 1, SafeText::one_line(name)));
+        let names: Vec<_> = names.collect();
+        let width_of_name = width.saturating_sub(2);
+        // Those that do not fit are here as a whole, or nobody would know what they allow.
+        marks.style(text.len(), Style::PLAIN);
+        for name in names.iter().filter(|name| columns(name) > width_of_name) {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(name);
+            text.push('\n');
+        }
         let mut wrapped: Vec<Row> = Vec::new();
         text::wrap(
             &text,
@@ -197,10 +244,9 @@ impl Panel {
             rows.push(row(&hint, Style::DIM));
         }
         self.options = (rows.len(), options);
-        let names = ask.ask.options.iter().map(|option| option.name.as_str());
-        for (index, name) in names.chain(question.map(|_| WRITE)).enumerate() {
-            let name = SafeText::one_line(name);
-            rows.push(row(&format!("  {}. {name}", index + 1), Style::PLAIN));
+        for name in &names {
+            let name = without_middle(name, width_of_name, look);
+            rows.push(row(&format!("  {name}"), Style::PLAIN));
         }
         rows.truncate(height.max(1));
         self.options.1 = rows.len().saturating_sub(self.options.0);
@@ -323,6 +369,30 @@ mod tests {
         assert!(!panel.shows(0));
         panel.draw(&ask, 1, Instant::now(), (30, Panel::least(&ask)), LOOK);
         assert!(panel.shows(1));
+    }
+
+    /// What an answer allows can be read, however long a path in it is.
+    #[test]
+    fn long_answers() {
+        let mut ask = ask(1, "ls");
+        let long = format!(
+            "Allow to read all of /{}/deep in this session",
+            "日本/".repeat(20)
+        );
+        ask.ask.options[0].name = long.clone();
+        let rows = Panel::default().draw(&ask, 1, Instant::now(), (50, 20), LOOK);
+        let last = &rows[rows.len() - 2];
+        assert!(last.contains("1. Allow to read"), "{rows:?}");
+        assert!(
+            last.contains("…") && last.contains("/deep in this session"),
+            "{rows:?}"
+        );
+        let all: String = rows[2..rows.len() - 2]
+            .iter()
+            .map(|row| row.trim_start().trim_end_matches("\x1b[K"))
+            .collect();
+        assert!(all.contains(&long), "{all}");
+        assert!(rows[rows.len() - 1].contains("2. no"), "{rows:?}");
     }
 
     #[test]

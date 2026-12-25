@@ -212,7 +212,9 @@ fn main() {
             "initialize" if mode == "mute" => continue,
             "initialize" => json!({
                 "protocolVersion": if mode == "v2" { 2 } else { 1 },
-                "agentCapabilities": {"loadSession": true, "sessionCapabilities": {"list": {}}},
+                "agentCapabilities": {"loadSession": true, "sessionCapabilities":
+                    if mode == "slow-list" { json!({"list": {}, "delete": {}}) }
+                    else { json!({"list": {}}) }},
                 "agentInfo": {"name": "fake", "version": "1"},
                 "_meta": {"steering": {"supported": mode == "steer"}},
                 "authMethods": [{"id": "x", "name": "X", "description": "Run `fake login`"}],
@@ -231,6 +233,16 @@ fn main() {
                 let error = json!({"code": -32603, "message": "the disk is gone"});
                 send(json!({"jsonrpc": "2.0", "id": id, "error": error}));
                 continue;
+            }
+            "session/list" if mode == "slow-list" => {
+                thread::sleep(Duration::from_secs(1));
+                let one = |name: &&str| json!({"sessionId": name, "cwd": "/x", "title": name});
+                let all = ["alpha", "beta", "gamma", "delta"];
+                json!({"sessions": all.iter().map(one).collect::<Vec<_>>()})
+            }
+            "session/delete" => {
+                thread::sleep(Duration::from_secs(2));
+                json!({})
             }
             "session/list" => json!({"sessions": [
                 {"sessionId": "old", "cwd": params["cwd"].as_str().unwrap_or("/elsewhere"),

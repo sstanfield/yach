@@ -164,6 +164,8 @@ pub struct Ui {
     /// An answer that was begun, while the user looks at the choices again.
     begun: Option<(PermissionId, String)>,
     picker: Option<Picker>,
+    /// Since when it is on the screen.
+    picker_since: Option<Instant>,
     /// The transcript that the view belongs to.
     epoch: u32,
     /// The same of what is watched apart.
@@ -214,6 +216,7 @@ impl Ui {
             draft: None,
             begun: None,
             picker: None,
+            picker_since: None,
             epoch: 0,
             watched_epoch: 0,
             commands: Vec::new(),
@@ -250,12 +253,19 @@ impl Ui {
     /// Let the user choose from a list, or change the list that is shown.
     pub fn pick(&mut self, picker: Picker) {
         self.picker = Some(picker);
+        self.picker_since = None;
         self.browse = None;
         self.view.clear_selection();
     }
 
     pub fn stop_picking(&mut self) {
         self.picker = None;
+    }
+
+    /// What the user has typed to search in the list, and the item that is chosen now.
+    pub fn picking(&self) -> Option<(String, Option<usize>)> {
+        let picker = self.picker.as_ref()?;
+        Some((picker.filter().into(), picker.choice()))
     }
 
     pub fn is_picking(&self) -> bool {
@@ -651,6 +661,7 @@ impl Ui {
             (None, Some(picker)) => {
                 // The title and something to choose.
                 most = most.max(2);
+                self.picker_since.get_or_insert(now);
                 (picker.draw((width, most), self.look), None)
             }
             (None, None) => (Vec::new(), Some(editor.draw(self.reserved)?)),
@@ -1028,8 +1039,9 @@ impl Ui {
                     (KeyCode::Char('j' | 'k'), None) => to.len() != from.len() + 1,
                     _ => false,
                 };
-                // What waits for the session is not for here.
-                if is_history && from != to && !self.is_aside() {
+                // What waits for the session is not for here, and not for an answer.
+                let is_other = self.is_aside() || self.answered(state).is_some();
+                if is_history && from != to && !is_other {
                     return Ok(Some(Action::Recalled { from, to }));
                 }
             }
@@ -1310,6 +1322,14 @@ impl Ui {
                     return Ok(field.and_then(|field| self.use_field(field, state)));
                 }
                 if let Some(picker) = self.picker.as_ref().filter(|_| on_list && on_panel(y)) {
+                    // The second click of two was for what was here before.
+                    let time = |since| now.saturating_duration_since(since);
+                    if self
+                        .picker_since
+                        .is_none_or(|since| time(since) < DOUBLE_CLICK)
+                    {
+                        return Ok(None);
+                    }
                     let item = picker.item_at(y - self.input_row);
                     if item.is_some() {
                         self.picker = None;

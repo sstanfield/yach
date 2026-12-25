@@ -372,6 +372,8 @@ fn sessions() {
         .lines()
         .position(|r| r.contains("an old one"))
         .unwrap();
+    // Faster than that is the second click of two.
+    std::thread::sleep(Duration::from_millis(500));
     t.click((8, row));
     let screen = t.wait_for("old answer");
     assert!(screen.contains("❯ old question"), "{screen}");
@@ -384,6 +386,60 @@ fn sessions() {
     });
     t.prompt("where");
     t.wait_for("in s2");
+}
+
+/// An agent that takes its time: the list changes only where the user is not.
+#[test]
+fn a_slow_list() {
+    skip_without_tmux!();
+    let t = start("", "slow-list");
+    t.prompt("/sessions");
+    t.typed("gam");
+    let screen = t.wait_for("> gamma");
+    assert!(!screen.contains("alpha"), "{screen}");
+    t.keys(&["BSpace", "BSpace", "BSpace"]);
+    t.wait_for("> alpha");
+    // Gone while the user is asked about another one.
+    t.keys(&["C-d"]);
+    t.wait_for("Delete for good: alpha");
+    t.keys(&["Down", "Enter"]);
+    t.wait_for("> alpha");
+    t.keys(&["Down", "C-d"]);
+    t.wait_for("Delete for good: beta");
+    t.wait_for("the session is deleted: alpha");
+    t.keys(&["Enter"]);
+    let screen = t.wait_for("> beta");
+    assert!(!screen.contains("  alpha"), "{screen}");
+    // Gone while the user looks at another one.
+    t.keys(&["C-d"]);
+    t.wait_for("Delete for good: beta");
+    t.keys(&["Down", "Enter"]);
+    t.wait_for("> beta");
+    t.keys(&["Down", "Down"]);
+    t.wait_for("> delta");
+    t.wait_for("the session is deleted: beta");
+    let screen = t.wait_for("> delta");
+    assert!(!screen.contains("  beta"), "{screen}");
+}
+
+/// The second click of two was meant for what was there before.
+#[test]
+fn a_double_click_in_a_list() {
+    skip_without_tmux!();
+    let t = start("", "options");
+    t.prompt("/options");
+    let screen = t.wait_for("> Mode");
+    let row = screen.lines().position(|r| r.contains("> Mode")).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    t.click((4, row));
+    t.click((4, row));
+    let screen = t.wait_for("Never ask");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(t.screen(), screen);
+    // Another one, later, counts.
+    let row = screen.lines().position(|r| r.contains("Never ask"));
+    t.click((4, row.unwrap()));
+    t.wait_for("│ trust │");
 }
 
 #[test]
@@ -434,6 +490,7 @@ fn settings() {
     click("effort high");
     let screen = t.wait_for("Slow");
     let row = screen.lines().position(|r| r.contains("Quick")).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
     t.click((3, row));
     t.wait_for("│ effort low");
 }

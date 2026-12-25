@@ -50,6 +50,19 @@ impl Picker {
         picker
     }
 
+    /// Take over what the user has typed for another list. Chosen is this item, or else the next
+    /// one that is shown.
+    pub fn search(&mut self, filter: &str, chosen: usize) {
+        self.filter = filter.into();
+        self.find();
+        let next = self.shown.partition_point(|at| *at < chosen);
+        self.chosen = next.min(self.shown.len().saturating_sub(1));
+    }
+
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
     /// Show what fits the filter.
     fn find(&mut self) {
         let words = self.filter.to_lowercase();
