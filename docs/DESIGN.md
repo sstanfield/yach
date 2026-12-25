@@ -390,6 +390,9 @@ typing on two rows, wheel scrolling, drag-select copied with OSC 52, a resize
 from 60x14 to 44x9, and `SIGTERM`. All of it worked, the terminal settings were
 restored, and the slowest frame took 3 ms. Rules that came out of the tests:
 
+- **A click is computed.** sl-liner says where its cursor is, and not what is in the other rows. Of a
+  prompt that does not fit it shows the rows up to the cursor, so to walk to a place moves the rows on the way.
+  yach lays the text out in the same way once, and moves the cursor there.
 - **Filter `CSI ? 1000 l` and `CSI ? 1 l` from the editor's bytes.** sl-liner
   sends them on every redraw. They are right for a shell, but patter, xterm and
   kitty take the first as "mouse off", and so did tmux in the test.
@@ -502,7 +505,8 @@ says `BTW`, the line above the prompt "what you type stays here", and the status
 side question`.
 
 - **It knows what was said** up to the last step of the main one, and can look at files. It changes
-  nothing and asks for nothing. The main one does not see any of it.
+  nothing and asks for nothing. The main one does not see any of it. If that fails or warns meanwhile, the
+  message line says so.
 - What is typed goes there, so more questions need no command. They wait or are read at the next
   step as in the main one. `/copy` and `/find` are about it too; `/save` never is.
 - **Esc closes it for good**, also while it answers, and so do a click on the bar, another session,
@@ -596,7 +600,8 @@ editor or the message in the status line.
 
 With a space in front a command goes to the agent, for one of the same name. Lists
 take the editor's place: arrows and Enter or a click choose, typing searches, Esc
-goes back.
+goes back. A click in the first 400 ms does not count: it is the second one of a double click on what
+opened the list.
 
 ### Sessions and restarting
 
@@ -693,7 +698,8 @@ The request takes the editor's place, any typed text is kept, and the transcript
 can still be scrolled. It shows the full command or paths, an
 edit as a change, the kind of operation if there is nothing else, and the agent's options
 numbered. The agent's title is marked as the agent's words. If it does not fit into its row,
-all of it is in the details too: some agents say only there what they want to do. Options can be clicked or chosen by
+all of it is in the details too: some agents say only there what they want to do. So is an option that is too long for
+its row, which shows it without its middle: the end says for how long it counts. Options can be clicked or chosen by
 number. There is no default answer: Enter does nothing. Several requests queue. A
 request goes away when its tool call has ended: an agent can have a time limit for it.
 A helper can ask too. The title names it then, and the request goes away with the call in the helper's
