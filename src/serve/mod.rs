@@ -124,6 +124,15 @@ impl Pool {
         }
     }
 
+    /// Work that has to be done before yach ends: until this is dropped.
+    fn work(&self) -> Leaving {
+        self.lock().leaving += 1;
+        Leaving {
+            pool: self.clone(),
+            backend: None,
+        }
+    }
+
     fn add(&self, key: Key, backend: Box<dyn Backend>) {
         let mut all = self.lock();
         if all.is_closed {
@@ -297,7 +306,11 @@ fn without_secrets(line: &[u8]) -> Vec<u8> {
             false => line.to_vec(),
         };
     };
-    let servers = message.pointer_mut("/params/mcpServers");
+    let mut servers = message.pointer_mut("/params/mcpServers");
+    if let Some(other) = servers.as_deref_mut().filter(|all| !all.is_array()) {
+        // It is refused, and nobody knows where its values are.
+        *other = json!("…");
+    }
     for server in servers.and_then(Value::as_array_mut).into_iter().flatten() {
         for key in ["env", "headers"] {
             let Some(field) = server.get_mut(key) else {
@@ -612,10 +625,12 @@ impl<W: Write> Server<W> {
                 let backend = key.and_then(|key| self.forget(key));
                 let (request, sender) = (id.clone(), self.sender.clone());
                 let delete = (method == "session/delete").then(|| Arc::clone(&self.host.delete));
+                let work = self.pool.work();
                 thread::spawn(move || {
                     // Its file is free after that.
                     drop(backend);
                     let result = delete.map_or(Ok(()), |delete| delete(&id_of));
+                    drop(work);
                     let result = result.map_err(|why| (INTERNAL_ERROR, why));
                     let _ = sender.send(Input::Answer(request, result.map(|()| json!({}))));
                 });

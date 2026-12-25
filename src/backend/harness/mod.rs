@@ -1263,6 +1263,8 @@ impl Backend for HarnessBackend {
                     }
                     "effort" => {
                         let model = self.common.models.get(state.chosen.model);
+                        // It is no option of one without any.
+                        let model = model.filter(|model| !model.efforts.is_empty());
                         let effort = model.and_then(|m| models::known_effort(&m, &value).ok());
                         state.chosen.effort = effort.ok_or(BackendError::UnknownOption)?;
                     }

@@ -826,6 +826,7 @@ fn somebody_reads_slowly() {
 #[test]
 fn closed_while_it_opens() {
     let place = Place::new();
+    let begin = std::time::SystemTime::now();
     let (mut client, session) = Client::with_session(&place, &steps(Vec::new()), json!({}));
     let id = client.prompt(&session, "hi");
     client.result(id).unwrap();
@@ -845,11 +846,16 @@ fn closed_while_it_opens() {
     assert_eq!(answers, loads);
     let id = client.prompt(&session, "x");
     assert_eq!(client.result(id), Err(-32002));
-    // Each backend has a directory for temporary files.
+    // Each backend has a directory for temporary files. Those that are old are of others that had
+    // the same number.
     let name = format!("yach-{}-", client.child.id());
     let is_left = || {
         let mut all = fs::read_dir(std::env::temp_dir()).unwrap().flatten();
-        all.any(|one| one.file_name().to_string_lossy().starts_with(&name))
+        all.any(|one| {
+            let is_new = one.metadata().and_then(|data| data.modified());
+            let is_new = is_new.is_ok_and(|time| time >= begin);
+            is_new && one.file_name().to_string_lossy().starts_with(&name)
+        })
     };
     let start = Instant::now();
     while is_left() {
@@ -1031,4 +1037,89 @@ fn nobody_reads() {
     assert_eq!(child.wait().unwrap().code(), Some(128 + 15));
     assert!(start.elapsed() < Duration::from_secs(8));
     writer.join().unwrap();
+}
+
+/// Several requests to delete a session that is open: all find it gone.
+#[test]
+fn deleted_several_times_at_once() {
+    let place = Place::new();
+    let server = steps(Vec::new());
+    let mut client = Client::start(&place, &server);
+    client.initialize(json!({}));
+    for _ in 0..10 {
+        let session = client.open(&place);
+        let id = client.prompt(&session, "hello");
+        client.result(id).unwrap();
+        let params = json!({"sessionId": session});
+        for _ in 0..3 {
+            client.request("session/delete", params.clone());
+        }
+        for _ in 0..3 {
+            let answer = client.wait(|m| m["method"].is_null());
+            assert_eq!(answer["result"], json!({}), "{answer}");
+        }
+    }
+}
+
+/// A client asks for it and goes away.
+#[test]
+fn deleted_when_the_client_leaves() {
+    for is_open in [true, false] {
+        let place = Place::new();
+        let (mut client, session) = Client::with_session(&place, &steps(Vec::new()), json!({}));
+        let id = client.prompt(&session, "hello");
+        client.result(id).unwrap();
+        let params = json!({"sessionId": session});
+        if !is_open {
+            client.call("session/close", params.clone()).unwrap();
+        }
+        client.request("session/delete", params);
+        drop(client.stdin.take());
+        assert_eq!(client.ends(), Some(0));
+        let left = fs::read_dir(place.0.join("state/yach/sessions")).unwrap();
+        assert_eq!(left.count(), 0, "open: {is_open}");
+    }
+}
+
+/// E2, with a model that has no efforts.
+#[test]
+fn an_option_that_is_not_there() {
+    let place = Place::new();
+    let command = common::served(&place.0, &steps(Vec::new()).url());
+    let file = place.0.join("config/yach/config.yaml");
+    let yaml = fs::read_to_string(&file).unwrap() + "    efforts: []\n";
+    fs::write(&file, yaml).unwrap();
+    let mut client = Client::run(&command);
+    client.initialize(json!({}));
+    let session = client.open(&place);
+    for (option, value) in [("effort", "default"), ("mode", "plan")] {
+        let set = json!({"sessionId": session, "configId": option, "value": value});
+        client.request("session/set_config_option", set);
+    }
+    // One is refused, and the other one works.
+    let mut refused = 0;
+    for _ in 0..2 {
+        let answer = client.wait(|m| m["method"].is_null());
+        refused += usize::from(!answer["error"].is_null());
+    }
+    assert_eq!(refused, 1);
+}
+
+/// E8, also when the client has servers in another form.
+#[test]
+fn secrets_in_an_object() {
+    let place = Place::new();
+    let mut command = common::served(&place.0, &steps(Vec::new()).url());
+    command.push("--log-protocol".into());
+    let mut client = Client::run(&command);
+    client.initialize(json!({}));
+    let new = json!({"cwd": place.cwd(), "mcpServers":
+        {"web": {"command": "x", "env": {"TOKEN": "s3cr3t"}}}});
+    assert_eq!(client.call("session/new", new), Err(-32602));
+    let files = fs::read_dir(place.0.join("state/yach")).unwrap().flatten();
+    let files: Vec<_> = files.filter(|file| file.path().is_file()).collect();
+    assert!(!files.is_empty());
+    for file in files {
+        assert!(!fs::read_to_string(file.path()).unwrap().contains("s3cr3t"));
+    }
 }

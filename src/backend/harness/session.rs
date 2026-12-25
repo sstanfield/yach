@@ -446,8 +446,11 @@ fn remove(
         Ok(_) => {}
     }
     // As for `load`: some systems lock only what can be written.
-    let file = OpenOptions::new().read(true).append(true).open(&path);
-    let file = file.map_err(failed)?;
+    let file = match OpenOptions::new().read(true).append(true).open(&path) {
+        // Another one was faster, here and below.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        file => file.map_err(failed)?,
+    };
     let mut first = Vec::new();
     let mut start = BufReader::new((&file).take(HEAD));
     start.read_until(b'\n', &mut first).map_err(failed)?;
@@ -474,8 +477,10 @@ fn remove(
     if !is_it(&file) {
         return Ok(false);
     }
-    fs::remove_file(&path).map_err(failed)?;
-    Ok(true)
+    match fs::remove_file(&path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        removed => removed.map(|()| true).map_err(failed),
+    }
 }
 
 fn write_line(file: &mut File, value: &Value) -> io::Result<()> {
