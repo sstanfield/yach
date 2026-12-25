@@ -320,7 +320,7 @@ All of it is built. This was the order, by what they give for the work, by my ju
 - Only the user's yes, or `handover: auto` in the user's file, leaves `plan`. No answer is a no.
 - **The change comes after the last call of the answer.** What the planner wrote beside it is still judged by `plan`.
 - The builder has the whole conversation, or a `summary` entry that keeps nothing but the plan, the prompts and what
-  yach adds to each summary. The plan stays word for word when room is made later.
+  yach adds to each summary. The plan stays word for word when room is made later, but after its turn it is no order any more.
 - With `handover: auto` a model that looked around and ended without the tool is reminded once.
 
 **Rules for a question on the side** (`/btw`):

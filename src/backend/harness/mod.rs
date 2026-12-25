@@ -185,6 +185,8 @@ impl Settings {
 /// What all sessions share.
 struct Common {
     models: Models,
+    /// Names of models that have no encrypted thoughts.
+    plain: Mutex<HashSet<String>>,
     mode: Mode,
     effort: Option<String>,
     outputs: Option<PathBuf>,
@@ -534,6 +536,7 @@ impl HarnessBackend {
         Self {
             common: Arc::new(Common {
                 models: Models::new(models),
+                plain: Mutex::default(),
                 mode,
                 effort,
                 outputs,
@@ -694,6 +697,7 @@ impl HarnessBackend {
                 has_planned: false,
                 agreed: None,
                 handed: None,
+                is_building: false,
                 until: None,
                 tools,
                 knows_shell: true,
@@ -816,6 +820,7 @@ impl HarnessBackend {
                 has_planned: false,
                 agreed: None,
                 handed: None,
+                is_building: false,
                 until: None,
                 knows_shell: basis.tools.has_shell,
                 tools: basis.tools.clone(),

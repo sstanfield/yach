@@ -610,7 +610,7 @@ impl Context {
         if model.api == Api::Responses
             && let Value::Object(chat) = body
         {
-            body = responses::body(chat, items);
+            body = responses::body(chat, items, model.thoughts);
         }
         if let Some(body) = body.as_object_mut() {
             for (name, value) in &model.request {
@@ -1436,6 +1436,7 @@ mod tests {
             (&sent["store"], &sent["stream"]),
             (&json!(false), &json!(true))
         );
+        assert_eq!(sent["include"], json!(["reasoning.encrypted_content"]));
         for name in ["messages", "stream_options", "reasoning_effort"] {
             assert!(sent.get(name).is_none(), "{name}");
         }
@@ -1475,13 +1476,13 @@ mod tests {
             .target;
         let sent = body(&other).to_string();
         assert!(
-            !sent.contains("encrypted") && sent.contains("second"),
+            !sent.contains("encrypted_content\":") && sent.contains("second"),
             "{sent}"
         );
         model.thoughts = false;
         let sent = body(&model).to_string();
         assert!(
-            !sent.contains("encrypted") && sent.contains("commentary"),
+            !sent.contains("encrypted_content") && sent.contains("commentary"),
             "{sent}"
         );
     }

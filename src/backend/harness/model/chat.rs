@@ -483,7 +483,10 @@ pub(super) fn error_text(value: &Value) -> Option<String> {
 
 /// The status that such an error would have had.
 fn error_status(value: &Value) -> Option<u16> {
-    let error = error_in(value)?;
+    status_of(error_in(value)?)
+}
+
+pub(super) fn status_of(error: &Value) -> Option<u16> {
     let number = ["code", "status"].iter().find_map(|name| {
         let field = error.get(name)?;
         let text = || field.as_str()?.parse().ok();

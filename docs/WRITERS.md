@@ -81,7 +81,16 @@ paths of the copy in the answer lead back.
 the project before the merge, and one look at all changes together is better than twenty at pieces.
 
 **What does not come in:** changes of `.agents` and `.env`, links, and repositories in the project. Each of them can do more than its
-content shows. They are kept beside it.
+content shows. They are kept beside it. If a directory became a link or a file,
+what was in it stays in the project too, or that would only lose it. Files in the place of a submodule, which
+is empty in a copy, do not come in either.
+
+New files that git ignores do not come in: most are what a build has made. git does not say a word about
+them, so yach does: the answer names them, and they are kept with the rest of what did not come in, but for directories and
+files of more than 1 MB or 100 files.
+
+**Nobody's file is lost in the merge.** Each file is compared once more right before it is replaced or deleted. If somebody has just
+saved it, everything goes back and the merge starts again with the new text.
 
 **Several questions** can be open in a session, one of the main model and one of each helper. The panel shows them in turn. The
 rules are one for all: an "always" that a helper got holds for the main model too.

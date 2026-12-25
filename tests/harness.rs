@@ -3617,6 +3617,40 @@ fn helpers_end_with_a_limit() {
 
 const ON_THE_SIDE: &str = "yach: this is a side conversation";
 
+/// H17: an "always" for changes is for the main conversation. The one on the side only looks.
+#[test]
+fn the_side_changes_nothing() {
+    let project = Project::new();
+    let server = ModelServer::start(|request| {
+        let text = request.to_string();
+        match (
+            text.contains(ON_THE_SIDE),
+            text.contains("\"role\":\"tool\""),
+        ) {
+            (false, false) => vec![write("main.txt", "x")],
+            (true, _) if !text.contains("side.txt") => vec![write("side.txt", "x")],
+            _ => vec![Say::Text("end")],
+        }
+    });
+    let mut agent = project.agent(server.settings());
+    set_mode(&mut agent, "ask");
+    work(&mut agent, "all");
+    assert!(project.cwd().join("main.txt").exists());
+    let side = SessionId("beside".into());
+    let session = agent.session.clone();
+    agent.submit(Command::OpenSide {
+        session,
+        side: side.clone(),
+    });
+    agent.submit(Command::Prompt {
+        session: side,
+        text: "And?".into(),
+    });
+    agent.wait_for(is_idle);
+    assert!(server.bodies().pop().unwrap().contains("side.txt"));
+    assert!(!project.cwd().join("side.txt").exists());
+}
+
 /// H17: a question on the side, while a command of the main one runs. It knows what was
 /// said, can look, has more than one turn, and leaves nothing behind.
 #[test]
@@ -5135,6 +5169,51 @@ fn the_other_api_of_openai() {
     }
 }
 
+/// Not every model has encrypted thoughts. The first refusal is enough to know.
+#[test]
+fn a_model_without_encrypted_thoughts() {
+    let project = Project::new();
+    let server = ModelServer::start(|request| {
+        if request["include"][0] == "reasoning.encrypted_content" {
+            let why =
+                r#"{"error": {"message": "Encrypted content is not supported with this model."}}"#;
+            return vec![Say::Status(400, why)];
+        }
+        let event = json!({"type": "response.completed", "response": {"object": "response",
+            "error": null, "output": [{"type": "message", "role": "assistant", "id": "m1",
+            "content": [{"type": "output_text", "text": "end"}]}]}});
+        vec![Say::Raw(format!("data: {event}\n\n").into_bytes())]
+    });
+    let mut settings = server.settings();
+    settings.models[0].api = yach::backend::harness::model::Api::Responses;
+    let mut agent = project.agent(settings);
+    for expected in [2, 3] {
+        assert_eq!(work(&mut agent, "allow").1, StopReason::Done);
+        assert_eq!(server.bodies().len(), expected);
+    }
+}
+
+/// The same for a helper that has more than one model.
+#[test]
+fn a_helper_without_encrypted_thoughts() {
+    let project = Project::new();
+    let plain = ModelServer::start(|request| {
+        if request.to_string().contains("encrypted_content") {
+            let why =
+                r#"{"error": {"message": "Encrypted content is not supported with this model."}}"#;
+            return vec![Say::Status(400, why)];
+        }
+        vec![Say::Text("found")]
+    });
+    let other = ModelServer::start(|_| vec![Say::Text("no")]);
+    let main = steps(vec![vec![helper("x")], vec![helper("y")]]);
+    let mut settings = with_pool(&main, [&plain, &other], Pick::Order);
+    settings.models[1].api = yach::backend::harness::model::Api::Responses;
+    work(&mut project.agent(settings), "yes");
+    assert_eq!(results(&main), ["found"; 2]);
+    assert_eq!((plain.bodies().len(), other.bodies().len()), (3, 0));
+}
+
 /// A model of this server with a name of its own.
 fn named(server: &ModelServer, name: &str) -> Model {
     let mut model = server.settings().models.remove(0);
@@ -5330,6 +5409,35 @@ fn mode_now(events: &[AgentEvent]) -> Option<String> {
     Some(mode.current.clone())
 }
 
+/// Who agrees and then stops the turn has stopped the building too.
+#[test]
+fn a_plan_that_was_stopped() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a.txt"), "word").unwrap();
+    let server = steps(vec![
+        vec![hand_over("# The plan"), shell("echo x")],
+        vec![read("a.txt")],
+    ]);
+    let mut agent = project.agent(with_builder(&server, &project));
+    agent.prompt("go").unwrap();
+    let events = agent.wait_for(is_question);
+    let Some(AgentEvent::Permission { request, .. }) = events.last() else {
+        unreachable!()
+    };
+    let (request, answer) = (*request, PermissionAnswer::Option("all".into()));
+    agent.submit(Command::AnswerPermission { request, answer });
+    agent.wait_for(is_question);
+    let session = agent.session.clone();
+    agent.submit(Command::Cancel { session });
+    agent.wait_for(is_idle);
+
+    let (events, reason) = work(&mut agent, "no");
+    assert_eq!(reason, StopReason::Done);
+    assert_eq!(mode_now(&events), None, "the mode is still plan");
+    let last = server.bodies().pop().unwrap();
+    assert!(last.contains("word") && !last.contains("Build all of it now"));
+}
+
 #[test]
 fn a_plan_is_handed_over() {
     let project = Project::new();
@@ -5408,6 +5516,7 @@ fn only_the_plan_is_handed_over() {
     drop(agent);
     let mut settings = with_builder(&server, &project);
     settings.mode = Mode::Edit;
+    settings.models[0].context = Some(20_000);
     let mut agent = project.agent(settings);
     let events = load(&mut agent, &id, project.cwd());
     let shown = shown(&events);
@@ -5417,12 +5526,50 @@ fn only_the_plan_is_handed_over() {
     work(&mut agent, "yes");
     let now = messages(server.bodies().last().unwrap());
     assert_eq!(now[..2], last[..]);
-    // The plan is still there when room is made.
-    agent.prompt("/compact").unwrap();
+    // The plan is still there when room is made. But it is no order any more.
+    let now = after_a_summary(&mut agent, &server);
+    assert!(now.contains("# The plan") && now.contains("it may be done"));
+    assert!(!now.contains("Build all of it now"), "{now}");
+}
+
+/// The start of the conversation after so much that `/compact` has something to do.
+fn after_a_summary(agent: &mut Agent, server: &ModelServer) -> String {
+    let long = "word ".repeat(3000);
+    for prompt in [&long, &long, "/compact", "last"] {
+        agent.prompt(prompt).unwrap();
+        agent.wait_for(is_idle);
+    }
+    let start = messages(server.bodies().last().unwrap())[1].to_string();
+    assert!(start.contains("took the place of its older"), "{start}");
+    start
+}
+
+/// The user agrees and then stops the turn: nothing is built later, also not by the next yach.
+#[test]
+fn a_stopped_plan_in_the_next_yach() {
+    let project = Project::new();
+    let server = steps(vec![vec![hand_over("# The plan"), shell("echo x")]]);
+    let mut agent = project.agent(with_builder(&server, &project));
+    agent.prompt("go").unwrap();
+    let events = agent.wait_for(is_question);
+    let Some(AgentEvent::Permission { request, .. }) = events.last() else {
+        unreachable!()
+    };
+    let (request, answer) = (*request, PermissionAnswer::Option("all".into()));
+    agent.submit(Command::AnswerPermission { request, answer });
+    agent.wait_for(is_question);
+    let id = agent.session.clone();
+    let session = id.clone();
+    agent.submit(Command::Cancel { session });
     agent.wait_for(is_idle);
-    work(&mut agent, "yes");
-    let now = messages(server.bodies().last().unwrap());
-    assert!(now[1].to_string().contains("# The plan"), "{now:?}");
+    drop(agent);
+    let mut settings = with_builder(&server, &project);
+    settings.models[1].context = Some(20_000);
+    let mut agent = project.agent(settings);
+    load(&mut agent, &id, project.cwd());
+    agent.session = id;
+    let now = after_a_summary(&mut agent, &server);
+    assert!(!now.contains("the user has agreed"), "{now}");
 }
 
 /// The configuration has said yes. A small model gets the plan alone.

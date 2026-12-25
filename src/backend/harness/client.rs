@@ -1,13 +1,13 @@
 //! Asks a model and shows what comes. The session has one, and each helper.
 
-use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::Common;
-use super::model::Model;
 use super::model::chat::{self, Delta, Fault, Parser, Reply};
 use super::model::http::{self, Piece};
+use super::model::{Api, Model, responses};
 use super::tools::work::Work;
 use super::tools::{Cancel, TICK};
 use crate::backend::Way;
@@ -165,6 +165,28 @@ impl Client {
         body: &[u8],
         cancel: &Cancel,
     ) -> Result<Reply, Failure> {
+        if model.api != Api::Responses {
+            return self.request(model, body, cancel);
+        }
+        let common = Arc::clone(&self.common);
+        let plain = || common.plain.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_plain = plain().contains(&model.name);
+        if is_plain {
+            return self.request(model, &responses::without_encrypted(body), cancel);
+        }
+        // Not every model of OpenAI has such thoughts, and its list does not say which.
+        match self.request(model, body, cancel) {
+            Err(Failure::Final(why)) if responses::has_no_encrypted(&why) => {
+                let body = responses::without_encrypted(body);
+                let reply = self.request(model, &body, cancel)?;
+                plain().insert(model.name.clone());
+                Ok(reply)
+            }
+            other => other,
+        }
+    }
+
+    fn request(&mut self, model: &Model, body: &[u8], cancel: &Cancel) -> Result<Reply, Failure> {
         if let Some(tap) = &self.common.tap {
             tap(Way::ToAgent, body);
         }

@@ -138,16 +138,21 @@ fn fault(error: &Value) -> Fault {
     };
     let status = match code {
         "rate_limit_exceeded" => 429,
-        "server_error" | "" => 500,
+        "slow_down" => 429,
+        "server_is_overloaded" => 503,
+        "server_error" => 500,
+        // Other servers have a number, or say it in the type.
+        "" => chat::status_of(error).unwrap_or(500),
         // About the request: it would be the same again.
-        _ => 400,
+        _ => chat::status_of(error).unwrap_or(400),
     };
     Fault::Server(said, Some(status))
 }
 
 /// The body of a request of this API, from one for chat completions. An answer of this server has
-/// its items in `items`, all the others are made of what everybody understands.
-pub fn body(chat: Map<String, Value>, items: Vec<Option<Vec<Value>>>) -> Value {
+/// its items in `items`, all the others are made of what everybody understands. With `thoughts` the
+/// next request can have those of this answer.
+pub fn body(chat: Map<String, Value>, items: Vec<Option<Vec<Value>>>, thoughts: bool) -> Value {
     let mut body = Map::new();
     let mut input = Vec::new();
     let mut items = items.into_iter();
@@ -182,7 +187,35 @@ pub fn body(chat: Map<String, Value>, items: Vec<Option<Vec<Value>>>) -> Value {
     }
     body.insert("input".into(), input.into());
     body.insert("store".into(), false.into());
+    if thoughts {
+        // Otherwise they come without what is needed to send them back.
+        body.insert("include".into(), json!([ENCRYPTED]));
+    }
     Value::Object(body)
+}
+
+const ENCRYPTED: &str = "reasoning.encrypted_content";
+
+/// The server refuses a request since this model has no such thoughts.
+pub fn has_no_encrypted(why: &str) -> bool {
+    let why = why.to_lowercase();
+    // The second one is about the thoughts of another model, which go with the conversation.
+    (why.contains("encrypted") && why.contains("not supported"))
+        || why.contains("reasoning input items")
+}
+
+/// The same request, without encrypted thoughts and without asking for them.
+pub fn without_encrypted(body: &[u8]) -> Vec<u8> {
+    let Ok(mut request) = serde_json::from_slice::<Value>(body) else {
+        return body.to_vec();
+    };
+    if let Some(include) = request.get_mut("include").and_then(Value::as_array_mut) {
+        include.retain(|name| name != ENCRYPTED);
+    }
+    if let Some(input) = request.get_mut("input").and_then(Value::as_array_mut) {
+        input.retain(|item| item["encrypted_content"].is_null());
+    }
+    request.to_string().into_bytes()
 }
 
 /// What the user adds to requests can be as for chat completions here too.
@@ -241,12 +274,22 @@ fn is_whole(item: &Value) -> bool {
     text(item, "type") != "reasoning" || has("encrypted_content") || has("content")
 }
 
-/// Our own ids of the calls, which are those of the results. `None` if these are other calls.
+/// With our own ids of the calls, which are those of the results. `None` if these are other
+/// calls. One that was repaired goes back like that: a server can refuse the broken one, again
+/// and again.
 fn with_ids(mut items: Vec<Value>, calls: &[&Value]) -> Option<Vec<Value>> {
     let mut calls = calls.iter();
     for item in &mut items {
         if text(item, "type") == "function_call" {
-            item["call_id"] = calls.next()?["id"].clone();
+            let call = calls.next()?;
+            item["call_id"] = call["id"].clone();
+            let kept = &call["function"];
+            let is_fine = serde_json::from_str::<Value>(text(item, "arguments"));
+            let is_fine = is_fine.is_ok_and(|arguments| arguments.is_object());
+            if !is_fine || item["name"] != kept["name"] {
+                item["name"] = kept["name"].clone();
+                item["arguments"] = kept["arguments"].clone();
+            }
         }
     }
     calls.next().is_none().then_some(items)
@@ -380,7 +423,22 @@ mod tests {
         for (event, status) in [
             (end("failed", error("server_error")), 500),
             (end("failed", error("rate_limit_exceeded")), 429),
+            (end("failed", error("server_is_overloaded")), 503),
+            (end("failed", error("slow_down")), 429),
             (end("failed", error("invalid_prompt")), 400),
+            (
+                json!({"type": "error", "error": {"code": null, "message": "no",
+                                                  "type": "invalid_request_error"}}),
+                400,
+            ),
+            (
+                json!({"type": "error", "error": {"code": 422, "message": "no"}}),
+                422,
+            ),
+            (
+                json!({"type": "error", "error": {"type": "overloaded_error", "message": "no"}}),
+                500,
+            ),
             (
                 json!({"type": "error", "code": "server_error", "message": "no"}),
                 500,
@@ -400,5 +458,40 @@ mod tests {
             .feed(format!("data: {event}\n\n").as_bytes())
             .unwrap();
         assert!(matches!(parser.finish(), Err(Fault::Cut(_))));
+    }
+
+    #[test]
+    fn a_broken_call_goes_back_repaired() {
+        let item = |name: &str, arguments: &str| json!({"type": "function_call", "call_id": "x", "name": name, "arguments": arguments});
+        let call = json!({"id": "c", "function": {"name": "read", "arguments": "{}"}});
+        for (own, name, arguments) in [
+            (item("read<|x|>", "{\"a\": 1}"), "read", "{}"),
+            (item("read", "{\"path\": "), "read", "{}"),
+            // Without need it stays as it was, word by word.
+            (item("read", "{ \"a\": 1 }"), "read", "{ \"a\": 1 }"),
+        ] {
+            let sent = with_ids(vec![own], &[&call]).unwrap();
+            let mut expected = item(name, arguments);
+            expected["call_id"] = json!("c");
+            assert_eq!(sent, [expected]);
+        }
+    }
+
+    #[test]
+    fn a_model_without_encrypted_thoughts() {
+        assert!(has_no_encrypted(
+            "Encrypted content is not supported with this model."
+        ));
+        assert!(has_no_encrypted(
+            "Reasoning input items can only be provided to a reasoning model"
+        ));
+        assert!(!has_no_encrypted("The encrypted content is not valid"));
+        let own = json!({"type": "reasoning", "encrypted_content": "E"});
+        let user = json!({"type": "message", "role": "user", "content": "x"});
+        let body = json!({"include": [ENCRYPTED, "other"], "input": [own, user]});
+        let sent = without_encrypted(body.to_string().as_bytes());
+        let sent: Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(sent, json!({"include": ["other"], "input": [user]}));
+        assert_eq!(without_encrypted(b"{}"), b"{}");
     }
 }

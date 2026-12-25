@@ -220,7 +220,7 @@ read what you may read. If the file has a key: `chmod 600 ~/.config/yach/config.
 
 **`api: responses`** is for OpenAI itself: its newest models call tools only there. yach keeps the
 conversation and has nothing stored at OpenAI. The thoughts of the model go back to it encrypted, unless
-`thoughts` is `false`. To see a summary of them, add `request: {reasoning: {summary: auto}}`; OpenAI may
+`thoughts` is `false` or the model has none that are encrypted. To see a summary of them, add `request: {reasoning: {summary: auto}}`; OpenAI may
 want your organization to be verified for that.
 
 **Google Gemini** works with `chat`. Its signatures for calls go back with them. If you change to a
@@ -295,7 +295,8 @@ The main model splits the work and gives the parts to `builder`. Several can wor
   500 MB.
 - **When it is done its changes come into your project**, and nothing is committed. If you or another helper have
   changed other lines meanwhile, both changes stay. If it was the same place the helper gets both versions
-  and brings them together, once. If that does not work nothing of it comes in.
+  and brings them together, once. If that does not work nothing of it comes in. New files that git ignores
+  do not come in either; the answer says where they are.
 - **It has the rights of the session, not more.** In `plan` it does not start. In `ask` its commands ask, with its name, and
   at the end there is one question with all its changes. In `edit` and `auto` the changes come in without one.
 - With the sandbox its commands can change only its copy, and git is only to look. MCP servers are not there for it, since

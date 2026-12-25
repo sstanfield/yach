@@ -6,8 +6,10 @@
 //! is told where its files are: what is in the copy could say something else.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -72,6 +74,20 @@ fn entry(path: &Path) -> io::Result<Option<Entry>> {
     } else {
         Entry::Other
     }))
+}
+
+/// Whether a directory on the way to this path is a link: then it is not below the root.
+fn is_through_link(root: &Path, path: &Path) -> bool {
+    let mut dirs = path.ancestors().skip(1);
+    dirs.any(|dir| !dir.as_os_str().is_empty() && root.join(dir).is_symlink())
+}
+
+/// As [`entry`], for a path below the root. As for git, nothing is there behind a link.
+fn entry_in(root: &Path, path: &Path) -> io::Result<Option<Entry>> {
+    match is_through_link(root, path) {
+        true => Ok(None),
+        false => entry(&root.join(path)),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +174,9 @@ fn run_git(cwd: &Path, at: Where, args: &[&str]) -> io::Result<Ran> {
         "core.hooksPath=/dev/null",
         "-c",
         "core.fsmonitor=false",
+        // Otherwise a worktree changes the user's configuration, for good.
+        "-c",
+        "worktree.useRelativePaths=false",
     ]
     .map(String::from)
     .into();
@@ -223,17 +242,16 @@ fn line(bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).trim().to_string()
 }
 
-/// Names that end with a zero. Those that are no UTF-8 are not there.
+/// Names that end with a zero.
 fn names(bytes: &[u8]) -> Vec<PathBuf> {
     let names = bytes.split(|b| *b == 0).filter(|name| !name.is_empty());
     names
-        .filter_map(|name| std::str::from_utf8(name).ok())
-        .map(PathBuf::from)
+        .map(|name| PathBuf::from(OsStr::from_bytes(name)))
         .collect()
 }
 
-/// Directories that are a repository of their own, as the index has them.
-fn repositories(root: &Path, at: Where) -> Result<Vec<PathBuf>, String> {
+/// Directories that the index has as repositories of their own.
+fn links(root: &Path, at: Where) -> Result<Vec<PathBuf>, String> {
     let all = git(root, at, &["ls-files", "-z", "--stage"])?;
     let is_link = |line: &&[u8]| line.starts_with(b"160000 ");
     let links = all.split(|b| *b == 0).filter(is_link);
@@ -241,16 +259,15 @@ fn repositories(root: &Path, at: Where) -> Result<Vec<PathBuf>, String> {
         let line = std::str::from_utf8(line).ok()?;
         Some(PathBuf::from(line.split_once('\t')?.1))
     };
-    let links = links.filter_map(path);
-    Ok(links
-        .filter(|path| root.join(path).join(".git").exists())
-        .collect())
+    Ok(links.filter_map(path).collect())
 }
 
-/// Put all files into the index.
-fn add_all(root: &Path, at: Where) -> Result<(), String> {
+/// Put all files into the index. Returns the repositories without a commit: git cannot add
+/// those, and would add nothing else either.
+fn add_all(root: &Path, at: Where) -> Result<Vec<PathBuf>, String> {
     // For one that it knows, git would run git in there, with what that one configures.
-    let known = repositories(root, at)?;
+    let mut known = links(root, at)?;
+    known.retain(|path| root.join(path).join(".git").exists());
     for some in known.chunks(100) {
         let mut args = vec!["update-index", "--force-remove", "--"];
         for path in some {
@@ -258,7 +275,34 @@ fn add_all(root: &Path, at: Where) -> Result<(), String> {
         }
         git(root, at, &args)?;
     }
-    git(root, at, &["add", "--all"]).map(drop)
+    let new = git(
+        root,
+        at,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )?;
+    // Only a repository is listed as a directory.
+    let own = new.split(|b| *b == 0).filter_map(|name| {
+        let name = std::str::from_utf8(name.strip_suffix(b"/")?).ok()?;
+        Some(PathBuf::from(name))
+    });
+    let mut empty = Vec::new();
+    for path in own {
+        let args = ["rev-parse", "--quiet", "--verify", "HEAD"];
+        let head = run_git(&root.join(&path), Where::default(), &args);
+        if head.map_err(|err| format!("cannot run git: {err}"))?.code != 0 {
+            empty.push(path);
+        }
+    }
+    let mut args = vec!["add".to_string(), "--all".into()];
+    if !empty.is_empty() {
+        args.extend(["--".into(), ".".into()]);
+        for path in &empty {
+            args.push(format!(":(exclude,literal){}", text(path)?));
+        }
+    }
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    git(root, at, &args)?;
+    Ok(empty)
 }
 
 /// A commit of all files as they are, that no branch has.
@@ -390,6 +434,62 @@ fn set(path: &Path, entry: Option<&Entry>) -> io::Result<()> {
     }
 }
 
+/// Whether all lines end in the way of Windows.
+fn is_crlf(bytes: &[u8]) -> bool {
+    let mut ends = bytes.iter().enumerate().filter(|(_, b)| **b == b'\n');
+    let is_one = |(at, _): (usize, &u8)| at > 0 && bytes[at - 1] == b'\r';
+    bytes.contains(&b'\n') && ends.all(is_one)
+}
+
+fn to_crlf(entry: &mut Option<Entry>) {
+    if let Some(Entry::File { bytes, .. }) = entry {
+        let mut new = Vec::with_capacity(bytes.len());
+        for byte in bytes.iter() {
+            if *byte == b'\n' && new.last() != Some(&b'\r') {
+                new.push(b'\r');
+            }
+            new.push(*byte);
+        }
+        *bytes = new;
+    }
+}
+
+/// git can have other ends of lines than the project, and the copy has those of git. Make the
+/// old one and the new one of the copy as they would be in the project.
+fn as_in(project: &Option<Entry>, [base, mine]: [&mut Option<Entry>; 2]) {
+    if let (Some(Entry::File { bytes: now, .. }), Some(Entry::File { bytes: old, .. })) =
+        (project, &*base)
+        && is_crlf(now)
+        && old.contains(&b'\n')
+        && !old.contains(&b'\r')
+    {
+        to_crlf(base);
+        to_crlf(mine);
+    }
+}
+
+/// Whether it is worth to be kept although nobody asked for it: no fetched packages, and not
+/// what a build has made.
+fn is_small(path: &Path) -> bool {
+    let (mut files, mut size) = (0, 0);
+    let mut left = vec![path.to_path_buf()];
+    while let Some(path) = left.pop() {
+        let Ok(data) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if data.is_dir() {
+            let all = fs::read_dir(&path).into_iter().flatten().flatten();
+            left.extend(all.map(|one| one.path()));
+        }
+        files += 1;
+        size += data.len();
+        if files > 100 || size > 1024 * 1024 {
+            return false;
+        }
+    }
+    true
+}
+
 fn has_marks(bytes: &[u8]) -> bool {
     let mut lines = bytes.split(|b| *b == b'\n');
     lines.any(|line| {
@@ -460,7 +560,7 @@ impl Copy {
         )?;
         let link = fs::read_to_string(self.to.join(".git")).unwrap_or_default();
         let admin = link.trim().strip_prefix("gitdir: ").map(Path::new);
-        let admin = admin.and_then(|path| path.canonicalize().ok());
+        let admin = admin.and_then(|path| self.to.join(path).canonicalize().ok());
         self.base = Base::Git {
             admin: admin.ok_or("git made no worktree")?,
             commit,
@@ -557,9 +657,17 @@ impl Copy {
 
     /// What the helper has changed: the path, how it was and how it is.
     fn changed(&self) -> Result<Vec<Change>, String> {
+        let mut own = Vec::new();
         let mut paths: BTreeSet<PathBuf> = match &self.base {
             Base::Git { commit, .. } => {
-                add_all(&self.to, self.at())?;
+                own = add_all(&self.to, self.at())?;
+                // The copy started with an empty directory for each. git says nothing about
+                // files in there.
+                let is_used = |path: &PathBuf| {
+                    let files = fs::read_dir(self.to.join(path));
+                    files.is_ok_and(|mut files| files.next().is_some())
+                };
+                own.extend(links(&self.to, self.at())?.into_iter().filter(is_used));
                 self.differ(self.at(), &["--cached", commit])?
             }
             Base::Plain => {
@@ -571,20 +679,26 @@ impl Copy {
         };
         paths.extend(self.newer.keys().cloned());
         let mut changed = Vec::new();
-        if let Base::Git { .. } = &self.base {
-            // The copy started without any.
-            for path in repositories(&self.to, self.at())? {
-                paths.remove(&path);
-                changed.push(Change {
+        for path in own {
+            paths.remove(&path);
+            changed.push(Change {
+                path,
+                before: None,
+                after: Some(Entry::Other),
+            });
+        }
+        for path in paths {
+            let after = entry_in(&self.to, &path);
+            let after = after.map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+            if path.to_str().is_none() && matches!(self.base, Base::Git { .. }) {
+                // We cannot ask git for the old one. One that is gone stays in the project.
+                changed.extend(after.map(|_| Change {
                     path,
                     before: None,
                     after: Some(Entry::Other),
-                });
+                }));
+                continue;
             }
-        }
-        for path in paths {
-            let after = entry(&self.to.join(&path));
-            let after = after.map_err(|err| format!("cannot read {}: {err}", path.display()))?;
             let before = self.base_of(&path)?;
             if before != after {
                 changed.push(Change {
@@ -595,6 +709,41 @@ impl Copy {
             }
         }
         Ok(changed)
+    }
+
+    /// New files and directories of the helper that git ignores, and that are not in these
+    /// changes. The index has to be as `changed` leaves it.
+    fn ignored(&self, changed: &[Change]) -> Vec<PathBuf> {
+        let Base::Git { commit, .. } = &self.base else {
+            return Vec::new();
+        };
+        let args = [
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ];
+        let all = git(&self.to, self.at(), &args).map_or(Vec::new(), |all| names(&all));
+        // Files that git knew and that the helper made it forget are not new.
+        let known = self.differ(self.at(), &["--cached", commit]);
+        let known = known.unwrap_or_default();
+        let is_whole = |path: &Path| {
+            let mut whole = changed.iter().filter(|one| one.after == Some(Entry::Other));
+            whole.any(|one| path.starts_with(&one.path))
+        };
+        let mut found = Vec::new();
+        for path in all.into_iter().filter(|path| !is_whole(path)) {
+            if known.iter().any(|known| known.starts_with(&path)) {
+                let files = walk(&self.to.join(&path)).unwrap_or_default();
+                let files = files.into_iter().map(|file| path.join(file));
+                found.extend(files.filter(|file| !known.contains(file)));
+            } else {
+                found.push(path);
+            }
+        }
+        found
     }
 
     /// Both texts in one, and whether they fit. `None` if this cannot be done line by line.
@@ -623,8 +772,8 @@ impl Copy {
         let mut merge = Merge::default();
         for Change {
             path,
-            before: base,
-            after: mine,
+            before: mut base,
+            after: mut mine,
         } in self.changed()?
         {
             let is_file = |entry: &Option<Entry>| matches!(entry, None | Some(Entry::File { .. }));
@@ -638,6 +787,7 @@ impl Copy {
                 continue;
             }
             let theirs = entry(&self.from.join(&path)).map_err(|err| err.to_string())?;
+            as_in(&theirs, [&mut base, &mut mine]);
             if theirs == mine {
                 continue;
             }
@@ -694,6 +844,20 @@ impl Copy {
                 }),
             }
         }
+        // If a directory became a link or a file, the project would only lose what was in it.
+        let out: BTreeSet<_> = merge
+            .left_out
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect();
+        let is_below = |path: &Path| path.ancestors().skip(1).any(|dir| out.contains(dir));
+        let changes = merge.changes.extract_if(.., |one| is_below(&one.path));
+        let mut below: Vec<_> = changes.map(|one| one.path).collect();
+        let conflicts = merge.conflicts.extract_if(.., |one| is_below(&one.path));
+        below.extend(conflicts.map(|one| one.path));
+        let why = "what is above it is not brought in";
+        let below = below.into_iter().map(|path| (path, why.to_string()));
+        merge.left_out.extend(below);
         Ok(merge)
     }
 
@@ -705,13 +869,29 @@ impl Copy {
                 return Err(format!("{} has just changed", self.name(&change.path)));
             }
         }
-        for (at, change) in merge.changes.iter().enumerate() {
-            if let Err(why) = put(root, &change.path, change.after.as_ref()) {
-                let done = merge.changes.iter().take(at);
-                for change in done {
-                    let _ = put(root, &change.path, change.before.as_ref());
+        let mut done: Vec<(&Change, Option<Permissions>)> = Vec::new();
+        for change in &merge.changes {
+            match put(root, change) {
+                Ok(mode) => done.push((change, mode)),
+                Err(mut why) => {
+                    let mut left = Vec::new();
+                    for (change, mode) in done.into_iter().rev() {
+                        let back = Change {
+                            path: change.path.clone(),
+                            before: change.after.clone(),
+                            after: change.before.clone(),
+                        };
+                        if put(root, &back).is_err() {
+                            left.push(self.name(&change.path));
+                        } else if let (None, Some(mode)) = (&change.after, mode) {
+                            let _ = fs::set_permissions(root.join(&change.path), mode);
+                        }
+                    }
+                    if !left.is_empty() {
+                        why.push_str(&format!(", and {} did not go back", some(&left)));
+                    }
+                    return Err(why);
                 }
-                return Err(why);
             }
         }
         Ok(())
@@ -721,7 +901,20 @@ impl Copy {
     /// says what the helper has to do.
     pub fn renew(&mut self, merge: &Merge) -> Result<String, String> {
         let failed = |err: io::Error| format!("cannot renew the copy: {err}");
-        let mut ours: BTreeSet<_> = self.changed()?.into_iter().map(|one| one.path).collect();
+        let mut ours = BTreeSet::new();
+        for mut change in self.changed()? {
+            let theirs = entry_in(&self.from, &change.path).map_err(failed)?;
+            let own = change.after.clone();
+            as_in(&theirs, [&mut change.before, &mut change.after]);
+            // Both have made the same change: what comes later is new.
+            if theirs == change.after && theirs != Some(Entry::Other) {
+                if theirs != own {
+                    set(&self.to.join(&change.path), theirs.as_ref()).map_err(failed)?;
+                }
+                self.newer.insert(change.path.clone(), theirs);
+            }
+            ours.insert(change.path);
+        }
         for change in &merge.changes {
             if self.base_of(&change.path)? != change.before {
                 set(&self.to.join(&change.path), change.after.as_ref()).map_err(failed)?;
@@ -761,9 +954,13 @@ impl Copy {
                 all
             }
         };
-        others.retain(|path| !ours.contains(path));
+        others.retain(|path| !ours.contains(path) && path.to_str().is_some());
         for path in others {
-            let theirs = entry(&self.from.join(&path)).map_err(failed)?;
+            if is_through_link(&self.to, &path) {
+                // The helper made that link, and it can lead out of the copy.
+                continue;
+            }
+            let theirs = entry_in(&self.from, &path).map_err(failed)?;
             if theirs != self.base_of(&path)? {
                 set(&self.to.join(&path), theirs.as_ref()).map_err(failed)?;
                 self.newer.insert(path, theirs);
@@ -773,14 +970,36 @@ impl Copy {
     }
 
     /// Keep what was changed, or only this of it, when it does not come into the project.
-    /// Says where it is, `None` if there is nothing.
+    /// Says where it is, `None` if there is nothing. New files that git ignores are kept too
+    /// if they are small, and named if not.
     pub fn save(&mut self, outputs: Option<&Path>, only: Option<&[PathBuf]>) -> Option<String> {
+        self.save_all(outputs, only, false)
+    }
+
+    /// After a crash nobody waits for what a build has made, so that alone is no news.
+    fn save_all(
+        &mut self,
+        outputs: Option<&Path>,
+        only: Option<&[PathBuf]>,
+        is_after_crash: bool,
+    ) -> Option<String> {
         let mut changed = self.changed();
+        let ignored = changed.as_ref().map(|changed| self.ignored(changed));
+        let ignored = ignored.unwrap_or_default().into_iter();
         if let (Ok(changed), Some(only)) = (&mut changed, only) {
             changed.retain(|change| only.contains(&change.path));
         }
-        if changed.as_ref().is_ok_and(Vec::is_empty) {
-            return None;
+        let (small, large): (Vec<_>, Vec<_>) =
+            ignored.partition(|path| is_small(&self.to.join(path)));
+        let names = |copy: &Self, paths: &[PathBuf]| {
+            some(&paths.iter().map(|path| copy.name(path)).collect::<Vec<_>>())
+        };
+        let lost = (!large.is_empty()).then(|| {
+            let large = names(self, &large);
+            format!("git ignores these, and they were too large to keep: {large}.")
+        });
+        if changed.as_ref().is_ok_and(Vec::is_empty) && small.is_empty() {
+            return lost.filter(|_| !is_after_crash);
         }
         let keep = |copy: &mut Self, why: &str| {
             copy.is_kept = true;
@@ -816,8 +1035,18 @@ impl Copy {
                 }
             }
         }
+        for path in &small {
+            let to = dir.join(path);
+            let parent = to.parent().map_or(Ok(()), fs::create_dir_all);
+            let moved = parent.and_then(|()| fs::rename(self.to.join(path), to));
+            written = written.and(moved);
+        }
         if let Err(err) = written {
-            return keep(self, &format!(", since they cannot be saved: {err}"));
+            let why = format!(
+                " or in {}, since not all can be saved: {err}",
+                dir.display()
+            );
+            return keep(self, &why);
         }
         let mut texts = Vec::new();
         if !files.is_empty() {
@@ -827,6 +1056,13 @@ impl Copy {
         if !gone.is_empty() {
             texts.push(format!("It had deleted {}.", some(&gone)));
         }
+        if !small.is_empty() {
+            let (small, dir) = (names(self, &small), dir.display());
+            texts.push(format!(
+                "git ignores these new ones, so they did not come in: {small}. They are in {dir}."
+            ));
+        }
+        texts.extend(lost);
         Some(texts.join(" "))
     }
 }
@@ -863,12 +1099,18 @@ fn may_change(path: &Path, name: &str, project: &Place) -> Result<(), String> {
     }
 }
 
-/// One file of the project.
-fn put(root: &Path, path: &Path, after: Option<&Entry>) -> Result<(), String> {
-    let path = root.join(path);
+/// Change one file of the project, if it is still as it was. Returns the permissions that it
+/// had.
+fn put(root: &Path, change: &Change) -> Result<Option<Permissions>, String> {
+    let path = root.join(&change.path);
     let failed = |err: io::Error| format!("cannot change {}: {err}", path.display());
+    // In this order: `files::put` sees by it whether somebody writes from here on.
     let before = fs::symlink_metadata(&path).ok();
-    let Some(Entry::File { bytes, runs }) = after else {
+    if entry(&path).map_err(failed)? != change.before {
+        return Err(format!("{} has just changed", path.display()));
+    }
+    let mode = before.as_ref().map(fs::Metadata::permissions);
+    let Some(Entry::File { bytes, runs }) = &change.after else {
         fs::remove_file(&path).map_err(failed)?;
         // git has no empty directories either.
         for dir in path.ancestors().skip(1).take_while(|dir| *dir != root) {
@@ -876,10 +1118,11 @@ fn put(root: &Path, path: &Path, after: Option<&Entry>) -> Result<(), String> {
                 break;
             }
         }
-        return Ok(());
+        return Ok(mode);
     };
     files::put(&path, bytes, before.as_ref()).map_err(|ToolError(why)| why)?;
-    set_runs(&path, *runs).map_err(failed)
+    set_runs(&path, *runs).map_err(failed)?;
+    Ok(mode)
 }
 
 /// A directory in this one. Without anything to add no slash is added either.
@@ -1001,7 +1244,7 @@ pub fn clean_up(copies: &Path, outputs: Option<&Path>) -> Vec<String> {
         };
         if !about.is_null()
             && !is_kept
-            && let Some(text) = copy.save(outputs, None)
+            && let Some(text) = copy.save_all(outputs, None, true)
         {
             news.push(format!(
                 "a helper was at work in {} when yach ended, and its changes are not in there. {text}",
@@ -1387,6 +1630,252 @@ mod tests {
             copy.merge(&p.place).unwrap();
         }
         assert!(!ran.exists());
+    }
+
+    /// The helper made a link of a directory: nothing is written or read behind it, and the
+    /// project does not lose what was in there.
+    #[test]
+    fn a_link_in_the_copy() {
+        for has_git in [true, false] {
+            let p = project(has_git);
+            let dir = &p.place.cwd;
+            let mut copy = make(&p);
+            let to = copy.cwd();
+            let other = p.base.join("other");
+            fs::create_dir(&other).unwrap();
+            fs::write(other.join("d"), "secret").unwrap();
+            fs::remove_dir_all(to.join("sub")).unwrap();
+            symlink(&other, to.join("sub")).unwrap();
+            replace(&to.join("a"), "line 5\n", "mine\n");
+            replace(&dir.join("a"), "line 5\n", "theirs\n");
+            fs::write(dir.join("sub/new"), "theirs").unwrap();
+            let merge = copy.merge(&p.place).unwrap();
+            assert!(merge.has_conflicts() && merge.changes.is_empty());
+            let out: Vec<_> = merge.left_out.iter().map(|(p, _)| copy.name(p)).collect();
+            assert_eq!(out, ["sub", "sub/d"]);
+            copy.renew(&merge).unwrap();
+            assert!(!other.join("new").exists());
+            assert_eq!(read(other.join("d")), "secret");
+        }
+    }
+
+    /// A file in place of a directory does not come in, so the directory stays.
+    #[test]
+    fn a_file_for_a_directory() {
+        let p = project(true);
+        let copy = make(&p);
+        fs::remove_dir_all(copy.cwd().join("sub")).unwrap();
+        fs::write(copy.cwd().join("sub"), "x").unwrap();
+        let merge = copy.merge(&p.place).unwrap();
+        assert!(merge.changes.is_empty() && merge.left_out.len() == 2);
+    }
+
+    /// A repository without a commit, here and there, is in nobody's way. And files in the
+    /// place of a submodule are not lost without a word.
+    #[test]
+    fn repositories_in_it() {
+        let p = project(true);
+        let dir = &p.place.cwd;
+        sh(
+            dir,
+            "git init -q ../module && cd ../module && echo x > f && git add f && \
+             git commit -qm x && cd - && \
+             git -c protocol.file.allow=always submodule --quiet add ../module module && \
+             git commit -qm module && git init -q 'empty [a]*' && echo x > 'empty [a]*/f'",
+        );
+        let mut copy = make(&p);
+        let to = copy.cwd();
+        assert!(copy.merge(&p.place).unwrap().left_out.is_empty());
+        sh(
+            &to,
+            "git init -q own && echo x > own/f && echo x > module/new",
+        );
+        fs::write(to.join("a"), "mine").unwrap();
+        let merge = copy.merge(&p.place).unwrap();
+        assert_eq!(merge.changes.len(), 1);
+        let mut out: Vec<_> = merge.left_out.iter().map(|(p, _)| copy.name(p)).collect();
+        out.sort();
+        assert_eq!(out, ["module", "own"]);
+        let outputs = p.base.join("outputs");
+        copy.save(Some(&outputs), None).unwrap();
+        let saved = fs::read_dir(&outputs).unwrap().next().unwrap().unwrap();
+        assert_eq!(read(saved.path().join("module/new")), "x\n");
+        assert_eq!(read(saved.path().join("own/f")), "x\n");
+    }
+
+    /// What the user writes while many files come in is not lost, and all goes back.
+    #[test]
+    fn somebody_writes_during_the_merge() {
+        let p = project(false);
+        let dir = p.place.cwd.clone();
+        let name = |n: u32| format!("m/{n:03}");
+        fs::create_dir(dir.join("m")).unwrap();
+        for deletes in [false, true] {
+            for n in 0..300 {
+                fs::write(dir.join(name(n)), "old").unwrap();
+            }
+            fs::set_permissions(dir.join(name(1)), Permissions::from_mode(0o600)).unwrap();
+            let copy = make(&p);
+            for n in 0..300 {
+                fs::write(copy.cwd().join(name(n)), "helper").unwrap();
+            }
+            fs::remove_file(copy.cwd().join(name(1))).unwrap();
+            if deletes {
+                fs::remove_file(copy.cwd().join(name(299))).unwrap();
+            }
+            let merge = copy.merge(&p.place).unwrap();
+            let user = thread::spawn({
+                let (first, last) = (dir.join(name(0)), dir.join(name(299)));
+                move || {
+                    while fs::read(&first).unwrap() != b"helper" {
+                        thread::yield_now();
+                    }
+                    fs::write(last, "the user").unwrap();
+                }
+            });
+            let why = copy.apply(&merge).unwrap_err();
+            user.join().unwrap();
+            assert!(why.ends_with("has just changed"), "{why}");
+            assert_eq!(read(dir.join(name(299))), "the user");
+            assert!((0..299).all(|n| read(dir.join(name(n))) == "old"));
+            let mode = fs::metadata(dir.join(name(1))).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600);
+        }
+    }
+
+    /// git says nothing about them, so we have to.
+    #[test]
+    fn new_files_that_git_ignores() {
+        let p = project(true);
+        fs::write(p.place.cwd.join(".gitignore"), "ignored\nout\ntarget\n").unwrap();
+        let outputs = p.base.join("outputs");
+        let mut copy = make(&p);
+        let to = copy.cwd();
+        fs::write(to.join("ignored"), "work").unwrap();
+        fs::create_dir(to.join("out")).unwrap();
+        fs::write(to.join("out/report"), "text").unwrap();
+        fs::create_dir(to.join("target")).unwrap();
+        fs::write(to.join("target/x"), vec![0; 2 * 1024 * 1024]).unwrap();
+        let said = copy.save(Some(&outputs), Some(&[])).unwrap();
+        assert!(said.contains("did not come in: ignored, out."), "{said}");
+        assert!(said.contains("too large to keep: target."), "{said}");
+        let saved = fs::read_dir(&outputs).unwrap().next().unwrap().unwrap();
+        assert_eq!(read(saved.path().join("ignored")), "work");
+        assert_eq!(read(saved.path().join("out/report")), "text");
+        // What a build has made is no news after a crash.
+        let mut copy = make(&p);
+        fs::create_dir(copy.cwd().join("target")).unwrap();
+        fs::write(copy.cwd().join("target/x"), vec![0; 2 * 1024 * 1024]).unwrap();
+        assert_eq!(copy.save_all(Some(&outputs), None, true), None);
+        assert!(copy.save(Some(&outputs), None).unwrap().contains("target"));
+    }
+
+    /// Nothing is moved twice, and what git knew is not new.
+    #[test]
+    fn ignored_and_changed() {
+        let p = project(true);
+        fs::write(p.place.cwd.join("sub/e"), "e").unwrap();
+        sh(&p.place.cwd, "git add sub/e");
+        let mut copy = make(&p);
+        sh(
+            &copy.cwd(),
+            "rm a && mkdir a && echo x > a/x && echo x > a/ignored && \
+             echo sub >> .gitignore && git rm -rq --cached sub && echo mine > sub/d && \
+             echo new > sub/new",
+        );
+        let outputs = p.base.join("outputs");
+        let said = copy.save(Some(&outputs), None).unwrap();
+        assert!(said.contains("did not come in: sub/new."), "{said}");
+        assert!(!said.contains("can be saved") && !said.contains("sub/e"));
+        let saved = fs::read_dir(&outputs).unwrap().next().unwrap().unwrap();
+        for (name, text) in [("a/ignored", "x\n"), ("a/x", "x\n"), ("sub/d", "mine\n")] {
+            assert_eq!(read(saved.path().join(name)), text);
+        }
+        assert_eq!(read(saved.path().join("sub/new")), "new\n");
+    }
+
+    /// With this git writes a worktree in another way, and changes the user's configuration.
+    #[test]
+    fn a_worktree_with_relative_paths() {
+        let p = project(true);
+        sh(&p.place.cwd, "git config worktree.useRelativePaths true");
+        let before = read(p.place.cwd.join(".git/config"));
+        let copy = make(&p);
+        assert!(copy.merge(&p.place).unwrap().changes.is_empty());
+        drop(copy);
+        is_clean(&p);
+        assert_eq!(read(p.place.cwd.join(".git/config")), before);
+    }
+
+    /// The second try starts from the change that both have.
+    #[test]
+    fn the_same_change_on_both_sides() {
+        for has_git in [true, false] {
+            let p = project(has_git);
+            let dir = &p.place.cwd;
+            let mut copy = make(&p);
+            let to = copy.cwd();
+            for dir in [dir, &to] {
+                replace(&dir.join("b"), "line 5\n", "both\n");
+            }
+            replace(&to.join("a"), "line 5\n", "mine\n");
+            replace(&dir.join("a"), "line 5\n", "theirs\n");
+            let merge = copy.merge(&p.place).unwrap();
+            assert!(merge.has_conflicts());
+            copy.renew(&merge).unwrap();
+            fs::write(to.join("a"), "solved").unwrap();
+            replace(&to.join("b"), "both\n", "both and more\n");
+            let merge = copy.merge(&p.place).unwrap();
+            assert!(!merge.has_conflicts() && merge.changes.len() == 2);
+        }
+    }
+
+    /// git keeps other ends of lines than the project has: that is no change of the user.
+    #[test]
+    fn ends_of_lines_of_windows() {
+        let p = project(true);
+        let dir = &p.place.cwd;
+        fs::write(dir.join(".gitattributes"), "* text=auto\n").unwrap();
+        fs::write(dir.join("w"), "1\r\n2\r\n3\r\n").unwrap();
+        let copy = make(&p);
+        replace(&copy.cwd().join("w"), "2", "two");
+        let merge = copy.merge(&p.place).unwrap();
+        assert!(!merge.has_conflicts());
+        copy.apply(&merge).unwrap();
+        assert_eq!(read(dir.join("w")), "1\r\ntwo\r\n3\r\n");
+
+        // Both change it in the same way, and the helper goes on with it after a conflict.
+        let mut copy = make(&p);
+        let to = copy.cwd();
+        fs::write(to.join("w"), "1\n2\n").unwrap();
+        fs::write(dir.join("w"), "1\r\n2\r\n").unwrap();
+        fs::write(to.join("a"), "mine").unwrap();
+        fs::write(dir.join("a"), "theirs").unwrap();
+        let merge = copy.merge(&p.place).unwrap();
+        copy.renew(&merge).unwrap();
+        fs::write(to.join("a"), "solved").unwrap();
+        replace(&to.join("w"), "2", "more");
+        let merge = copy.merge(&p.place).unwrap();
+        assert!(!merge.has_conflicts());
+        copy.apply(&merge).unwrap();
+        assert_eq!(read(dir.join("w")), "1\r\nmore\r\n");
+    }
+
+    /// macOS has no such names.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_no_utf8() {
+        let p = project(true);
+        let outputs = p.base.join("outputs");
+        let mut copy = make(&p);
+        let name = OsStr::from_bytes(b"x\xff");
+        fs::write(copy.cwd().join(name), "work").unwrap();
+        fs::write(copy.cwd().join("a"), "mine").unwrap();
+        let merge = copy.merge(&p.place).unwrap();
+        assert_eq!((merge.changes.len(), merge.left_out.len()), (1, 1));
+        copy.save(Some(&outputs), None).unwrap();
+        let saved = fs::read_dir(&outputs).unwrap().next().unwrap().unwrap();
+        assert_eq!(read(saved.path().join(name)), "work");
     }
 
     #[test]

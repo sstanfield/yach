@@ -33,6 +33,8 @@ struct Now {
     call: String,
     /// The last sign of life.
     heard: Instant,
+    /// It runs a call or waits for the user, so nothing can come from its server.
+    is_busy: bool,
     /// Its server had no answer, and is asked again.
     is_trying: bool,
     has_ended: bool,
@@ -58,6 +60,7 @@ impl Work {
                 step: 0,
                 call: String::new(),
                 heard: Instant::now(),
+                is_busy: false,
                 is_trying: false,
                 has_ended: false,
                 is_background: false,
@@ -88,6 +91,14 @@ impl Work {
     pub fn calls(&self, call: String) {
         let mut now = self.now();
         now.call = call;
+        now.heard = Instant::now();
+    }
+
+    /// It does something without its server, or is done with that. The server gets all of its
+    /// time after it.
+    pub fn is_busy(&self, is_busy: bool) {
+        let mut now = self.now();
+        now.is_busy = is_busy;
         now.heard = Instant::now();
     }
 
@@ -140,7 +151,7 @@ impl Work {
     /// Nothing comes although something should.
     pub fn is_silent(&self) -> bool {
         let now = self.now();
-        now.has_place && !now.has_ended && now.heard.elapsed() >= SILENT
+        now.has_place && !now.is_busy && !now.has_ended && now.heard.elapsed() >= SILENT
     }
 
     /// It was asked for the same, word by word.
@@ -183,12 +194,12 @@ impl Work {
         let quiet = now.heard.elapsed();
         if now.is_trying {
             text.push_str("; its server had no answer and is asked again");
-        } else if now.has_place && quiet >= SILENT {
+        } else if now.has_place && !now.is_busy && quiet >= SILENT {
             text.push_str(&format!(
                 "; nothing came from its server for {} min: that can be a long request, or it hangs",
                 quiet.as_secs() / 60
             ));
-        } else if now.has_place && with_times {
+        } else if now.has_place && !now.is_busy && with_times {
             text.push_str(&format!("; last sign of life {} s ago", quiet.as_secs()));
         }
         if with_times {
@@ -324,7 +335,13 @@ mod tests {
         assert!(!work.is_silent());
         work.now().heard = Instant::now().checked_sub(SILENT).unwrap();
         assert!(work.is_silent() && work.state(false).contains("for 3 min"));
+        // A long build, or a question that the user has not answered yet.
+        work.now().is_busy = true;
+        assert!(!work.is_silent() && !work.state(true).contains("nothing came"));
+        work.is_busy(false);
+        assert!(!work.is_silent());
         // Who waits for a place is not silent, however long it takes.
+        work.now().heard = Instant::now().checked_sub(SILENT).unwrap();
         work.now().has_place = false;
         assert!(!work.is_silent());
         work.has_place(true);

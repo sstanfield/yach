@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::agent::{Helpers, TOOLS, that_can_start};
+use super::agent::{Helpers, that_can_start};
 use super::client::{Client, Failure};
 use super::compact::{self, Reason};
 use super::context::{self, Context, LOST};
@@ -96,6 +96,7 @@ pub const ASIDE: &str = "[yach: this is a side conversation now. The one before 
                          it. The user has a question by the way. Answer only that, and briefly. \
                          From here on you can only look: read, grep and find work, no other tool \
                          does.]";
+const LOOKS: [&str; 3] = ["read", "grep", "find"];
 const ONLY_LOOKS: &str = "Not run: in this side conversation only read, grep and find work, and \
                           only where no question is needed. Answer with what you know, and say what \
                           is missing.";
@@ -133,6 +134,8 @@ pub struct Turns {
     pub agreed: Option<bool>,
     /// The plan that is built.
     pub handed: Option<String>,
+    /// This turn builds it. Later it can be done, or something else is.
+    pub is_building: bool,
     /// When this turn has to be over.
     pub until: Option<Instant>,
     pub tools: Tools,
@@ -408,6 +411,10 @@ impl Turns {
                 }
             }
         }
+        if self.told_to_plan {
+            // The user agreed, and stopped it before it was built.
+            self.handed = None;
+        }
         for (id, (task, tool)) in helpers {
             self.ended(&tool, agent::GONE.into(), true);
             self.pending.push(Entry::Helper {
@@ -548,6 +555,7 @@ impl Turns {
                         let reason = self.turn(&cancel, &mut tokens);
                         // After a good end none runs. But the next turn has another cancel.
                         self.stop_helpers();
+                        self.is_building = false;
                         // Their answers are not lost if this was the last turn.
                         self.flush();
                         let more = std::mem::take(&mut self.helpers.tokens);
@@ -1037,6 +1045,11 @@ impl Turns {
 
     fn turn(&mut self, cancel: &Cancel, tokens: &mut Tokens) -> StopReason {
         self.has_planned = false;
+        self.is_building = false;
+        // The user has stopped the last turn before the plan was built.
+        if self.agreed.take().is_some() {
+            self.handed = None;
+        }
         // The server may have more room by now.
         self.refused = None;
         let (mut has_worked, mut reminders) = (false, 0);
@@ -1226,6 +1239,7 @@ impl Turns {
         }
         let model = self.common.models.get(state.chosen.model);
         drop(state);
+        self.is_building = true;
         self.tell_mode();
         match model {
             Some(model) if only_plan => self.leave_only_plan(&model),
@@ -1383,7 +1397,7 @@ impl Turns {
                 let known = self.tools.known(name, arguments);
                 known.and_then(|known| match known.0.spec().name.as_str() {
                     // It has all of them only to have the same start as the main one.
-                    name if self.is_side && !TOOLS.contains(&name) => {
+                    name if self.is_side && !LOOKS.contains(&name) => {
                         Err(ToolError(ONLY_LOOKS.into()))
                     }
                     _ => Ok(known),

@@ -24,6 +24,8 @@ const START: &str = "[yach: the conversation was too long, so this took the plac
 /// What to do with a plan that somebody else may have made.
 pub const BUILD: &str = "Build all of it now, step by step, and test it. If something in it cannot \
                          work, say so and take the closest way that does.";
+const BUILT: &str = "That was in an earlier turn, and it may be done. Go on with it only if the \
+                     last prompts want that.";
 const NONE: &str = "There is no summary, it did not work. Look at the files, and at git status \
                     and git diff, to see what was done.";
 
@@ -215,8 +217,9 @@ impl Turns {
             } else {
                 ""
             };
+            let what = if self.is_building { BUILD } else { BUILT };
             text.push_str(&format!(
-                "\n\n[yach: the user has agreed with this plan. {BUILD}]\n{}{more}",
+                "\n\n[yach: the user has agreed with this plan. {what}]\n{}{more}",
                 &plan[..end]
             ));
         }

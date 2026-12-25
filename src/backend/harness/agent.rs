@@ -649,7 +649,10 @@ impl Helper {
                     (_, true) => format!("{text}\n[The end is cut off.]"),
                     _ => text.into(),
                 };
-                match self.deliver(&said)? {
+                self.work.is_busy(true);
+                let delivered = self.deliver(&said);
+                self.work.is_busy(false);
+                match delivered? {
                     Next::Done(text) => return Ok(text),
                     Next::Again(todo) => {
                         context.add(&turn::entry(&reply, Vec::new(), &model), model.thoughts);
@@ -695,7 +698,10 @@ impl Helper {
                     Some(_) => known,
                     None => Err(ToolError(turn::NO_ROOM.into())),
                 };
-                let (failed, mut text) = match self.call(&call.id, known) {
+                self.work.is_busy(true);
+                let called = self.call(&call.id, known);
+                self.work.is_busy(false);
+                let (failed, mut text) = match called {
                     Ok((output, path)) => {
                         if let Some(path) = path {
                             notes.extend(self.meet(&path, &context, &notes, room.result() / 2));

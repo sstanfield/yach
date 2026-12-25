@@ -143,21 +143,18 @@ impl Writer {
                 self.list(changes)
             ),
         };
+        let left = merge.left_out.iter();
+        let paths: Vec<_> = left.map(|(path, _)| path.clone()).collect();
         if !merge.left_out.is_empty() {
             let line = |(path, why): &(PathBuf, String)| {
                 format!("{} ({})", self.copy.name(path), self.copy.for_others(why))
             };
             let list: Vec<_> = merge.left_out.iter().map(line).collect();
-            let paths: Vec<_> = merge
-                .left_out
-                .iter()
-                .map(|(path, _)| path.clone())
-                .collect();
             text.push_str(&format!(" Not brought into it: {}.", some(&list)));
-            let outputs = self.project.outputs.as_deref();
-            if let Some(saved) = self.copy.save(outputs, Some(&paths)) {
-                text.push_str(&format!(" {saved}"));
-            }
+        }
+        let outputs = self.project.outputs.as_deref();
+        if let Some(saved) = self.copy.save(outputs, Some(&paths)) {
+            text.push_str(&format!(" {saved}"));
         }
         text.push(']');
         text
