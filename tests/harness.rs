@@ -5532,6 +5532,28 @@ fn only_the_plan_is_handed_over() {
     assert!(!now.contains("Build all of it now"), "{now}");
 }
 
+/// The server has read a call as the model wrote it, so that is how it goes back.
+#[test]
+fn calls_go_back_as_they_were() {
+    let project = Project::new();
+    let good = r#"{"path": "a", "content": "one <two>"}"#;
+    let broken = r#"{"path": "a", "limit": "20", }"#;
+    let server = steps(vec![
+        vec![Say::call("write", good)],
+        vec![Say::call("read", broken)],
+    ]);
+    let mut agent = project.agent(server.settings());
+    work(&mut agent, "yes");
+    let all = messages(server.bodies().last().unwrap());
+    let arguments = |at: usize| {
+        let text = &all[at]["tool_calls"][0]["function"]["arguments"];
+        text.as_str().unwrap().to_string()
+    };
+    assert_eq!(arguments(2), good);
+    // What was repaired is in the new form.
+    assert_eq!(arguments(4), r#"{"limit":20,"path":"a"}"#);
+}
+
 /// The start of the conversation after so much that `/compact` has something to do.
 fn after_a_summary(agent: &mut Agent, server: &ModelServer) -> String {
     let long = "word ".repeat(3000);

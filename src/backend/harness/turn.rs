@@ -1847,10 +1847,18 @@ fn is_circle(last: &VecDeque<u64>, rounds: usize) -> bool {
     is_small || (1..=LONGEST_CIRCLE).any(is_round)
 }
 
-/// The name and the arguments of a call as they are kept.
+/// The name and the arguments of a call as they are kept. What needed no repair stays as the
+/// model wrote it, with its fields in the same order: the server knows only that.
 pub fn as_kept(raw: &RawCall, known: &Result<Known, ToolError>) -> (String, String) {
     match known {
-        Ok((tool, args)) => (tool.spec().name.to_string(), args.to_string()),
+        Ok((tool, args)) => {
+            let is_same = serde_json::from_str::<Value>(&raw.arguments).is_ok_and(|v| v == *args);
+            let arguments = match is_same {
+                true => raw.arguments.clone(),
+                false => args.to_string(),
+            };
+            (tool.spec().name.to_string(), arguments)
+        }
         Err(_) => (raw.name.clone(), valid(&raw.arguments)),
     }
 }
