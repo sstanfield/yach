@@ -8,13 +8,16 @@ use super::model::Model;
 use super::model::chat::Reply;
 use super::session::Entry;
 use super::tools::{Cancel, Jobs, plan};
-use super::turn::{NO_SHELL, Turns};
+use super::turn::{ASIDE, NO_SHELL, Turns};
 use crate::model::{AgentEvent, Tokens, ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus};
 
 pub const QUESTION: &str = include_str!("summary.md");
 
 /// How often to ask for a summary, before it has to go without.
 const TRIES: u32 = 4;
+
+/// Words beside a call are no summary, unless there are more of them and nothing better comes.
+const LEAST_BESIDE: usize = 300;
 
 /// The most of a summary, in bytes.
 const MAX_SUMMARY: usize = 32 * 1024;
@@ -81,6 +84,7 @@ pub fn summary(
     mut ask: impl FnMut(&[u8]) -> Result<Reply, Failure>,
 ) -> Result<Option<String>, Failure> {
     let mut fits = (room.window < u64::MAX).then_some(room);
+    let mut beside = None;
     for number in 0..TRIES {
         let mut body = context.ask_for_summary(model, question, fits);
         if number > 0 {
@@ -93,7 +97,10 @@ pub fn summary(
                 let mut text = reply.text.trim().to_string();
                 let most = MAX_SUMMARY.min(room.result() / 2);
                 text.truncate(text.floor_char_boundary(most));
-                if !text.is_empty() {
+                if !reply.calls.is_empty() {
+                    // It goes on with the work: "Let me look at the file."
+                    beside = beside.max(Some(text).filter(|text| text.len() > LEAST_BESIDE));
+                } else if !text.is_empty() {
                     return Ok(Some(text));
                 }
             }
@@ -105,7 +112,7 @@ pub fn summary(
             Err(other) => return Err(other),
         }
     }
-    Ok(None)
+    Ok(beside)
 }
 
 /// What takes the place of the older part: the summary, and what the model must know besides its
@@ -144,6 +151,7 @@ impl Turns {
         tokens: &mut Tokens,
     ) -> Result<bool, Failure> {
         let before = self.context.size();
+        let prompt = self.context.new_prompt().cloned();
         let mut room = room(model);
         if reason == Reason::Refused {
             // It is smaller than we were told.
@@ -174,6 +182,13 @@ impl Turns {
                 keep,
             });
             self.ended(&id, format!("{}\n\n{text}", self.freed(before)), false);
+        }
+        if prompt.is_some_and(|prompt| !self.context.has(&prompt)) {
+            self.send(AgentEvent::Warning(
+                "your last message is too long for this model, so it sees only the start and the \
+                 end of it. Better put a long text into a file, and name that"
+                    .into(),
+            ));
         }
         let now = self.context.size();
         self.usage(Some(now), model.context);
@@ -266,6 +281,9 @@ impl Turns {
     /// What the model must know besides its own words, since it does not always copy well.
     fn frame(&self, start: &str, keep: usize, room: Room) -> String {
         let mut text = with_prompts(start, &self.context, keep, room);
+        if self.is_side {
+            text.push_str(&format!("\n\n{ASIDE}"));
+        }
         if let Some(plan) = &self.handed {
             let end = plan.floor_char_boundary(MAX_SUMMARY.min(room.result() / 2));
             let more = if end < plan.len() {

@@ -63,6 +63,8 @@ pub struct Client {
     pub partial: Option<String>,
     /// The user has seen text of this answer.
     pub has_shown: bool,
+    /// The status of the last answer, if that was an error.
+    pub status: Option<u16>,
 }
 
 impl Client {
@@ -79,6 +81,7 @@ impl Client {
             work: Some(Arc::clone(work)),
             partial: None,
             has_shown: false,
+            status: None,
         }
     }
 
@@ -137,7 +140,7 @@ impl Client {
             if is_hopeless
                 || start.get_or_insert_with(Instant::now).elapsed() + pause > self.common.patience
             {
-                return Err(Failure::Final(why));
+                return Err(Failure::Later(why, None));
             }
             if let Some(work) = &self.work {
                 work.tries_again();
@@ -158,6 +161,16 @@ impl Client {
                 }
                 std::thread::sleep(TICK.min(pause));
             }
+        }
+    }
+
+    /// Whether this can come from an image in the request. Not if the server was away, or does
+    /// not know the user. Some answer with 500 if their model sees none.
+    pub fn may_be_the_image(&self, failure: &Failure) -> bool {
+        match failure {
+            Failure::Final(_) => !matches!(self.status, Some(401..=403)),
+            Failure::Later(..) => self.status == Some(500),
+            _ => false,
         }
     }
 
@@ -195,6 +208,7 @@ impl Client {
         }
         self.next_message += 1;
         self.has_shown = false;
+        self.status = None;
         let answer = http::post(
             &model.target,
             model.api.path(),
@@ -242,6 +256,7 @@ impl Client {
             match (piece, &mut refusal) {
                 (Piece::Status(200..=299, _), _) => {}
                 (Piece::Status(status, later), _) => {
+                    self.status = Some(status);
                     // It is the right address, and it says itself that it will come back.
                     self.has_worked |= matches!(status, 429 | 503 | 529);
                     refusal = Some((status, later, Vec::new()));

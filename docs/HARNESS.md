@@ -348,8 +348,9 @@ All of it is built. This was the order, by what they give for the work, by my ju
 - A result can only be text in this API. So the image is in a message of the user after the results
   of all calls, with its path. The file of the session has it too (H11).
 - It counts as 1,600 tokens, whatever its size. When room is made they go with the old results.
-- **A server that refuses one would refuse every request after it.** If a request with a new image
-  fails, the image is taken out for good, the user gets a warning, and the request is sent again.
+- **A server that refuses one would refuse every request after it.** If it refuses a request with a new image,
+  the image is taken out for good, the user gets a warning, and the request is sent again. Not if the server
+  is away, busy, or does not take the key: then the image is not the reason.
 - A model without `images` gets a text in their place, also after `/model`.
 
 ### Layer 3: probably not
@@ -496,7 +497,7 @@ text of a command or a path is never changed.**
 - **What always stays word for word:** the last 20,000 tokens, or a quarter of a small window. Never cut
   between a call and its result. Instructions are never part of a summary.
 - **What yach adds to a summary,** since models do not always copy well: the last prompts of the
-  user (up to 8 KiB), a plan with open steps, that the shell is off, the added projects with
+  user (up to 8 KiB, a longer one without its middle, and the user is told if that is the new one), a plan with open steps, that the shell is off, the added projects with
   their instructions, that a plan is wanted, and what runs in the background: commands and helpers.
 - After it `write` does not replace a file that the model has not read again.
 - **If the server says that it is too long,** the window is smaller than we were told, or nobody
@@ -510,8 +511,8 @@ text of a command or a path is never changed.**
 - One result is at most a quarter of the window, also below 50 KiB, and all results of one answer
   together about half of it, with the `AGENTS.md` of directories and the images that come with them.
   `read` says where to go on, so that nothing counts as read that is not. A call for which nothing is
-  left does not run, and the model is told to make it again.
-- **Results are read before they go.** Those that no answer has followed stay, also above the limit as
+  left does not run, and the model is told to make it again. What helpers have found in the background shares this too.
+- **Results are read before they go,** and so are prompts and what helpers have found. Those that no answer has followed stay, also above the limit as
   long as an answer still fits. What was before them goes first. Not after the server has refused them, or with
   `/compact`.
 - `/compact [what matters most]` makes a summary at any time.

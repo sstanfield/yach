@@ -124,6 +124,39 @@ impl Room {
     }
 }
 
+/// The start and the end of a text that is longer.
+fn without_middle(text: &str, most: usize) -> String {
+    if text.len() <= most {
+        return text.into();
+    }
+    let start = text.floor_char_boundary(most / 2);
+    let end = text.ceil_char_boundary(text.len() - most / 2);
+    let (start, end) = (text.get(..start), text.get(end..));
+    let (start, end) = (start.unwrap_or_default(), end.unwrap_or_default());
+    format!("{start}\n[… yach: the middle was too long …]\n{end}")
+}
+
+/// A message of the user without the middle of its texts, if those are longer.
+fn shorter(message: &Value, most: usize) -> Option<Value> {
+    if message["role"] != "user" || size(message) <= most {
+        return None;
+    }
+    let mut message = message.clone();
+    let cut = |text: &mut Value| {
+        if let Some(short) = text.as_str().map(|text| without_middle(text, most)) {
+            *text = short.into();
+        }
+    };
+    match &mut message["content"] {
+        Value::Array(parts) => {
+            let texts = parts.iter_mut().filter_map(|part| part.get_mut("text"));
+            texts.for_each(cut);
+        }
+        text => cut(text),
+    }
+    Some(message)
+}
+
 impl Context {
     pub fn new(system: String, tools: Value) -> Self {
         Self {
@@ -293,12 +326,22 @@ impl Context {
         start
     }
 
-    /// The answer whose results the model has not read yet, if it is the last one.
+    /// Where that starts what the model has not read yet: results with the answer that wanted
+    /// them, a prompt, or what helpers have found.
     fn unread(&self) -> Option<usize> {
         let last = self.last_answer();
-        let results = self.messages.get(last..).unwrap_or_default();
-        let has_some = results.iter().any(|message| message["role"] == "tool");
-        last.checked_sub(1).filter(|_| has_some)
+        let first = self.messages.get(last)?;
+        Some(last - usize::from(first["role"] == "tool" && last > 0))
+    }
+
+    /// The last prompt, if the model has not answered since.
+    pub fn new_prompt(&self) -> Option<&String> {
+        let new = self.messages.get(self.last_answer()..)?;
+        let is_in = |text: &&String| {
+            let mut texts = new.iter().map(|message| text_in(&message["content"]));
+            texts.any(|new| new.contains(text.as_str()))
+        };
+        self.prompts.last().filter(is_in)
     }
 
     /// The size without the messages before this one.
@@ -452,6 +495,9 @@ impl Context {
                 // Too much for that. The end counts most then.
                 all = self.copy();
                 all.clear(0);
+                // One that is larger than all may be is no reason to leave out what is before it.
+                let most = room.result();
+                all.leave_out(.., |message| shorter(message, most));
                 let fixed = all.share(all.fixed + question.len());
                 let start = all.tail(room.limit().saturating_sub(fixed));
                 if start > 0 {
@@ -507,7 +553,7 @@ impl Context {
     }
 
     /// What the user has asked and the last messages do not have, word for word. The last
-    /// words count most.
+    /// ones count most, and of a long one its start and its end.
     pub fn old_prompts(&self, keep: usize, room: Room) -> String {
         let start = self.messages.len().saturating_sub(keep);
         let tail = self.messages.get(start..).unwrap_or_default();
@@ -518,16 +564,17 @@ impl Context {
         let mut room = MAX_PROMPTS.min(room.result() / 4);
         let mut found = Vec::new();
         for prompt in self.prompts.iter().rev().filter(|text| !is_there(text)) {
-            let end = prompt.floor_char_boundary(room);
-            room -= end;
-            let is_cut = end < prompt.len();
-            let more = if is_cut { " [… cut off]" } else { "" };
-            if end > 0 {
-                found.push(format!("- {}{more}", prompt.get(..end).unwrap_or_default()));
+            if prompt.len() <= room {
+                room -= prompt.len();
+                found.push(format!("- {prompt}"));
+                continue;
             }
-            if is_cut {
+            // The rest is for those before it.
+            room /= 2;
+            if room < SMALL {
                 break;
             }
+            found.push(format!("- {}", without_middle(prompt, room)));
         }
         found.reverse();
         found.join("\n")
@@ -1405,12 +1452,14 @@ mod tests {
             context.add(&answer("ok", &[]), true);
         }
         let room = Room { window: 100_000 };
-        // The last one is still there. Of the long one there is a part, and nothing before.
+        // The last one is still there. Of the long one there are both ends, and it leaves room
+        // for what was before it.
         let said = context.old_prompts(2, room);
         assert!(
-            said.starts_with("- \u{e4}") && said.ends_with("[… cut off]\n- third"),
+            said.starts_with("- first\n- \u{e4}") && said.ends_with("\u{e4}\n- third"),
             "{said}"
         );
+        assert!(said.contains("the middle was too long"));
         assert!(said.len() < MAX_PROMPTS + 100);
     }
 

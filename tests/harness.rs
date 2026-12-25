@@ -5962,5 +5962,175 @@ fn a_plan_is_built_without_a_question() {
     assert!(!offered(&server.bodies()[0]).contains(&"hand_over".into()));
 }
 
+/// A summary request answered with a few words and a call.
+#[test]
+fn a_few_words_and_a_call_are_no_summary() {
+    let project = Project::new();
+    let server = ModelServer::start(|request| {
+        if is_for_summary(request) {
+            return match request.get("tool_choice") {
+                None => vec![Say::Text("Let me look at the file."), read("a")],
+                Some(_) => vec![Say::Text("THE REAL SUMMARY")],
+            };
+        }
+        vec![Say::Text("end")]
+    });
+    let mut settings = server.settings();
+    settings.models[0].context = Some(20_000);
+    let mut agent = project.agent(settings);
+    let long = "word ".repeat(4000);
+    for prompt in [&long, &long, "/compact", "last"] {
+        agent.prompt(prompt).unwrap();
+        agent.wait_for(is_idle);
+    }
+    let body = server.bodies().pop().unwrap();
+    assert!(body.contains("THE REAL SUMMARY"));
+}
+
+/// A name that no server takes back.
+#[test]
+fn a_strange_name() {
+    let project = Project::new();
+    let server = steps(vec![vec![Say::call("look at this!", "{}")]]);
+    let mut agent = project.agent(server.settings());
+    work(&mut agent, "yes");
+    let body = server.bodies().pop().unwrap();
+    assert!(!body.contains("\"name\":\"look at this!\"") && body.contains("look_at_this_"));
+}
+
+/// Also when there was no room for the note that says so.
+#[test]
+fn the_side_knows_what_it_is() {
+    let project = Project::new();
+    let long: &'static str = Box::leak("some words ".repeat(700).into_boxed_str());
+    let server = ModelServer::start(move |request| match is_for_summary(request) {
+        true => vec![Say::Text("SUMMARY")],
+        false => vec![Say::Text(long)],
+    });
+    let mut settings = server.settings();
+    settings.models[0].context = Some(16_000);
+    let mut agent = project.agent(settings);
+    agent.prompt("BUILD THE THING").unwrap();
+    agent.wait_for(is_idle);
+    let side = SessionId("beside".into());
+    let session = agent.session.clone();
+    agent.submit(Command::OpenSide {
+        session,
+        side: side.clone(),
+    });
+    for n in 0..6 {
+        agent.submit(Command::Prompt {
+            session: side.clone(),
+            text: format!("WHAT COLOR {n}?"),
+        });
+        agent.wait_for(is_idle);
+    }
+    let body = server.bodies().pop().unwrap();
+    assert!(body.contains(ON_THE_SIDE));
+}
+
+/// The server goes away for a moment after an image came.
+#[test]
+fn an_image_and_a_server_that_is_away() {
+    let project = Project::new();
+    fs::write(
+        project.cwd().join("a.png"),
+        b"\x89PNG\r\n\x1a\nnot really\0",
+    )
+    .unwrap();
+    let away = Arc::new(AtomicUsize::new(1));
+    let is_away = Arc::clone(&away);
+    let server = ModelServer::start(move |request| {
+        let text = request.to_string();
+        match text.contains("\"tool\"") {
+            true if is_away.load(Ordering::SeqCst) == 1 => vec![Say::Status(503, "loading model")],
+            true => vec![Say::Text("end")],
+            _ => vec![read("a.png")],
+        }
+    });
+    let mut settings = server.settings();
+    settings.models[0].images = true;
+    settings.patience = Duration::from_millis(300);
+    let mut agent = project.agent(settings);
+    let (events, reason) = work(&mut agent, "yes");
+    assert!(matches!(reason, StopReason::Error(_)), "{reason:?}");
+    let is_blamed = |event: &AgentEvent| matches!(event, AgentEvent::Warning(text) if text.contains("the image"));
+    assert_eq!(count(&events, is_blamed), 0);
+    away.store(0, Ordering::SeqCst);
+    agent.prompt("go on, the server is there again").unwrap();
+    agent.wait_for(is_idle);
+    let body = server.bodies().pop().unwrap();
+    println!("{}", messages(&body).last().unwrap());
+    assert!(body.contains("image_url"));
+}
+
+/// A prompt that is larger than the window, after a short conversation. Nothing else goes for it,
+/// its end is seen, and the user is told.
+#[test]
+fn a_prompt_that_is_too_long() {
+    for told in [Some(20_000), None] {
+        let project = Project::new();
+        let server = ModelServer::start(|request| {
+            if request.to_string().len() / 3 > 20_000 {
+                return vec![Say::Status(400, "Prompt is too long: 9 tokens > 8")];
+            }
+            if is_for_summary(request) {
+                return vec![Say::Text("SUMMARY")];
+            }
+            vec![Say::Text("the answer is noted")]
+        });
+        let mut settings = server.settings();
+        settings.models[0].context = told;
+        let mut agent = project.agent(settings);
+        agent.prompt("the code word is ZEBRA, never push").unwrap();
+        agent.wait_for(is_idle);
+        let huge = format!("{}\nWHAT IS WRONG IN THIS LOG?", "log line\n".repeat(9000));
+        agent.prompt(&huge).unwrap();
+        let events = agent.wait_for(is_idle);
+        let is_told = |event: &AgentEvent| matches!(event, AgentEvent::Warning(text) if text.contains("too long for this model"));
+        assert_eq!(count(&events, is_told), 1, "{events:?}");
+        let bodies = server.bodies();
+        for body in &bodies[bodies.len() - 2..] {
+            assert!(body.contains("ZEBRA") && body.contains("WHAT IS WRONG IN THIS LOG?"));
+        }
+        assert!(!is_told(&events[0]) && bodies.last().unwrap().contains("SUMMARY"));
+    }
+}
+
+/// Several helpers in the background, each with a long answer. The model reads something of each.
+#[test]
+fn many_long_answers_of_helpers() {
+    let project = Project::new();
+    let long: &'static str =
+        Box::leak(format!("REPORT {}", "some words ".repeat(1200)).into_boxed_str());
+    let server = ModelServer::start(move |request| {
+        let text = request.to_string();
+        if text.len() / 3 > 20_000 {
+            return vec![Say::Status(400, "Prompt is too long: 9 tokens > 8")];
+        }
+        if is_helper(&text) {
+            return vec![Say::Text(long)];
+        }
+        if is_for_summary(request) {
+            return vec![Say::Text("SUMMARY")];
+        }
+        match text.contains("\"tool\"") || text.contains("took the place") {
+            true => vec![Say::Text("end")],
+            false => ["a b c", "d e f", "g h i", "j k l", "m n o", "p q r"]
+                .map(in_background)
+                .into(),
+        }
+    });
+    let mut settings = server.settings();
+    settings.models[0].context = Some(20_000);
+    settings.models[0].parallel = 8;
+    let (events, reason) = work(&mut project.agent(settings), "yes");
+    assert_eq!(reason, StopReason::Done);
+    assert_eq!(made_room(&events), Vec::<String>::new());
+    let bodies = server.bodies();
+    let main = bodies.iter().rfind(|body| !is_helper(body)).unwrap();
+    assert_eq!(main.matches("REPORT").count(), 6);
+}
+
 #[path = "harness/writers.rs"]
 mod writers;

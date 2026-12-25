@@ -250,7 +250,7 @@ impl Turns {
                 self.note(&text);
             }
         }
-        self.tell_news();
+        self.tell_news(0);
     }
 
     pub fn plan_note(&self) -> &'static str {
@@ -261,8 +261,8 @@ impl Turns {
     }
 
     /// What happened in the background. It follows the results of all calls.
-    fn tell_news(&mut self) {
-        self.collect();
+    fn tell_news(&mut self, used: usize) {
+        self.collect(used);
         let news = self.place.jobs.news();
         self.pending.extend(news.into_iter().map(Entry::Note));
     }
@@ -1321,8 +1321,13 @@ impl Turns {
         if self.context.is_full(compact::room(model)) {
             self.compact(model, Reason::Full, cancel, tokens)?;
         }
-        match self.ask(model, &self.context.request(model), cancel) {
-            Err(Failure::TooLong(why)) => {
+        let failure = match self.ask(model, &self.context.request(model), cancel) {
+            Ok(reply) => return Ok(reply),
+            Err(failure) => failure,
+        };
+        let is_image = self.context.has_new_images() && self.client.may_be_the_image(&failure);
+        match failure {
+            Failure::TooLong(why) => {
                 compact::learn(&mut self.refused, model, self.context.size());
                 // Once: if that does not help nothing will.
                 if !self.compact(model, Reason::Refused, cancel, tokens)? {
@@ -1330,7 +1335,7 @@ impl Turns {
                 }
                 self.ask(model, &self.context.request(model), cancel)
             }
-            Err(Failure::Final(why)) if self.context.has_new_images() => {
+            Failure::Final(why) | Failure::Later(why, _) if is_image => {
                 // It would refuse them in every request from now on.
                 self.send(AgentEvent::Warning(format!(
                     "{why}. That may be because of the image, trying without it"
@@ -1338,7 +1343,7 @@ impl Turns {
                 self.record(&Entry::Unseen, true);
                 self.ask(model, &self.context.request(model), cancel)
             }
-            other => other,
+            other => Err(other),
         }
     }
 
@@ -1502,14 +1507,14 @@ impl Turns {
             used += text.len();
             self.result(call, text, failed, last);
         }
-        self.tell_news();
+        self.tell_news(used);
         self.flush();
     }
 
     /// The bytes that come after the results of an answer.
-    fn waiting(&self) -> usize {
+    pub fn waiting(&self) -> usize {
         let size = |entry: &Entry| match entry {
-            Entry::Note(text) => text.len(),
+            Entry::Note(text) | Entry::Helper { text, .. } => text.len(),
             Entry::Image(_) => context::IMAGE,
             _ => 0,
         };
@@ -1853,7 +1858,18 @@ pub fn as_kept(raw: &RawCall, known: &Result<Known, ToolError>) -> (String, Stri
             };
             (tool.spec().name.to_string(), arguments)
         }
-        Err(_) => (raw.name.clone(), valid(&raw.arguments)),
+        Err(_) => (valid_name(&raw.name), valid(&raw.arguments)),
+    }
+}
+
+/// A name that no tool has, in a form that servers accept: some refuse every request after it.
+fn valid_name(name: &str) -> String {
+    let is_valid = |c: char| c.is_ascii_alphanumeric() || "_-".contains(c);
+    let name = name.chars().take(64);
+    let name: String = name.map(|c| if is_valid(c) { c } else { '_' }).collect();
+    match name.is_empty() {
+        true => "unknown".into(),
+        false => name,
     }
 }
 

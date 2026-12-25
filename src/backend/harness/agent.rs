@@ -403,8 +403,10 @@ impl Turns {
         (answer.failed, answer.text)
     }
 
-    /// Take the answers that have come from the background.
-    pub fn collect(&mut self) {
+    /// Take the answers that have come from the background. The model has to read all of them at
+    /// once, together with so many bytes of results.
+    pub fn collect(&mut self, used: usize) {
+        let mut answers = Vec::new();
         for one in std::mem::take(&mut self.helpers.running) {
             let answer = match one.answer.try_recv() {
                 Err(TryRecvError::Empty) => {
@@ -413,7 +415,16 @@ impl Turns {
                 }
                 answer => answer.ok(),
             };
-            let (failed, text) = self.said(&one.tool, answer);
+            answers.push((one, answer));
+        }
+        let model = self.common.models.get(self.session.settings().model);
+        let room = model.map(|model| room(&model));
+        let all = room.map_or(usize::MAX, |room| room.result().saturating_mul(2));
+        let each = all.saturating_sub(used + self.waiting()) / answers.len().max(1);
+        let most = room.map_or(each, |room| each.clamp(room.least(), room.result()));
+        for (one, answer) in answers {
+            let (failed, mut text) = self.said(&one.tool, answer);
+            tools::limit(&mut text, most);
             one.work.is_told();
             self.pending.push(Entry::Helper {
                 id: one.call,
@@ -436,7 +447,7 @@ impl Turns {
                 return false;
             }
             thread::sleep(TICK);
-            self.collect();
+            self.collect(0);
         }
         self.flush();
         self.take_steers();
@@ -449,7 +460,7 @@ impl Turns {
             cancel.cancel();
         }
         while !self.helpers.running.is_empty() {
-            self.collect();
+            self.collect(0);
             thread::sleep(TICK / 5);
         }
         self.helpers.doubted.clear();
