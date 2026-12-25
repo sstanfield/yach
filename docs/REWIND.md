@@ -1,0 +1,152 @@
+# Going back in the conversation
+
+Status, 2026-12-25: **a plan, nothing of it is built.** The questions at the end are open.
+
+All that is said stays in the context until yach makes room. Much of it is of no use later: a small job
+on the side, a wrong way, the search for a bug that is fixed now. With the small context of a local model
+that costs most. This is about taking such parts out without losing what they were good for.
+
+## One idea for all of it
+
+**The context goes back to what it was at an earlier place, and a note says what has happened since.**
+
+A side quest, a prompt that leaves nothing behind, a rewind and a fork are all this. They differ only in the place
+and in the note:
+
+| Wish | Place | Note |
+|---|---|---|
+| Remove what was just done | before the last prompt | what it did |
+| A prompt that is only for now | before it, when it is done | what it did |
+| A side quest with several prompts | a mark that the user has set | what they did |
+| Try another way from an earlier prompt | that prompt | only files that have changed |
+| A fresh start, with the files that matter already read | a mark after reading them | only files that have changed |
+| Back from there to where one was | the end of the part that was left | only files that have changed |
+
+**Not a helper that gets the whole context.** The model would see the same, but yach would have to lead the prompts
+of the user there and its questions back, and two would work in the same files. A helper is for work that goes on *beside* the main one.
+`/btw` already is that, for questions.
+
+## What stays true
+
+- **Files do not go back, only the conversation.** So the note always names the files that have changed since. To
+  bring files back is the work of git. Without the note the model would trust what it had read before.
+- **Nothing is lost.** The file of the session only grows, and the transcript keeps all of it, folded.
+- **Only the user does it.** The model has no tool for it.
+- What was allowed with "always", the mode, the model, the sandbox and added projects are settings of the user. They
+  stay as they are now.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `/mark [NAME]` | Remember this place. Without a name it is the mark of a side quest, and the next one replaces it. |
+| `/forget [NAME]` | Go back to that mark, and leave a note. Without a name: to the mark of the side quest, or if there is none, to before the last prompt. |
+| `/once PROMPT` | Do this, and forget it when it is done. |
+| `/rewind [NAME]` | Choose where to go back to: the start, a mark or one of your prompts. A prompt that is chosen comes back into the editor, to change it. |
+| `/back` | Undo the last of these: go to where the conversation was before it. Again: forward once more. |
+
+A side quest:
+
+```
+/mark
+why does the parser test fail on Linux only?
+ok, fix it, and run the test again
+/forget
+```
+
+A base for several small jobs, for a small context:
+
+```
+read src/parser.rs and docs/GRAMMAR.md
+/mark base
+add the operator "**"            (work, more prompts)
+/rewind base                     (the next job, with only the two files read)
+/back                            (or on with the first one)
+```
+
+- A mark with a name stays after `/forget` and `/rewind`, so it can be used again and again. Marks belong to
+  the session and are there after it was opened again.
+- While the agent works these commands wait as a prompt does.
+- **If `/once` fails or is stopped it is not forgotten.** The user may want to go on with it, or `/forget` it.
+- In the editor over ACP (`yach --acp`) they are commands of the agent, as `/compact` is. `/rewind` without a name
+  lists the places there with numbers. An agent that yach only drives does not have them.
+
+## The note
+
+What yach knows for sure, without a request to the model:
+
+```
+[yach: the user has taken a part of the conversation out. In it they asked:
+- why does the parser test fail on Linux only?
+- ok, fix it, and run the test again
+Files that you changed then: src/parser.rs, tests/parser.rs. Read them again before you rely on them.
+11 commands ran, they may have changed more.
+Its last answer: The test compared paths with ... It passes now.]
+```
+
+- The answer is cut to about 1 KiB. It mostly is a good summary already, and it costs nothing.
+- **`/forget NAME: WHAT MATTERS`** asks the model for the note, before the part goes. That is one short answer: the
+  server knows all of what it is about. The list of files stays the one of yach. If it fails, nothing goes.
+- After `/rewind` and `/back` there is no answer and no prompt in it, only files and commands. If nothing has
+  changed, there is no note.
+- It also has what a summary gets from yach today: that the shell is off, that a plan is wanted,
+  added projects, and what still runs in the background.
+- Files that a helper brought in count, and those that `write` and `edit` changed. For `!command` and the shell yach
+  can only say that they ran. Where git is there, a look at `git status` before and after can name more: later, if it is missed.
+
+## How it is built
+
+- **One new entry in the file of the session:** `back`, with the place and the note. The place is the number of a
+  line in the file, so it also works for one that is itself after a `back`. `mark` is the second one, with a name.
+- **The context is a function of the entries.** To go back, replay those that lead to the place. No second copy of
+  the context has to be kept, and to open a session does the same as the live one.
+- **It goes back over a summary too.** If the side quest was so long that yach made room in it, the old
+  context is there again as it was. That is better than any summary of it.
+- `Seen` is emptied, as after a summary: to replace a file it has to be read again. The steps of the plan, and what the
+  model was told of modes and directories, come from the replay.
+- An older yach does not know the entry and leaves it out. It would show the model all of it: no harm, only longer.
+- **The transcript:** what was taken out folds to one line, "taken out: 2 prompts, 2 files changed, 18k tokens", which
+  opens as any other block. After `/back` the other part is the folded one.
+- **The status line** shows an open mark and what has come since, `mark +18k`. A click offers `/forget`. Otherwise it is
+  forgotten that a side quest is open.
+
+## What it costs
+
+Measured on 2026-12-25 with oMLX and Qwen4, one run with small sizes:
+
+| Request | Tokens | From the cache | Time |
+|---|---|---|---|
+| The side quest, 3,000 tokens | 11,939 | 8,948 | 9.7 s |
+| After `/forget`, with a note | 8,984 | 8,948 | 2.7 s |
+| Rewind to the start, and 2,000 new tokens | 4,970 | 0 | 18.8 s |
+| `/back` to where it was | 9,003 | 8,980 | 1.2 s |
+
+- The start stays the same, so going back is nearly free. A summary changes the start and all after it is read again.
+- **This server only finds places where a request has ended.** The start alone is none, so a rewind to there
+  reads the instructions again. A mark after the first prompt is found.
+- Other servers can be worse at `/back`: one that keeps only the last conversation reads all of it again. Not measured.
+
+## Steps
+
+1. **`/mark`, `/forget` and `/back`** with the note of yach, the two entries, the folded part, opening again.
+2. **`/once`**, and the mark in the status line.
+3. **`/rewind`** with the list.
+4. **The note by the model**, `/forget NAME: WHAT MATTERS`.
+
+Each is of use alone. Checks for all of them:
+
+- The request after going back starts with the same bytes as the one at that place.
+- A session that is opened again sends the same as the one that went on.
+- Going back over a summary, over results that were left out, and over images.
+- With a helper or a command still running in the background: its news comes later, and the model can understand it.
+- A file changed in the part that is gone is not replaced without a new look at it.
+- `/back` after `/forget`, twice, and after more prompts.
+- A crash between the part and the `back` entry leaves the session as it was before.
+- After a change to a model with a smaller window the place may not fit: room is made as usual.
+
+## Questions
+
+1. **Names.** `/mark`, `/forget`, `/once`, `/rewind`, `/back`?
+2. **The note by default:** the one of yach, free and at once, or always one by the model? The plan has the first.
+3. **`/forget` while no mark is set** takes out the last prompt at once. Enough, since `/back` undoes it, or should it ask?
+4. **Files.** Is it right that they never go back?
