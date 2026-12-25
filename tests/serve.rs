@@ -77,7 +77,8 @@ impl Client {
             for line in stdout.lines() {
                 // E1: nothing else is on stdout.
                 let line = line.unwrap();
-                let message: Value = serde_json::from_str(&line).expect(&line);
+                let message: Value =
+                    serde_json::from_str(&line).unwrap_or_else(|err| panic!("{err}: {line}"));
                 assert_eq!(message["jsonrpc"], "2.0");
                 if sender.send(message).is_err() {
                     // The end of the pipe goes too.

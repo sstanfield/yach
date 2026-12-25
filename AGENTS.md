@@ -89,7 +89,7 @@ cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --no-default-features -- -D warnings
 cargo test
 cargo test --no-default-features --lib --test harness --test contract
-cargo +1.97 check --all-targets
+cargo +1.97 clippy --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
 

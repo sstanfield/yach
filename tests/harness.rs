@@ -4753,8 +4753,13 @@ fn a_new_session_while_another_one_loads() {
     t.keys(&["Enter"]);
     t.wait_for("starting");
     t.prompt("/new");
-    t.wait_for("cannot load the session");
+    // Why it cannot be loaded is gone with the first screen of the new session.
     t.wait_for("idle");
+    t.prompt("second words");
+    let screen = t.wait("the answer", |s| s.contains("end") && s.contains("idle"));
+    assert!(screen.contains("second words"), "{screen}");
+    let count = fs::read_dir(&dir).unwrap().count();
+    assert_eq!((screen.contains("first words"), count), (false, 2));
 }
 
 /// A model that asks for all of these files until it sees results. How often it did, and how
