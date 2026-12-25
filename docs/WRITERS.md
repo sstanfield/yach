@@ -108,7 +108,7 @@ What is still hard about it:
   again for each writer. A line `setup: [command]` in the configuration could prepare a copy. Not built: first see what is
   missed.
 - **One local server** does not get faster with more writers. It pays with several servers, or in the cloud.
-- **If git does not want to work in the repository** (it belongs to somebody else, its configuration is broken), no copy is
+- **If git does not want to work in the repository** (it belongs to somebody else, its configuration is broken, the `.git` leads to a place that is gone), no copy is
   made, and the helper does not start. A copy without git would bring in what git ignores too.
 - **After a stop** yach looks for at most 2 s for what the helper has changed. In a repository where git takes longer the
   whole copy is kept for 30 days, and the answer says where it is.

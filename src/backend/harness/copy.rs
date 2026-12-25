@@ -159,7 +159,8 @@ pub struct Copy {
     is_kept: bool,
 }
 
-/// Also what the user does not want to have on the disk (`git sparse-checkout`).
+/// Also what the user does not want to have on the disk (`git sparse-checkout`): git refuses to
+/// add a new file there.
 const WHOLE: [&str; 2] = ["-c", "core.sparseCheckout=false"];
 
 struct Ran {
@@ -195,6 +196,8 @@ thread_local! {
     static UNTIL: RefCell<Until> = const { RefCell::new(Until::Done) };
 }
 
+const STOPPED: &str = "it was stopped, or took too long";
+
 /// How long to look for work to keep after a stop. After it the whole copy is kept.
 const SAVE: Duration = Duration::from_secs(2);
 
@@ -224,7 +227,7 @@ fn has_to_stop() -> bool {
 }
 
 fn run_git(cwd: &Path, at: Where, args: &[&str]) -> io::Result<Ran> {
-    let stopped = || io::Error::other("it was stopped, or took too long");
+    let stopped = || io::Error::other(STOPPED);
     if has_to_stop() {
         return Err(stopped());
     }
@@ -343,6 +346,17 @@ fn links(root: &Path, at: Where) -> Result<Vec<PathBuf>, String> {
     Ok(links.filter_map(path).collect())
 }
 
+/// Files that git has and that the user does not want to have on the disk.
+fn hidden(root: &Path, at: Where) -> Result<Vec<PathBuf>, String> {
+    // With it on, a newer git leaves out those that are on the disk nevertheless.
+    let all = git(root, at, &[&WHOLE[..], &["ls-files", "-z", "-t"]].concat())?;
+    let all = all.split(|b| *b == 0);
+    let all = all.filter_map(|line| line.strip_prefix(b"S "));
+    Ok(all
+        .map(|name| PathBuf::from(OsStr::from_bytes(name)))
+        .collect())
+}
+
 /// Put all files into the index. Returns the repositories without a commit: git cannot add
 /// those, and would add nothing else either.
 fn add_all(root: &Path, at: Where) -> Result<Vec<PathBuf>, String> {
@@ -374,13 +388,19 @@ fn add_all(root: &Path, at: Where) -> Result<Vec<PathBuf>, String> {
             empty.push(path);
         }
     }
-    let mut args = vec!["add".to_string(), "--all".into()];
-    let sparse = run_git(root, at, &["config", "--bool", "core.sparseCheckout"]);
-    if sparse.is_ok_and(|ran| line(ran.out) == "true") {
-        // Also what the user does not want to have on the disk, if it is there. Without this git
-        // refuses new files there, and says nothing about changed ones.
-        args.push("--sparse".into());
+    // git says nothing about changes of files that the user does not want to have on the disk.
+    let mut known = hidden(root, at)?;
+    known.retain(|path| root.join(path).symlink_metadata().is_ok() && path.to_str().is_some());
+    for some in known.chunks(100) {
+        let args = ["update-index", "--no-skip-worktree", "--"];
+        let mut args = [&WHOLE[..], &args].concat();
+        for path in some {
+            args.push(text(path)?);
+        }
+        git(root, at, &args)?;
     }
+    let args = [&WHOLE[..], &["add", "--all"]].concat();
+    let mut args: Vec<String> = args.into_iter().map(String::from).collect();
     if !empty.is_empty() {
         args.extend(["--".into(), ".".into()]);
         for path in &empty {
@@ -402,7 +422,9 @@ fn is_root(root: &Path) -> Result<bool, String> {
         let found = Path::new(&line(ran.out)).canonicalize().ok();
         return Ok(found.is_some() && found == root.canonicalize().ok());
     }
-    if ran.err.contains("not a git repository (or any") {
+    // The second is a directory that has only worktrees beside its `.git`.
+    let is_none = ["not a git repository (or any", "must be run in a work tree"];
+    if is_none.iter().any(|why| ran.err.contains(why)) {
         return Ok(false);
     }
     Err(format!(
@@ -679,6 +701,10 @@ impl Copy {
 
     fn fill(&mut self, cwd: &Path) -> Result<(), String> {
         let version = run_git(cwd, Where::default(), &["--version"]);
+        if has_to_stop() {
+            // That is not to be without git.
+            return Err(STOPPED.into());
+        }
         let root = places::repository(cwd).filter(|_| version.is_ok_and(|ran| ran.code == 0));
         let is_ignored = |root: &PathBuf| {
             let args = ["check-ignore", "-q", "."];
@@ -794,10 +820,7 @@ impl Copy {
             return Ok(false);
         }
         if self.hidden.get().is_none() {
-            let all = git(&self.from, Where::default(), &["ls-files", "-z", "-t"])?;
-            let all = all.split(|b| *b == 0);
-            let all = all.filter_map(|line| line.strip_prefix(b"S "));
-            let all = all.map(|name| PathBuf::from(OsStr::from_bytes(name)));
+            let all = hidden(&self.from, Where::default())?.into_iter();
             let _ = self.hidden.set(all.collect());
         }
         Ok(self.hidden.get().is_some_and(|all| all.contains(path)))
@@ -923,9 +946,9 @@ impl Copy {
 
     /// New files and directories of the helper that git ignores, and that are not in these
     /// changes. The index has to be as `changed` leaves it.
-    fn ignored(&self, changed: &[Change]) -> Vec<PathBuf> {
+    fn ignored(&self, changed: &[Change]) -> Result<Vec<PathBuf>, String> {
         let Base::Git { commit, .. } = &self.base else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let args = [
             "ls-files",
@@ -935,10 +958,9 @@ impl Copy {
             "--exclude-standard",
             "--directory",
         ];
-        let all = git(&self.to, self.at(), &args).map_or(Vec::new(), |all| names(&all));
+        let all = names(&git(&self.to, self.at(), &args)?);
         // Files that git knew and that the helper made it forget are not new.
-        let known = self.differ(self.at(), &["--cached", commit]);
-        let known = known.unwrap_or_default();
+        let known = self.differ(self.at(), &["--cached", commit])?;
         let is_whole = |path: &Path| {
             let mut whole = changed.iter().filter(|one| one.after == Some(Entry::Other));
             whole.any(|one| path.starts_with(&one.path))
@@ -946,14 +968,14 @@ impl Copy {
         let mut found = Vec::new();
         for path in all.into_iter().filter(|path| !is_whole(path)) {
             if known.iter().any(|known| known.starts_with(&path)) {
-                let files = walk(&self.to.join(&path)).unwrap_or_default();
+                let files = walk(&self.to.join(&path)).map_err(|err| err.to_string())?;
                 let files = files.into_iter().map(|file| path.join(file));
                 found.extend(files.filter(|file| !known.contains(file)));
             } else {
                 found.push(path);
             }
         }
-        found
+        Ok(found)
     }
 
     /// Both texts in one, and whether they fit. `None` if this cannot be done line by line.
@@ -1211,9 +1233,14 @@ impl Copy {
         only: Option<&[PathBuf]>,
         is_after_crash: bool,
     ) -> Option<String> {
-        let mut changed = self.changed();
-        let ignored = changed.as_ref().map(|changed| self.ignored(changed));
-        let ignored = ignored.unwrap_or_default().into_iter();
+        // If one of the two is not known, all of it is kept.
+        let both = self.changed();
+        let both = both.and_then(|changed| Ok((self.ignored(&changed)?, changed)));
+        let (ignored, mut changed) = match both {
+            Ok((ignored, changed)) => (ignored, Ok(changed)),
+            Err(why) => (Vec::new(), Err(why)),
+        };
+        let ignored = ignored.into_iter();
         if let (Ok(changed), Some(only)) = (&mut changed, only) {
             changed.retain(|change| only.contains(&change.path));
         }
@@ -2230,6 +2257,48 @@ mod tests {
             "{why}"
         );
         assert_eq!(fs::read_dir(p.base.join("copies")).unwrap().count(), 0);
+    }
+
+    /// Whenever the time is over, new files are kept, also those that git ignores.
+    #[test]
+    fn stopped_while_it_is_saved() {
+        let p = project(true);
+        let outputs = p.base.join("outputs");
+        let mut kept = 0;
+        for ms in (0..200).step_by(8) {
+            let mut copy = make(&p);
+            fs::write(copy.cwd().join("a"), "mine").unwrap();
+            fs::write(copy.cwd().join("ignored"), "work").unwrap();
+            let end = Instant::now() + Duration::from_millis(ms);
+            let text = within(Until::Time(end), || copy.save(Some(&outputs), None));
+            let text = text.unwrap();
+            assert!(copy.is_kept || text.contains("ignored"), "{ms}: {text}");
+            kept += usize::from(copy.is_kept);
+            copy.is_kept = false;
+        }
+        assert!(kept > 0);
+    }
+
+    /// Without git the whole project would be copied, and that cannot be stopped.
+    #[test]
+    fn stopped_before_it_starts() {
+        let p = project(true);
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let copies = p.base.join("copies");
+        let made = until_cancelled(&cancel, || Copy::make(&copies, &p.place.cwd));
+        assert!(made.unwrap_err().contains("stopped"));
+        assert_eq!(fs::read_dir(copies).unwrap().count(), 0);
+    }
+
+    /// The session is beside worktrees, and git has no files there.
+    #[test]
+    fn only_worktrees() {
+        let p = project(false);
+        let dir = &p.place.cwd;
+        sh(dir, "git init -q --bare .git");
+        let copy = make(&p);
+        assert!(matches!(copy.base, Base::Plain) && copy.cwd().join("a").exists());
     }
 
     /// A name can be anything but a zero.

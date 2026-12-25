@@ -44,10 +44,11 @@ pub enum Next {
 fn shown(both: [&Option<Entry>; 2]) -> [Option<String>; 2] {
     let texts = both.map(|entry| match entry {
         Some(Entry::File { bytes, runs }) => {
-            let why = match std::str::from_utf8(bytes) {
+            let why = match bytes.contains(&0) {
                 _ if bytes.len() > MAX_SHOWN => "too long to show",
-                Ok(text) if !text.contains('\0') => return Some((text.to_string(), *runs)),
-                _ => "no text",
+                true => "no text",
+                // Also in an old encoding: most of it can be read.
+                false => return Some((String::from_utf8_lossy(bytes).into_owned(), *runs)),
             };
             Some((format!("({why}, {} bytes)\n", bytes.len()), *runs))
         }
