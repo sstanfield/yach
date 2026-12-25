@@ -79,6 +79,8 @@ it does not overwrite what you type in an editor at the same time.
 
 - Each `old` has to be there exactly once. If one does not fit, nothing is changed.
 - Line ends stay as they are in the file.
+- `edit` and `write` put a new file in place of the old one, so it is never half written. Mode and group stay, but
+  not ACLs, extended attributes and hard links. A file that nobody may write (`chmod a-w`) is refused.
 - It refuses a file that changed since the model read it, and one over 16 MiB.
 
 ### `grep`
@@ -168,7 +170,7 @@ only in the mode `plan`. You see the plan and say whether it is built. Then the 
 | Argument | |
 |---|---|
 | `command` | What `sh -c` runs, in the directory of the session |
-| `timeout` | Seconds until it is stopped, 120 without it, at most 3600 |
+| `timeout` | Seconds until it is stopped, 120 without it, at most 3600. It does not count in the background. |
 | `background` | It goes on, and `job` looks after it |
 
 - Each call is a new shell: `cd` and variables are gone after it. There is no input and no terminal,

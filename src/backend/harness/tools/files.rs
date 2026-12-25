@@ -2,9 +2,9 @@
 //! model read it, and how a file is replaced.
 
 use std::collections::HashMap;
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+use std::fs::{self, DirBuilder, Metadata, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -82,6 +82,8 @@ pub fn target(given: &str, place: &Place) -> Result<PathBuf, ToolError> {
 /// A file that usually has passwords, by its name. Examples of them do not.
 pub fn is_secret(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
+    // Some file systems take .ENV for the same.
+    let name = name.to_ascii_lowercase();
     let example = [".example", ".sample", ".template"];
     (name == ".env" || name.starts_with(".env.")) && !example.iter().any(|e| name.ends_with(e))
 }
@@ -327,6 +329,14 @@ pub fn changed(shown: &str) -> ToolError {
     ))
 }
 
+/// Whether a place is still where it was allowed. A link that came since would lead elsewhere.
+pub fn has_not_moved(path: &Path) -> Result<(), ToolError> {
+    match path.canonicalize().map_err(|err| error(path, &err))? == path {
+        true => Ok(()),
+        false => Err(ToolError(format!("{} has moved.", path.display()))),
+    }
+}
+
 /// Put a file in place of another one, or make it with its directories. It is there as a
 /// whole or not at all, also when we are killed. `before` is what is there now.
 pub fn put(path: &Path, bytes: &[u8], before: Option<&Metadata>) -> Result<Stamp, ToolError> {
@@ -338,6 +348,13 @@ pub fn put(path: &Path, bytes: &[u8], before: Option<&Metadata>) -> Result<Stamp
         ))
     };
     let dir = path.parent().unwrap_or(Path::new("/"));
+    if before.is_some_and(|before| before.permissions().mode() & 0o222 == 0) {
+        // Replacing it would work, but somebody did not want that.
+        return Err(ToolError(format!(
+            "{} is read-only. Nothing was written. Ask the user before you change that.",
+            path.display()
+        )));
+    }
     if before.is_none() {
         DirBuilder::new()
             .recursive(true)
@@ -351,15 +368,24 @@ pub fn put(path: &Path, bytes: &[u8], before: Option<&Metadata>) -> Result<Stamp
             dir.display()
         )));
     }
-    let number = NEXT.fetch_add(1, Ordering::Relaxed);
-    let new = dir.join(format!(".yach-{}-{number}.tmp", std::process::id()));
-    let write = || -> io::Result<Option<Stamp>> {
+    // The mode of a new file is up to the user's umask.
+    let mode = if before.is_some() { 0o600 } else { 0o666 };
+    let (new, mut file) = loop {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let new = dir.join(format!(".yach-{}-{number}.tmp", std::process::id()));
         let mut options = OpenOptions::new();
-        // The mode of a new file is up to the user's umask.
-        let mode = if before.is_some() { 0o600 } else { 0o666 };
-        let mut file: File = options.write(true).create_new(true).mode(mode).open(&new)?;
+        match options.write(true).create_new(true).mode(mode).open(&new) {
+            Ok(file) => break (new, file),
+            // Of one that was killed and had the same number, as in a container.
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(failed(err)),
+        }
+    };
+    let mut write = || -> io::Result<Option<Stamp>> {
         file.write_all(bytes)?;
         if let Some(before) = before {
+            // A server may read it by its group. Not every user can do that.
+            let _ = fchown(&file, None, Some(before.gid()));
             file.set_permissions(before.permissions())?;
         }
         let stamp = Stamp::from(&file.metadata()?);

@@ -106,6 +106,7 @@ impl Tool for Read {
     fn run(&self, args: &Value, intent: &Intent, job: &Job) -> Result<Output, ToolError> {
         let path = intent.path.as_path();
         let failed = |err| files::error(path, &err);
+        files::has_not_moved(path)?;
         // A pipe or a device could block for ever, it is not opened.
         let data = fs::symlink_metadata(path).map_err(failed)?;
         let offset = count(args, "offset")?.unwrap_or(1);
@@ -490,5 +491,37 @@ mod tests {
                 .run(&json!({"path": "x"}), &intent, &job)
                 .is_err()
         );
+    }
+
+    /// What was allowed is what is opened, also when a directory on the way became a link.
+    #[test]
+    fn a_place_that_moved() {
+        // Some file systems take these for the same.
+        assert!(files::is_secret(Path::new("a/.ENV")) && !files::is_secret(Path::new(".envrc")));
+        let p = Project::new();
+        let dir = p.place.cwd.join("sub");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("x"), "mine").unwrap();
+        std::fs::create_dir_all(p.base.join("other")).unwrap();
+        std::fs::write(p.base.join("other/x"), "secret").unwrap();
+        let calls = [
+            ("read", json!({"path": "sub/x"})),
+            ("grep", json!({"path": "sub", "pattern": "secret"})),
+            ("find", json!({"path": "sub", "pattern": "*"})),
+        ];
+        let plan = |(name, args): &(&str, Value)| tool(name).plan(args, &p.place).unwrap();
+        let plans: Vec<_> = calls.iter().map(plan).collect();
+        std::fs::rename(&dir, p.place.cwd.join("old")).unwrap();
+        std::os::unix::fs::symlink(p.base.join("other"), &dir).unwrap();
+        for ((name, args), intent) in calls.iter().zip(&plans) {
+            let job = Job {
+                cancel: &Default::default(),
+                place: &p.place,
+                live: &|_| {},
+                is_called: &|| false,
+            };
+            let ToolError(why) = tool(name).run(args, intent, &job).unwrap_err();
+            assert!(why.contains("has moved"), "{name}: {why}");
+        }
     }
 }

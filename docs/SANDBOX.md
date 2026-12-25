@@ -318,8 +318,10 @@ Known limits:
 - **Unix sockets are a way out.** With the socket of docker a command can start programs outside.
 - **`/tmp` cannot be changed.** An empty one for each command was tried on Linux: what a command
   leaves in there is gone without a word for the next one. An error is better.
-- No sandbox starts inside of another one. So programs that use one themselves fail on macOS, such
-  as `swift build` without `--disable-sandbox`.
+- No sandbox starts inside of another one, so programs that use one themselves fail on macOS.
+  `swift build` is one. With `--disable-sandbox` it still wants to write to the system's directory for temporary
+  files, whatever `$TMPDIR` says. `swiftc` and clang work: yach sets `CLANG_MODULE_CACHE_PATH` to a place in
+  `~/Library/Caches`, unless you have one.
 - Programs of macOS that belong to root and have special rights do not start in it, such as `sudo`.
   `ps` is an exception that yach makes: it runs outside, since it only looks.
 - `sandbox-exec` is marked as deprecated by Apple, though it works.

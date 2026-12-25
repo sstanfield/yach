@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use super::{
     Intent, Job, MAX_BYTES, MAX_LINES, Need, Output, Place, Spec, TICK, Tool, ToolError, text_of,
 };
+use crate::backend::harness::places;
 use crate::backend::harness::sandbox::{self, State};
 use crate::model::ToolKind;
 use crate::process::Process;
@@ -55,6 +56,8 @@ pub fn environment(place: &Place, sandboxed: State) -> Vec<(&str, Option<&str>)>
     env.extend(temp.map(|dir| ("TMPDIR", Some(dir))));
     env.push(("YACH_MODEL", Some(&place.model)));
     if sandboxed != State::Off {
+        // The one of clang and Swift is in a place that cannot be changed.
+        env.extend(places::clang_cache().map(|dir| (places::CLANG_CACHE, Some(dir))));
         // With the socket of the user's tmux or pitter a command could start others outside.
         env.extend([("TMUX", None), ("TMUX_TMPDIR", temp), ("PITTER", None)]);
     }
@@ -119,7 +122,9 @@ impl Tool for Shell {
     fn view(&self, args: &Value, _: &Place) -> Intent {
         let command = text_of(args, "command");
         let mut input = vec![("command".to_string(), command.to_string())];
-        if let Some(seconds) = args.get("timeout").and_then(Value::as_u64) {
+        // In the background it does not count.
+        let seconds = args.get("timeout").and_then(Value::as_u64);
+        if let Some(seconds) = seconds.filter(|_| !is_background(args)) {
             input.push(("timeout".into(), format!("{seconds} s")));
         }
         let mut title = command.to_string();
@@ -153,9 +158,11 @@ impl Tool for Shell {
 
     fn run(&self, args: &Value, intent: &Intent, job: &Job) -> Result<Output, ToolError> {
         if is_background(args) {
-            return Ok(Output::text(
-                job.place.jobs.start(&intent.exact, job.place)?,
-            ));
+            let mut text = job.place.jobs.start(&intent.exact, job.place)?;
+            if args.get("timeout").is_some() {
+                text.push_str("\n[timeout does not count in the background]");
+            }
+            return Ok(Output::text(text));
         }
         let seconds = seconds(args, TIMEOUT, MAX_TIMEOUT)?;
         let command = ["sh", "-c", &intent.exact].map(str::to_string);
@@ -655,5 +662,38 @@ mod tests {
         let start = Instant::now();
         assert_eq!(sh(&p, "sleep 60 & echo ok"), "ok\n");
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// It is made once, but a command or the system can delete it.
+    #[test]
+    fn a_new_directory_for_temporary_files() {
+        let p = Project::new();
+        let temp = p.place.temp.clone().unwrap();
+        sh(&p, "rm -rf \"$TMPDIR\"");
+        assert!(!temp.exists());
+        assert_eq!(sh(&p, "echo a > \"$TMPDIR/a\" && cat \"$TMPDIR/a\""), "a\n");
+        let mode = std::os::unix::fs::PermissionsExt::mode(&temp.metadata().unwrap().permissions());
+        assert_eq!(mode & 0o777, 0o700);
+        // What took its place is not used.
+        std::fs::remove_dir_all(&temp).unwrap();
+        std::os::unix::fs::symlink(&p.place.cwd, &temp).unwrap();
+        let ToolError(why) = run("shell", json!({"command": "ls"}), &p.place).unwrap_err();
+        assert!(why.contains("somebody else"), "{why}");
+        std::fs::remove_file(&temp).unwrap();
+    }
+
+    /// A model gives it out of habit, and a server must not end by that.
+    #[test]
+    fn no_limit_in_the_background() {
+        let p = Project::new();
+        let args = json!({"command": "sleep 60", "background": true, "timeout": 1});
+        let intent = tool("shell").plan(&args, &p.place).unwrap();
+        assert!(intent.input.iter().all(|(name, _)| name != "timeout"));
+        let text = run("shell", args, &p.place).unwrap().text;
+        assert!(
+            text.contains("job 1") && text.contains("does not count"),
+            "{text}"
+        );
+        p.place.jobs.stop(1).unwrap();
     }
 }

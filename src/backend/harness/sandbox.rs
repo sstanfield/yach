@@ -187,6 +187,9 @@ impl Sandbox {
         command: Vec<String>,
         place: &Place,
     ) -> Result<Vec<String>, String> {
+        if let Some(dir) = &place.temp {
+            places::keep_temp(dir)?;
+        }
         if state == State::Off {
             return Ok(command);
         }
@@ -539,11 +542,12 @@ mod builtin {
         // By its path: the environment of a command must not decide which one it is.
         let mut all = vec![super::installed("bwrap").unwrap_or("bwrap".into())];
         all.extend(start.split(' ').map(str::to_string));
-        let work = access.work.iter().chain(&access.temp);
-        let work = work.map(|dir| ("--bind", dir));
+        let temp = access.temp.iter().map(|dir| ("--bind", dir));
+        // One that was added and is gone meanwhile must not stop everything.
+        let work = access.work.iter().map(|dir| ("--bind-try", dir));
         let caches = access.caches.iter().map(|dir| ("--bind-try", dir));
         let fixed = access.fixed.iter().map(|dir| ("--ro-bind-try", dir));
-        for (how, dir) in work.chain(caches).chain(fixed) {
+        for (how, dir) in work.chain(temp).chain(caches).chain(fixed) {
             let dir = dir.display().to_string();
             all.extend([how.to_string(), dir.clone(), dir]);
         }

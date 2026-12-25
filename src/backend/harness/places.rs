@@ -2,7 +2,15 @@
 //! says why these.
 
 use std::env;
+use std::fs::DirBuilder;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use crate::sys;
+
+pub const CLANG_CACHE: &str = "CLANG_MODULE_CACHE_PATH";
 
 /// A path from the user, or from the environment.
 fn from(home: &Path, name: &str, or: &str) -> PathBuf {
@@ -87,6 +95,40 @@ pub fn caches() -> Vec<PathBuf> {
     ]);
     let real = |path: PathBuf| path.canonicalize().unwrap_or(path);
     all.into_iter().map(real).collect()
+}
+
+/// Where clang and Swift put modules that they have compiled, within the caches. `None` if the
+/// user has a place for them, or the system is another one.
+pub fn clang_cache() -> Option<&'static str> {
+    static DIR: OnceLock<Option<String>> = OnceLock::new();
+    let find = || {
+        let is_needed = cfg!(target_os = "macos") && env::var_os(CLANG_CACHE).is_none();
+        let dir = env::home_dir()?.join("Library/Caches/clang/ModuleCache");
+        dir.to_str().filter(|_| is_needed).map(String::from)
+    };
+    DIR.get_or_init(find).as_deref()
+}
+
+/// The directory for temporary files, again if it is gone: a command can delete it, and so can
+/// a system that cleans up. The error is for the model and the user.
+pub fn keep_temp(dir: &Path) -> Result<(), String> {
+    let failed = |why: &str| {
+        let dir = dir.display();
+        format!("the directory for temporary files, {dir}, cannot be used: {why}")
+    };
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Err(err) if err.kind() != io::ErrorKind::AlreadyExists => {
+            return Err(failed(&err.to_string()));
+        }
+        _ => {}
+    }
+    // Others can write next to it.
+    let data = dir.symlink_metadata();
+    let data = data.map_err(|err| failed(&err.to_string()))?;
+    match data.is_dir() && data.uid() == sys::user() {
+        true => Ok(()),
+        false => Err(failed("it belongs to somebody else now")),
+    }
 }
 
 /// A directory from the user: absolute, with `~`, or from this one. Without links.

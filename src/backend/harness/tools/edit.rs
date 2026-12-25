@@ -358,6 +358,14 @@ fn apply(file: &[u8], edits: &[(&str, &str)]) -> Result<(Vec<u8>, Vec<usize>), S
         end = next;
     }
     out.extend_from_slice(text.get(end..).unwrap_or_default());
+    if out == file {
+        // Only line ends or a mark at the start are different, and those stay.
+        return Err(
+            "Nothing would change: line ends stay as they are in the file. To convert \
+                    them, use a command."
+                .into(),
+        );
+    }
     Ok((out, lines))
 }
 
@@ -608,5 +616,39 @@ mod tests {
             b"1\n2\n",
             "only a plan"
         );
+    }
+
+    /// What replaces a file is what it was, only with other text.
+    #[test]
+    fn who_may_read_it() {
+        use std::os::unix::fs::MetadataExt;
+        let p = Project::new();
+        let file = p.place.cwd.join("a");
+        let edit = |old: &str, new: &str| {
+            run("read", json!({"path": "a"}), &p.place).unwrap();
+            let edits = json!({"path": "a", "edits": [{"old": old, "new": new}]});
+            run("edit", edits, &p.place)
+        };
+        fs::write(&file, "one\r\ntwo\r\n").unwrap();
+        // Another group of ours, if there is one.
+        let groups = std::process::Command::new("id").arg("-G").output().unwrap();
+        let groups = String::from_utf8(groups.stdout).unwrap();
+        let own = fs::metadata(&file).unwrap().gid();
+        let groups = groups.split_whitespace().map(|id| id.parse().unwrap());
+        let is_other =
+            |id: &u32| *id != own && std::os::unix::fs::chown(&file, None, Some(*id)).is_ok();
+        let group = groups.into_iter().find(is_other).unwrap_or(own);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        edit("one", "three").unwrap();
+        let after = fs::metadata(&file).unwrap();
+        assert_eq!((after.gid(), after.mode() & 0o777), (group, 0o640));
+
+        let ToolError(why) = edit("three\r\ntwo\r\n", "three\ntwo\n").unwrap_err();
+        assert!(why.contains("Nothing would change"), "{why}");
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        let ToolError(why) = edit("two", "four").unwrap_err();
+        assert!(why.contains("is read-only"), "{why}");
+        assert_eq!(fs::read(&file).unwrap(), b"three\r\ntwo\r\n");
     }
 }

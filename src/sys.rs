@@ -33,6 +33,12 @@ pub fn new_session(command: &mut Command) {
     }
 }
 
+/// The number of the user that we are.
+pub fn user() -> u32 {
+    // SAFETY: it has no arguments and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
 /// Seconds that the clock on the wall is ahead of UTC at this time.
 pub fn utc_offset(seconds: i64) -> i64 {
     // SAFETY: tm is plain data, all zeroes is a valid value.

@@ -295,6 +295,7 @@ impl Tool for Search {
     }
 
     fn run(&self, args: &Value, intent: &Intent, job: &Job) -> Result<Output, ToolError> {
+        files::has_not_moved(&intent.path)?;
         let program = Program::choose(&intent.path, job)?;
         match self.what {
             What::Lines => grep(&program, args, &intent.path, job),
