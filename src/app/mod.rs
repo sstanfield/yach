@@ -296,10 +296,11 @@ enum List {
     Options(Vec<SessionOption>),
     Choices(SessionOption),
     Status(Vec<Field>),
-    /// Blocks of tools to watch, `None` is the session.
-    Views(Vec<Option<usize>>),
+    /// Blocks of tools to watch, `None` is the session. And the epoch of the state: after it
+    /// they are other ones.
+    Views(Vec<Option<usize>>, u32),
     /// The same, to stop one.
-    Stop(Vec<Option<usize>>),
+    Stop(Vec<Option<usize>>, u32),
     /// The text for the editor, for those that have one.
     Help(Vec<Option<String>>),
     /// Whether to overwrite this file.
@@ -883,7 +884,12 @@ impl App {
             self.ui.say("no other agent works now", now);
         } else {
             let (items, blocks) = self.views(active, now);
-            self.show("Stop: choose an agent", items, 0, List::Stop(blocks));
+            self.show(
+                "Stop: choose an agent",
+                items,
+                0,
+                List::Stop(blocks, self.state.epoch),
+            );
         }
     }
 
@@ -921,7 +927,8 @@ impl App {
         items.extend(more);
         views.extend(blocks);
         let chosen = views.iter().position(|view| *view == watching);
-        self.show(title, items, chosen.unwrap_or(0), List::Views(views));
+        let list = List::Views(views, self.state.epoch);
+        self.show(title, items, chosen.unwrap_or(0), list);
     }
 
     /// A line for each of these tools.
@@ -1117,14 +1124,17 @@ impl App {
                     self.act(action, now)?;
                 }
             }
-            Some(List::Views(views)) => {
+            Some(List::Views(_, epoch) | List::Stop(_, epoch)) if epoch != self.state.epoch => {
+                self.ui.say("that list was of another session", now);
+            }
+            Some(List::Views(views, _)) => {
                 if let Some(view) = views.into_iter().nth(index) {
                     self.close_side();
                     let is_there = view.is_none_or(|block| self.state.watch(block));
                     self.ui.watch(&self.state, view.filter(|_| is_there));
                 }
             }
-            Some(List::Stop(views)) => {
+            Some(List::Stop(views, _)) => {
                 if let Some(block) = views.into_iter().nth(index).flatten() {
                     self.stop_helper(block, now);
                 }

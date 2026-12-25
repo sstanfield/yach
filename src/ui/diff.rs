@@ -49,6 +49,8 @@ pub fn lines(diff: &Diff, first: usize) -> Vec<DiffLine> {
         return vec![note(text.into())];
     }
 
+    let ends_change = ends_change(diff, &all);
+
     // How far each line is from a change.
     let mut near = vec![false; all.len()];
     for (at, _) in all.iter().enumerate().filter(|(_, l)| l.0 != Mark::Same) {
@@ -84,7 +86,36 @@ pub fn lines(diff: &Diff, first: usize) -> Vec<DiffLine> {
         });
     }
     say_hidden(&mut out, hidden);
+    if ends_change {
+        out.push(note("  (ends of lines change too)".into()));
+    }
     out
+}
+
+/// Whether lines that look the same end in another way.
+fn ends_change(diff: &Diff, all: &[(Mark, usize)]) -> bool {
+    let whole = |text: &str| -> Vec<Option<bool>> {
+        let ends = text.split_inclusive('\n');
+        // The last one can have none.
+        ends.map(|line| line.ends_with('\n').then(|| line.ends_with("\r\n")))
+            .collect()
+    };
+    let old = whole(diff.old.as_deref().unwrap_or_default());
+    let new = whole(&diff.new);
+    let mut before = 0;
+    for (mark, at) in all {
+        if *mark == Mark::Same
+            && let (Some(&was), Some(&is)) = (old.get(before), new.get(*at))
+        {
+            // Without an end more can follow, or the text is only a part.
+            let is_last = before + 1 == old.len() && at + 1 == new.len() && !diff.is_part;
+            if was != is && (is_last || (was.is_some() && is.is_some())) {
+                return true;
+            }
+        }
+        before += usize::from(matches!(mark, Mark::Same | Mark::Old));
+    }
+    false
 }
 
 /// All lines in order. The index is in the old text for old lines, in the new one
@@ -301,5 +332,25 @@ mod tests {
         let all = lines(&diff(Some(&text('a')), &text('b')), 1);
         assert_eq!(all.len(), 100_000);
         assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
+
+    /// The user allows the whole change, also what cannot be seen.
+    #[test]
+    fn ends_of_lines_that_change_too() {
+        for (old, new, is_part, says) in [
+            ("a\r\nb\r\nc\r\n", "a\nB\nc\n", false, true),
+            ("a\nb\nc", "a\nB\nc\n", false, true),
+            // Only a part, so nobody knows what follows.
+            ("a\nb", "a\nb\nc", true, false),
+            ("a\nb", "A\nb\n", true, false),
+            ("a\r\nb\r\n", "a\r\nB\r\n", false, false),
+            ("a\nb\n", "a\nb\nc\n", false, false),
+        ] {
+            let mut diff = diff(Some(old), new);
+            diff.is_part = is_part;
+            let shown = lines(&diff, 1);
+            let note = shown.iter().any(|line| line.text.contains("ends of lines"));
+            assert_eq!(note, says, "{old:?} {new:?}");
+        }
     }
 }

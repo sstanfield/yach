@@ -352,7 +352,10 @@ impl Ui {
                 && matches!(one.kind, Kind::Tool(_))
             {
                 // Its output is all there is to see.
-                view.toggle(self.seen_of(state, block), 0);
+                let seen = self.seen_of(state, block);
+                if view.is_folded(seen, 0) {
+                    view.toggle(seen, 0);
+                }
                 view.show_end();
             }
             let main = std::mem::replace(&mut self.view, view);
@@ -556,6 +559,13 @@ impl Ui {
     /// the other. When that changes, this is what belongs into the editor now.
     pub fn exchange(&mut self, state: &State, text: impl Fn() -> String) -> Option<String> {
         let is_writing = self.answered(state).is_some();
+        let is_open = |of: PermissionId| state.asks.iter().any(|ask| ask.request == of);
+        if self.draft.is_none()
+            && let Some((_, begun)) = self.begun.take_if(|(of, _)| !is_open(*of))
+        {
+            // The question went away while the user looked at the choices.
+            return Some(joined([text(), begun]));
+        }
         match (self.writing.filter(|_| is_writing), self.draft.take()) {
             (None, None) => None,
             (Some(question), None) => {
@@ -569,14 +579,12 @@ impl Ui {
             }
             (None, Some((question, draft))) => {
                 let text = text();
-                if state.asks.iter().any(|ask| ask.request == question) {
+                if is_open(question) {
                     self.begun = Some((question, text));
                     return Some(draft);
                 }
                 // The question may be gone before its answer was sent. That is not lost.
-                let parts = [draft, text];
-                let parts: Vec<_> = parts.into_iter().filter(|text| !text.is_empty()).collect();
-                Some(parts.join("\n"))
+                Some(joined([draft, text]))
             }
         }
     }
@@ -1176,6 +1184,8 @@ impl Ui {
             self.picker = None;
             return None;
         };
+        // What was begun in other words is not needed.
+        self.begun = None;
         let answer = PermissionAnswer::Option(option.id.clone());
         Some(Action::Answer(answer))
     }
@@ -1449,10 +1459,19 @@ pub fn pasted(bytes: &[u8]) -> String {
     sanitize::SafeText::new(&text).as_str().to_string()
 }
 
+/// Texts of the user below each other.
+fn joined(parts: [String; 2]) -> String {
+    let parts = parts.into_iter().filter(|text| !text.is_empty());
+    parts.collect::<Vec<_>>().join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{PermissionAsk, PermissionKind, PermissionOption, ToolId, ToolPatch};
+    use crate::model::{
+        AgentEvent, PermissionAsk, PermissionKind, PermissionOption, SessionId, ToolContent,
+        ToolId, ToolKind, ToolPatch, ToolStatus,
+    };
 
     /// A prompt that waits and an answer never become one text, unless the question goes
     /// away: then both are left.
@@ -1715,17 +1734,117 @@ mod tests {
         if !is_in_terminal("clicks_in_a_long_text") {
             return;
         }
-        let text: String = (0..60).map(|n| format!("{n:02} 漢\tx{n:050}\n")).collect();
-        let mut parts = editor::Parts::new(false);
-        let mut editor = EditorBox::with(&mut parts, "> ", &text).unwrap();
-        let drawn = editor.draw(4).unwrap();
-        for row in [0, 3, drawn.rows - 2, 1] {
-            for column in [2, 5, 30, 200] {
-                editor.click(4, row, column).unwrap();
-                let there = editor.draw(4).unwrap();
-                assert_eq!(there.cursor_row, row, "{column}");
-                assert!(there.cursor_column <= column.max(3), "{column}");
+        // Shorter than the box: a second drawing says where the cursor is.
+        let line = |n: usize| format!("{n:02} 漢\tx{n:0100}\n");
+        let text: String = (0..12).map(line).collect();
+        for vi in [false, true] {
+            let mut parts = editor::Parts::new(vi);
+            let mut editor = EditorBox::with(&mut parts, "> ", &text).unwrap();
+            let drawn = editor.draw(4).unwrap();
+            for row in (0..drawn.rows).rev() {
+                for column in [0, 2, 5, 6, 9, 30, 79, 200] {
+                    editor.click(4, row, column).unwrap();
+                    let there = editor.draw(4).unwrap();
+                    assert_eq!(there.cursor_row, row, "{column}");
+                    assert!(there.cursor_column <= column.max(3), "{column}");
+                }
             }
+        }
+        // Longer: the rows move, so a letter says where it was.
+        for lines in [60, 20_000] {
+            let text: String = (0..lines).map(|n| format!("row {n:05} of it\n")).collect();
+            let mut parts = editor::Parts::new(false);
+            let mut editor = EditorBox::with(&mut parts, "> ", &text).unwrap();
+            let start = Instant::now();
+            // The rows 0 to 24 are shown, with the last line in the last one.
+            let mut last = lines - 1;
+            for (row, column) in [(24, 9), (20, 6), (24, 200), (0, 2)] {
+                let shown = editor.draw(4).unwrap();
+                assert_eq!((shown.rows, shown.cursor_row), (25, 24));
+                editor.click(4, row, column).unwrap();
+                last = last - 24 + row;
+                let begin = (column - 2).min(15);
+                let expected = format!("row {last:05} of it");
+                editor.paste("#").unwrap();
+                let (before, after) = expected.split_at(begin);
+                let all = editor.text();
+                assert_eq!(all.lines().nth(last), Some(&*format!("{before}#{after}")));
+                let key = Key::new(KeyCode::Backspace);
+                let from = editor::Completions {
+                    own: &[],
+                    agent: &[],
+                    cwd: std::path::Path::new("/"),
+                };
+                editor.key(key, from).unwrap();
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "{lines}");
+        }
+    }
+
+    /// An answer that was begun is not lost when its question goes away while the choices are
+    /// shown.
+    #[test]
+    fn an_answer_that_was_begun() {
+        let start = |ui: &mut Ui| {
+            let mut state = State::new("/".into());
+            let question = PermissionId(1);
+            state.asks.push_back(Ask {
+                request: question,
+                ask: PermissionAsk {
+                    question: Some("Which?".into()),
+                    from: None,
+                    tool: ToolId("t".into()),
+                    details: ToolPatch::default(),
+                    options: Vec::new(),
+                },
+            });
+            ui.writing = Some(question);
+            let now = ui.exchange(&state, || "prompt".into());
+            assert_eq!(now.as_deref(), Some(""));
+            // Esc.
+            ui.writing = None;
+            let now = ui.exchange(&state, || "long answer".into());
+            assert_eq!(now.as_deref(), Some("prompt"));
+            state.asks.clear();
+            state
+        };
+        let mut ui = Ui::new(LOOK);
+        let state = start(&mut ui);
+        let now = ui.exchange(&state, || "prompt".into());
+        assert_eq!(now.as_deref(), Some("prompt\nlong answer"));
+        assert_eq!(ui.exchange(&state, || "x".into()), None);
+        // Unless the user has taken one of the choices.
+        let mut ui = Ui::new(LOOK);
+        let state = start(&mut ui);
+        ui.begun = None;
+        assert_eq!(ui.exchange(&state, || "prompt".into()), None);
+    }
+
+    /// A helper without a conversation of its own is only what it said, also if it has failed.
+    #[test]
+    fn a_failed_helper_is_shown() {
+        for status in [ToolStatus::Completed, ToolStatus::Failed] {
+            let mut ui = Ui::new(LOOK);
+            let mut state = State::new("/".into());
+            let now = Instant::now();
+            let patch = ToolPatch {
+                title: Some("look".into()),
+                kind: Some(ToolKind::Agent),
+                status: Some(status),
+                content: Some(vec![ToolContent::Text("why it ended".into())]),
+                ..ToolPatch::default()
+            };
+            let helper = AgentEvent::Tool {
+                session: SessionId("s".into()),
+                id: ToolId("h".into()),
+                patch,
+            };
+            state.apply(helper, now);
+            assert!(state.watch(0));
+            ui.watch(&state, Some(0));
+            ui.view.resize(60, 10);
+            let rows = ui.view.draw(ui.seen(&state), now, None).join("\n");
+            assert!(rows.contains("why it ended"), "{status:?}: {rows}");
         }
     }
 }

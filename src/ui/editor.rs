@@ -14,9 +14,13 @@ use sl_liner::{
     Completer, DefaultEditorRules, Editor, Emacs, EmptyCompleter, Event, EventKind,
     FilenameCompleter, History, KeyMap, Prompt, Vi,
 };
+use unicode_width::UnicodeWidthStr;
 
 use super::sanitize::SafeText;
 use crate::model::AgentCommand;
+
+/// The editor draws a tab as so many spaces.
+const TAB: usize = 4;
 
 /// Where the editor writes to.
 #[derive(Clone, Default)]
@@ -145,6 +149,7 @@ pub struct EditorBox<'a> {
     editor: Editor<'a>,
     keymap: &'a mut dyn KeyMap,
     memory: Memory,
+    prompt: String,
     vi: bool,
     /// With the keys of vi, Esc does something while text is typed.
     needs_escape: bool,
@@ -166,6 +171,7 @@ impl<'a> EditorBox<'a> {
             editor,
             keymap: parts.keymap.as_mut(),
             memory: parts.memory.clone(),
+            prompt: prompt.into(),
             vi: parts.vi,
             needs_escape: parts.vi,
         })
@@ -270,51 +276,71 @@ impl<'a> EditorBox<'a> {
         })
     }
 
-    /// Move the cursor to a row and column of the drawing. The editor only knows
-    /// where its cursor is, so walk there: it stays in the rows that are shown.
+    /// Move the cursor to a row and column of the drawing.
     pub fn click(&mut self, reserved: usize, row: usize, column: usize) -> io::Result<()> {
-        // To know the mode.
-        self.draw(reserved)?;
-        self.with_line_ends(|editor| editor.walk(reserved, row, column))
+        // To know the mode, and which rows are shown.
+        let here = self.draw(reserved)?;
+        if self.is_searching() {
+            // It shows an old prompt.
+            return Ok(());
+        }
+        let (columns, _) = sl_console::terminal_size()?;
+        let places = self.places(usize::from(columns).max(1));
+        let cursor = self.editor.cursor().min(places.len() - 1);
+        let top = places[cursor].0.saturating_sub(here.cursor_row);
+        // A click in a line past its end goes to its end, never to the next row.
+        let target = (top + row, column);
+        let after = places.partition_point(|place| *place <= target);
+        // One before the start of a line goes there, and not to the end of the line above.
+        let is_before = places.get(after).is_some_and(|place| place.0 == target.0)
+            && !after
+                .checked_sub(1)
+                .is_some_and(|at| places[at].0 == target.0);
+        let after = after + usize::from(is_before);
+        self.with_line_ends(|editor| {
+            editor.editor.move_cursor_to(after.saturating_sub(1))?;
+            editor.memory.take();
+            Ok(())
+        })
     }
 
-    fn walk(&mut self, reserved: usize, row: usize, column: usize) -> io::Result<()> {
-        let end = self.editor.current_buffer().num_graphemes();
-        let mut here = self.draw(reserved)?;
-        let place = |d: &Drawing| (d.cursor_row, d.cursor_column);
-        let target = (row, column);
-        // Each step is a drawing. So many characters are never more rows than those that are
-        // left, or hardly ever more columns: only a tab is wider than two.
-        let step = |(from_row, from_column): (usize, usize)| match from_row.abs_diff(row) {
-            0 => (from_column.abs_diff(column) / 2).max(1),
-            rows => rows,
+    /// The row and the column of the cursor before each character, and after the last one, as the
+    /// editor draws them. It shows only some rows of a long text, and says nothing about the rest.
+    fn places(&self, columns: usize) -> Vec<(usize, usize)> {
+        let next = |(row, column): (usize, usize), width: usize| match column + width > columns {
+            true if column > 0 => (row + 1, 0),
+            _ => (row, column),
         };
-        while place(&here) > target && self.editor.cursor() > 0 {
-            let to = self.editor.cursor().saturating_sub(step(place(&here)));
-            self.editor.move_cursor_to(to)?;
-            here = self.draw(reserved)?;
-        }
-        // A click in a line past its end goes to its end, never to the next row.
-        let mut is_near = false;
-        while place(&here) < target && self.editor.cursor() < end {
-            let before = self.editor.cursor();
-            let step = if is_near { 1 } else { step(place(&here)) };
-            self.editor.move_cursor_to((before + step).min(end))?;
-            let next = self.draw(reserved)?;
-            if place(&next) > target {
-                self.editor.move_cursor_to(before)?;
-                if step == 1 {
-                    break;
-                }
-                is_near = true;
-                // It may have moved the rows.
-                here = self.draw(reserved)?;
+        let add = |at: (usize, usize), width: usize| {
+            let (row, column) = next(at, width);
+            (row, column + width)
+        };
+        let prompt = self.prompt.width() + usize::from(self.vi);
+        let mut at = (0..prompt).fold((0, 0), |at, _| add(at, 1));
+        let mut places = Vec::new();
+        for one in self.editor.current_buffer().range_graphemes_all() {
+            if one == "\n" || one == "\r\n" {
+                places.push((at.0, at.1.min(columns - 1)));
+                at = (at.0 + 1, prompt.min(columns - 1));
                 continue;
             }
-            here = next;
+            let (spaces, width) = match one {
+                "\t" => (TAB, 1),
+                one => (
+                    1,
+                    one.split(char::is_control)
+                        .map(UnicodeWidthStr::width)
+                        .sum(),
+                ),
+            };
+            places.push(match next(at, width) {
+                (row, column) if column >= columns => (row + 1, 0),
+                place => place,
+            });
+            at = (0..spaces).fold(at, |at, _| add(at, width));
         }
-        self.memory.take();
-        Ok(())
+        places.push(if at.1 >= columns { (at.0 + 1, 0) } else { at });
+        places
     }
 }
 

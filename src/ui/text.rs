@@ -58,6 +58,10 @@ fn cluster_len(text: &str) -> usize {
     let Some((_, first)) = chars.next() else {
         return 0;
     };
+    if first == '\t' {
+        // It is drawn as spaces, and a mark would hide that it is one.
+        return 1;
+    }
     let mut joined = false;
     let mut flag = is_flag(first);
     for (at, c) in chars {
@@ -492,6 +496,19 @@ mod tests {
                 }
                 assert!(text[at..].bytes().all(|b| b == b'\n'), "{text:?}");
             }
+        }
+    }
+
+    /// A terminal erases nothing where a tab goes over, so none may come through.
+    #[test]
+    fn a_tab_with_a_mark() {
+        for mark in ["\u{301}", "\u{fe0f}", "\u{200d}"] {
+            let text = format!("\t{mark}a");
+            assert_eq!(
+                clusters(&text).next().map(|one| one.text),
+                Some("\t"),
+                "{mark:?}"
+            );
         }
     }
 }
