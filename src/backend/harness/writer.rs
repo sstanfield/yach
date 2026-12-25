@@ -201,7 +201,20 @@ impl Helper {
                 }
                 writer.has_tried = true;
                 match writer.copy.renew(&merge) {
-                    Ok(list) => return Ok(Next::Again(format!("[yach: {AGAIN}]\n{list}"))),
+                    Ok(list) => {
+                        if agreed.is_some() {
+                            // The user said yes to something that does not come any more.
+                            self.client.apart_event(AgentEvent::Tool {
+                                session: self.client.id.clone(),
+                                id: call,
+                                patch: ToolPatch {
+                                    status: Some(ToolStatus::Failed),
+                                    ..ToolPatch::default()
+                                },
+                            });
+                        }
+                        return Ok(Next::Again(format!("[yach: {AGAIN}]\n{list}")));
+                    }
                     Err(why) => break Err(failed(why)),
                 }
             }

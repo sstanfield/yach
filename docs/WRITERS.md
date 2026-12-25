@@ -80,7 +80,7 @@ paths of the copy in the answer lead back.
 **In `ask` a change in the copy asks nothing**, only the merge does. In the plan each change asked. But nothing happens to
 the project before the merge, and one look at all changes together is better than twenty at pieces.
 
-**What does not come in:** changes of `.agents` and `.env`, links, and repositories in the project. Each of them can do more than its
+**What does not come in:** changes of `.agents`, `.env` and files that are read-only, links, and repositories in the project. Each of them can do more than its
 content shows. They are kept beside it. If a directory became a link or a file,
 what was in it stays in the project too, or that would only lose it. Files in the place of a submodule, which
 is empty in a copy, do not come in either.
@@ -108,6 +108,8 @@ What is still hard about it:
   again for each writer. A line `setup: [command]` in the configuration could prepare a copy. Not built: first see what is
   missed.
 - **One local server** does not get faster with more writers. It pays with several servers, or in the cloud.
+- **Only the case of a name**: on a disk that does not care about it (macOS), a file that is renamed from `a` to `A` keeps its
+  old name.
 - **The way back is by file**: who renames a file that somebody else changes meanwhile gets a conflict.
 
 **Not built: all in the same directory**, as `writers: shared`. H7 keeps two writers from overwriting each other with `edit` and

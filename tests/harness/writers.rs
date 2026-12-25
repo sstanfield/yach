@@ -472,3 +472,53 @@ fn a_file_of_its_own() {
         assert!(!project.0.join("copies").exists());
     }
 }
+
+/// The user says yes to the changes, but meanwhile the project has changed at the same place.
+#[test]
+fn a_yes_that_came_too_late() {
+    let project = repository();
+    let file = project.cwd().join("a.txt");
+    let (_server, mut settings) = start(&project, |task, step, _| match (task, step) {
+        (None, 0) => vec![build("work")],
+        (None, _) => vec![Say::Text("end")],
+        (_, 0) => vec![read("a.txt")],
+        (_, 1) => vec![edit("a.txt", "two", "mine")],
+        (_, 3) => vec![read("a.txt")],
+        (_, 4) => vec![write("a.txt", "one\nboth\nthree\n")],
+        _ => vec![Say::Text("done")],
+    });
+    settings.mode = Mode::Ask;
+    let mut agent = project.agent(settings);
+    agent.prompt("go").unwrap();
+    let mut events = Vec::new();
+    while !events.last().is_some_and(is_idle) {
+        let event = agent.next();
+        if let AgentEvent::Permission { request, .. } = &event {
+            if fs::read_to_string(&file).unwrap().contains("two") {
+                fs::write(&file, "one\ntheirs\nthree\n").unwrap();
+            }
+            agent.answer(*request, "yes").unwrap();
+        }
+        events.push(event);
+    }
+    // The call that the user has allowed does not wait for ever.
+    let ends = |call: &str| {
+        let is_it = |event: &&AgentEvent| {
+            let text = format!("{event:?}");
+            text.contains(&format!("ToolId(\"{call}\")")) && text.contains("status: Some(")
+        };
+        let last = events.iter().rfind(is_it).map(|event| format!("{event:?}"));
+        last.unwrap_or_default()
+    };
+    assert!(
+        ends("merge-1").contains("Some(Failed)"),
+        "{}",
+        ends("merge-1")
+    );
+    assert!(
+        ends("merge-2").contains("Some(Completed)"),
+        "{}",
+        ends("merge-2")
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "one\nboth\nthree\n");
+}
