@@ -73,6 +73,7 @@ and yach does not change it.
 | `helpers` | Names, each with what the main model can give tasks to, see below | One with the model of the session |
 | `helper` | The name in `helpers` that gets the tasks for which the model names none | The model of the session does them |
 | `helper_steps` | The most requests of a helper for one task. It is only for one that never ends: one that repeats itself is stopped much earlier. | `200` |
+| `keep_sessions` | A number of days. A session that has not changed for so long is deleted, when yach has opened another one. One that is open somewhere stays. | Sessions stay until you delete them |
 | `handover` | `ask` or `auto`, whether you are asked before a plan is built. Only with `then` in `modes`, see there. | `ask` |
 | `modes` | Modes with a model or an effort of their own, see below | All work with `model` and `effort` |
 | `mcpServers` | Names, each with a program that brings tools over MCP, see below | None |

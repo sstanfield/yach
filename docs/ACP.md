@@ -44,7 +44,8 @@ What works:
 - `@` to name files, directories, symbols, selections and other context. A file of more than 32 KiB is only
   named, and the model reads what it needs of it.
 - Old sessions: those of the terminal are in the list of Zed too, and the other way around
-  (`yach --resume ID`). A session can be open in one of them at a time.
+  (`yach --resume ID`). A session can be open in one of them at a time. A client can delete them
+  too (`session/delete`), but not one that is open in another yach.
 - More than one thread at once, each with its own directory.
 - The MCP servers of Zed that are programs. They run in the sandbox, as those in yach's own
   configuration do. If one does not work there, put a server with the same name into yach's

@@ -142,7 +142,7 @@ helpers, tools of your own, MCP servers and skills, and
 | `!command` | Run a command yourself, without a question or a sandbox. The agent reads its output with your next prompt. |
 | `/agents` | Watch a subagent |
 | `/stop` | Stop only one subagent |
-| `/sessions` | Go back to an old session |
+| `/sessions` | Go back to an old session, or delete one with Ctrl-D |
 
 A prompt that you send while the agent works is read at its next step. The fields of the status
 line can be clicked. Drag selects and copies; with Shift (Option in iTerm2, Fn in Terminal.app) the

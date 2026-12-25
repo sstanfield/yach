@@ -56,6 +56,9 @@ impl Output {
 /// The most pages of a list of sessions. It is sorted, so older ones are missing then.
 const MAX_PAGES: usize = 20;
 
+/// The code of ACP for a session that does not exist.
+const NOT_FOUND: i64 = -32002;
+
 /// A request to the agent that has no response yet.
 #[derive(Debug)]
 enum Pending {
@@ -68,6 +71,7 @@ enum Pending {
         found: Vec<SessionSummary>,
         pages: usize,
     },
+    DeleteSession(SessionId),
     SetOption(SessionId),
     /// The older way to change the mode, its response is empty.
     SetMode(SessionId, String),
@@ -188,6 +192,14 @@ impl Connection {
                     pages: 1,
                 };
                 let line = self.request("session/list", params, pending);
+                output.lines.push(line);
+            }
+            Command::DeleteSession { id } => {
+                if !features.delete_sessions {
+                    return Err(BackendError::Unsupported);
+                }
+                let params = json!({"sessionId": id.0});
+                let line = self.request("session/delete", params, Pending::DeleteSession(id));
                 output.lines.push(line);
             }
             Command::Prompt { session, text } => {
@@ -555,6 +567,11 @@ impl Connection {
                 // Those of the pages before are better than nothing.
                 Err(_) if !found.is_empty() => Output::event(AgentEvent::Sessions(found)),
                 Err((why, _)) => failed(Request::ListSessions)(why),
+            },
+            Pending::DeleteSession(session) => match result {
+                // It is gone already, says ACP.
+                Ok(_) | Err((_, NOT_FOUND)) => Output::event(AgentEvent::Deleted(session)),
+                Err((why, _)) => failed(Request::DeleteSession)(why),
             },
             Pending::SetOption(session) => match result {
                 Ok(result) => match decode::options(&result) {

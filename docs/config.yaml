@@ -66,6 +66,9 @@ helper: scout
 # The most requests of a helper for one task.
 helper_steps: 200
 
+# Delete sessions that have not changed for so many days. Without this they stay.
+keep_sessions: 365
+
 # Another model or effort for some modes. The rest work with "model" and "effort".
 modes:
   plan:

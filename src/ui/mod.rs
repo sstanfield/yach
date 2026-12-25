@@ -60,6 +60,7 @@ const WHEEL: isize = 3;
 const BROWSE_HINT: &str = "Up/Down block, Enter fold, y copy, v select, Esc back";
 const FIND_HINT: &str = "n up, N down, Enter fold, y copy, Esc back";
 const PICK_HINT: &str = "Up/Down and Enter choose, Esc goes back";
+const DELETE_HINT: &str = "Up/Down and Enter choose, Ctrl-D deletes, Esc goes back";
 const WRITE_HINT: &str = "Enter sends the answer, Esc goes back";
 const CARET_HINT: &str = "arrows move, Space marks the start, Enter copies, Esc back";
 
@@ -82,6 +83,8 @@ pub enum Action {
     Answer(PermissionAnswer),
     /// The item with this index of the list.
     Picked(usize),
+    /// Delete what this item stands for. The list is still there.
+    Delete(usize),
     /// Start the agent again.
     Restart,
     Copy(String),
@@ -743,10 +746,14 @@ impl Ui {
                 }
                 (None, None) => BROWSE_HINT.to_string(),
             });
-        let is_list = self.picker.is_some() && self.asked(state).is_none();
+        let list = self.picker.as_ref().filter(|_| self.asked(state).is_none());
+        let list = list.map(|picker| match picker.can_delete {
+            true => DELETE_HINT,
+            false => PICK_HINT,
+        });
         let writes = self.answered(state).is_some();
         let hint = hint.or_else(|| writes.then(|| WRITE_HINT.to_string()));
-        let hint = hint.or_else(|| is_list.then(|| PICK_HINT.to_string()));
+        let hint = hint.or_else(|| list.map(String::from));
         let message = self.message.as_ref().map(|(text, _)| text.as_str());
         let (status, places) = status::draw(
             state,
@@ -1102,6 +1109,12 @@ impl Ui {
             (KeyCode::Down, None) => picker.move_by(1),
             (KeyCode::Esc, None) => self.picker = None,
             (KeyCode::Backspace, None) => picker.delete(),
+            // Letters are for the search. Many keyboards have no Delete.
+            (KeyCode::Char('d'), Some(KeyMod::Ctrl)) | (KeyCode::Delete, None)
+                if picker.can_delete =>
+            {
+                return picker.choice().map(Action::Delete);
+            }
             (KeyCode::Char('\n'), None) => {
                 let choice = picker.choice()?;
                 self.picker = None;

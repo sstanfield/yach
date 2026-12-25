@@ -57,6 +57,7 @@ pub struct Wanted {
 }
 
 type Start = dyn Fn(Wanted, EventSink) -> Result<Box<dyn Backend>, String> + Send + Sync;
+type Delete = dyn Fn(&SessionId) -> Result<(), String> + Send + Sync;
 type List = dyn Fn(Option<&Path>) -> Vec<SessionSummary> + Send + Sync;
 
 /// What this needs from the rest of yach.
@@ -65,6 +66,8 @@ pub struct Host {
     pub start: Arc<Start>,
     /// The sessions that can be loaded, of this directory or all.
     pub list: Arc<List>,
+    /// Delete one that is not open. The error is for the user.
+    pub delete: Arc<Delete>,
     /// Sees all messages of the protocol.
     pub tap: Option<Tap>,
     /// Write a line to stderr.
@@ -90,7 +93,7 @@ enum Input {
     /// The backend is there, or not.
     Started(Key, Result<(), Refusal>),
     /// The answer to a request, from a thread that worked on it.
-    Answer(Value, Value),
+    Answer(Value, Result<Value, Refusal>),
     /// Nobody asks any more. The error is a message for the user.
     End(Result<(), String>),
 }
@@ -560,7 +563,7 @@ impl<W: Write> Server<W> {
                 }
             }
             Input::Started(key, Err(why)) => self.not_opened(key, why),
-            Input::Answer(request, result) => self.answer(&request, Ok(result)),
+            Input::Answer(request, result) => self.answer(&request, result),
             // The loop has seen it.
             Input::End(_) => {}
         }
@@ -600,7 +603,7 @@ impl<W: Write> Server<W> {
                 let option = option.ok_or_else(|| bad("this session has no modes"))?;
                 self.set(id, params, option.id.clone(), "modeId")?;
             }
-            "session/close" => {
+            "session/close" | "session/delete" => {
                 // One that is not open is closed. One that is about to open too.
                 let id_of = session_id(params)?;
                 let mut all = self.sessions.iter();
@@ -608,9 +611,13 @@ impl<W: Write> Server<W> {
                 let key = found.map(|(key, _)| *key);
                 let backend = key.and_then(|key| self.forget(key));
                 let (request, sender) = (id.clone(), self.sender.clone());
+                let delete = (method == "session/delete").then(|| Arc::clone(&self.host.delete));
                 thread::spawn(move || {
+                    // Its file is free after that.
                     drop(backend);
-                    let _ = sender.send(Input::Answer(request, json!({})));
+                    let result = delete.map_or(Ok(()), |delete| delete(&id_of));
+                    let result = result.map_err(|why| (INTERNAL_ERROR, why));
+                    let _ = sender.send(Input::Answer(request, result.map(|()| json!({}))));
                 });
             }
             _ => {
@@ -668,7 +675,8 @@ impl<W: Write> Server<W> {
                 "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true},
                 "mcpCapabilities": {"http": false, "sse": false},
                 "sessionCapabilities": {
-                    "list": {}, "resume": {}, "close": {}, "additionalDirectories": {}
+                    "list": {}, "resume": {}, "close": {}, "delete": {},
+                    "additionalDirectories": {}
                 }
             },
             "authMethods": []
@@ -861,7 +869,7 @@ impl<W: Write> Server<W> {
             if next < all.len() {
                 result["nextCursor"] = json!(next.to_string());
             }
-            let _ = sender.send(Input::Answer(request, result));
+            let _ = sender.send(Input::Answer(request, Ok(result)));
         });
         Ok(())
     }
@@ -1071,7 +1079,8 @@ impl<W: Write> Server<W> {
             AgentEvent::Turn { .. }
             | AgentEvent::Tokens { .. }
             | AgentEvent::Steered { .. }
-            | AgentEvent::Sessions(_) => {}
+            | AgentEvent::Sessions(_)
+            | AgentEvent::Deleted(_) => {}
         }
     }
 
@@ -1343,6 +1352,7 @@ mod tests {
         let host = Host {
             start: Arc::new(|_, _| Ok(Box::new(Fake))),
             list: Arc::new(|_| Vec::new()),
+            delete: Arc::new(|_| Ok(())),
             tap: None,
             note: |_| {},
         };

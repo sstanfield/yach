@@ -97,6 +97,8 @@ pub struct Settings {
     pub copies: Option<PathBuf>,
     /// For the files of sessions. `None` keeps nothing.
     pub sessions: Option<PathBuf>,
+    /// After this time without a change they are deleted. `None` keeps them.
+    pub keep_sessions: Option<Duration>,
     /// Where to make the directory for temporary files of the model.
     pub temp: PathBuf,
     /// Environment variables with keys.
@@ -155,6 +157,7 @@ impl Settings {
             outputs: None,
             copies: None,
             sessions: None,
+            keep_sessions: None,
             temp: std::env::temp_dir(),
             hidden: Vec::new(),
             read: Vec::new(),
@@ -192,6 +195,8 @@ struct Common {
     outputs: Option<PathBuf>,
     copies: Option<PathBuf>,
     journals: Option<PathBuf>,
+    /// How long they are kept, until somebody has taken care of that.
+    keep_sessions: Mutex<Option<Duration>>,
     temp: Option<PathBuf>,
     hidden: Vec<String>,
     read: Vec<String>,
@@ -458,6 +463,7 @@ impl HarnessBackend {
             outputs,
             copies,
             sessions: journals,
+            keep_sessions,
             temp,
             hidden,
             read,
@@ -520,6 +526,7 @@ impl HarnessBackend {
                 features: Features {
                     load_session: keeps_sessions,
                     list_sessions: keeps_sessions,
+                    delete_sessions: keeps_sessions,
                     steer: true,
                     stop_helper: true,
                     side: true,
@@ -542,6 +549,7 @@ impl HarnessBackend {
                 outputs,
                 copies,
                 journals,
+                keep_sessions: Mutex::new(keep_sessions),
                 temp,
                 hidden,
                 read,
@@ -728,6 +736,7 @@ impl HarnessBackend {
             turns.send(AgentEvent::SessionStarted {
                 session: id.clone(),
             });
+            turns.common.remove_old_sessions(&events);
             turns.send(options(&turns.common, &id, &chosen));
             turns.send(AgentEvent::Commands {
                 session: id.clone(),
@@ -956,6 +965,29 @@ pub fn sessions(dir: &Path, cwd: Option<&Path>) -> Vec<SessionSummary> {
     session::list(dir, cwd.as_deref())
 }
 
+impl Common {
+    /// Once, and only when the first session is open: it may be an old one itself.
+    fn remove_old_sessions(&self, events: &Sender<AgentEvent>) {
+        let keep = self.keep_sessions.lock();
+        let keep = keep.unwrap_or_else(PoisonError::into_inner).take();
+        if let (Some(keep), Some(dir)) = (keep, self.journals.clone()) {
+            let events = events.clone();
+            thread::spawn(move || {
+                let count = session::delete_older(&dir, keep);
+                if count > 0 {
+                    let text = format!("deleted {count} old sessions, as keep_sessions says");
+                    let _ = events.send(AgentEvent::Log(text));
+                }
+            });
+        }
+    }
+}
+
+/// Delete a session from the directory for their files. The error is for the user.
+pub fn delete_session(dir: &Path, id: &SessionId) -> Result<(), String> {
+    session::delete(dir, id)
+}
+
 /// Open the file of a session that belongs to this directory.
 fn load(
     dir: &Path,
@@ -1096,6 +1128,17 @@ impl Backend for HarnessBackend {
                 thread::spawn(move || {
                     let list = sessions(&dir, cwd.as_deref());
                     let _ = events.send(AgentEvent::Sessions(list));
+                });
+            }
+            Command::DeleteSession { id } => {
+                let dir = self.common.journals.clone();
+                let dir = dir.ok_or(BackendError::Unsupported)?;
+                thread::spawn(move || {
+                    let request = Request::DeleteSession;
+                    let _ = events.send(match session::delete(&dir, &id) {
+                        Ok(()) => AgentEvent::Deleted(id),
+                        Err(message) => AgentEvent::Failed { request, message },
+                    });
                 });
             }
             Command::Prompt {

@@ -891,7 +891,10 @@ impl State {
                 state: TurnState::Idle(reason),
                 ..
             } => self.turn_ended(&reason, now),
-            AgentEvent::Turn { .. } | AgentEvent::Sessions(_) | AgentEvent::Log(_) => {}
+            AgentEvent::Turn { .. }
+            | AgentEvent::Sessions(_)
+            | AgentEvent::Deleted(_)
+            | AgentEvent::Log(_) => {}
             AgentEvent::Text {
                 role,
                 message,
@@ -975,6 +978,7 @@ impl State {
                     Request::NewSession => "cannot start a session",
                     Request::LoadSession => "cannot load the session",
                     Request::ListSessions => "cannot list the sessions",
+                    Request::DeleteSession => "cannot delete the session",
                     Request::SetOption => "cannot change the setting",
                 };
                 if matches!(request, Request::NewSession | Request::LoadSession)
@@ -1342,6 +1346,7 @@ mod tests {
         let features = Features {
             load_session: true,
             list_sessions: true,
+            delete_sessions: true,
             steer: true,
             stop_helper: true,
             side: true,

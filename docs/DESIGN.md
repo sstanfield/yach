@@ -130,6 +130,7 @@ pub enum Command {
     NewSession { cwd: PathBuf },
     LoadSession { id: SessionId, cwd: PathBuf },
     ListSessions { cwd: Option<PathBuf> },
+    DeleteSession { id: SessionId },
     Prompt { session: SessionId, text: String },
     Run { session: SessionId, command: String }, // of the user, without the model
     Steer { session: SessionId, id: SteerId, text: String }, // while a turn runs
@@ -144,6 +145,7 @@ pub enum AgentEvent {
     Ready { agent: AgentInfo, features: Features },
     SessionStarted { session: SessionId },
     Sessions(Vec<SessionSummary>),
+    Deleted(SessionId),
     Turn { session: SessionId, state: TurnState },   // Running | Idle(reason)
     Text { session: SessionId, role: Role, message: Option<MessageId>, text: String },
     Tool { session: SessionId, id: ToolId, patch: ToolPatch },
@@ -566,7 +568,7 @@ with `i` or `n`, for insert and normal mode.
 |---|---|
 | `/help` | Our commands, those of the agent, and the keys, as a list. Choosing a command types it. |
 | `/new` | An empty session. What still runs in the background of the old one ends, as with another session from `/sessions` |
-| `/sessions [all]` | Go back to a session of this directory, or of any |
+| `/sessions [all]` | Go back to a session of this directory, or of any. Ctrl-D or Delete in the list deletes the chosen one after a question, if the agent has the feature `delete_sessions` |
 | `/mode [name]`, `/sandbox [name]`, `/model [name]` | Change it, from a list without a name. What there is comes from the agent: for our own one also the sandboxes of the user. |
 | `/effort [name]` | Change how much the model thinks, if the agent has an option of ACP's category `thought_level` |
 | `/thinking [on\|off]` | Show thoughts or hide them; without a word the other way round |
@@ -649,7 +651,7 @@ In `$XDG_STATE_HOME/yach`, by default `~/.local/state/yach`, a directory with mo
   `tests/fixtures`.
 - `outputs/`: output of commands that is too long for the model of our own agent. Removed
   after 7 days.
-- `sessions/`: the sessions of our own agent, see HARNESS.md 4.7. yach never removes them.
+- `sessions/`: the sessions of our own agent, see HARNESS.md 4.7. They go only when the user deletes one, or with `keep_sessions`.
 - `transcript-*.md`: what was not saved when a signal or a panic ended yach.
 
 ### On exit

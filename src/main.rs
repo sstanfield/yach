@@ -234,6 +234,8 @@ fn own_settings(config: &Config, tap: Option<Tap>) -> Result<Settings, String> {
     settings.modes = config.modes.iter().filter_map(mode).collect();
     settings.hands_over = config.hands_over;
     settings.helper_steps = config.helper_steps.unwrap_or(settings.helper_steps);
+    let days = |n: u32| Duration::from_secs(24 * 60 * 60 * u64::from(n));
+    settings.keep_sessions = config.keep_sessions.map(days);
     settings.auto_steps = config.auto_steps;
     let minutes = |n: u32| Duration::from_secs(60 * u64::from(n));
     settings.auto_time = config.auto_minutes.map(minutes);
@@ -442,9 +444,14 @@ fn serve(log_protocol: bool) -> Result<(), String> {
         let dir = config::state_dir().map(|dir| dir.join("sessions"));
         dir.map_or(Vec::new(), |dir| harness::sessions(&dir, cwd))
     };
+    let delete = |id: &SessionId| match config::state_dir() {
+        Some(dir) => harness::delete_session(&dir.join("sessions"), id),
+        None => Ok(()),
+    };
     yach::serve::run(Host {
         start: Arc::new(start),
         list: Arc::new(list),
+        delete: Arc::new(delete),
         tap,
         note: complain,
     })

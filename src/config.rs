@@ -187,6 +187,8 @@ pub struct Config {
     pub helper: Option<String>,
     /// The most requests of a helper for one task.
     pub helper_steps: Option<usize>,
+    /// Days after which a session that nobody has changed is deleted.
+    pub keep_sessions: Option<u32>,
     /// Modes with a model or an effort of their own.
     pub modes: BTreeMap<String, ModeModel>,
     /// A plan is built without a question, if there is a mode for it.
@@ -228,6 +230,7 @@ impl Default for Config {
             helpers: BTreeMap::new(),
             helper: None,
             helper_steps: None,
+            keep_sessions: None,
             modes: BTreeMap::new(),
             hands_over: false,
             mode: None,
@@ -320,6 +323,11 @@ impl Config {
                 "helper_steps" => {
                     let steps = value.count().and_then(|n| usize::try_from(n).ok());
                     config.helper_steps = Some(steps.ok_or_else(|| wrong("a number above 0"))?);
+                }
+                "keep_sessions" => {
+                    let days = value.count().and_then(|n| u32::try_from(n).ok());
+                    let days = days.ok_or_else(|| wrong("a number of days above 0"))?;
+                    config.keep_sessions = Some(days);
                 }
                 "handover" => {
                     config.hands_over = match value.text() {
@@ -518,7 +526,7 @@ const HELPER_KEYS: [&str; 5] = ["description", "effort", "model", "pick", "write
 
 const MODE_KEYS: [&str; 3] = ["effort", "model", "then"];
 
-const KEYS: [&str; 22] = [
+const KEYS: [&str; 23] = [
     "agent",
     "agents",
     "auto",
@@ -528,6 +536,7 @@ const KEYS: [&str; 22] = [
     "helper",
     "helper_steps",
     "helpers",
+    "keep_sessions",
     "mcpServers",
     "mode",
     "model",
@@ -1503,6 +1512,9 @@ write: [/a]
             ("modes: {edit: {then: auto}}", "only the mode \"plan\""),
             ("handover: yes", "\"handover\" must be ask or auto"),
             ("helper_steps: 0", "a number above 0"),
+            ("keep_sessions: 0", "a number of days above 0"),
+            ("keep_sessions: -1", "a number of days above 0"),
+            ("keep_sessions: 30d", "a number of days above 0"),
             ("modes: {plan: {pick: a}}", "\"pick\" is not known"),
         ] {
             let error = parse(text).unwrap_err();

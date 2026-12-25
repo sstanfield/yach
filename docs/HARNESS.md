@@ -625,6 +625,11 @@ the log.
 - Only one yach has a session at a time, by a lock on its file.
 - The model comes back with a session. The mode does not, nor what was allowed: `auto` is
   something to choose each time.
+- **Deleting:** in the list of `/sessions` or from an ACP client, which closes the session first if it is its own. Never one
+  that is open: yach needs the lock of the file for it, and does not delete where the system has no locks. A yach that
+  waited for the lock meanwhile looks whether the file is still there. `keep_sessions` deletes what has not changed for so
+  many days, off by default, since a session can be the only record of what was done. It runs when the first
+  session is open, because that may be an old one itself. The prompts stay in `history`, and long output for 7 days.
 - The file is made with the first prompt. If it cannot be written, the user is told once and the
   work goes on.
 

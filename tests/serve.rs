@@ -660,6 +660,31 @@ fn old_sessions() {
     assert!(server.bodies().last().unwrap().contains("hello"));
 }
 
+/// A client deletes sessions, also the one that it has open.
+#[test]
+fn deleting_sessions() {
+    let place = Place::new();
+    let server = steps(vec![vec![Say::Text("one")]]);
+    let (mut client, session) = Client::with_session(&place, &server, json!({}));
+    let id = client.prompt(&session, "hello");
+    client.result(id).unwrap();
+    let all = client.call("session/list", json!({})).unwrap();
+    assert_eq!(all["sessions"].as_array().unwrap().len(), 1);
+    // The second time it is gone already, and that is fine.
+    for _ in 0..2 {
+        let params = json!({"sessionId": session});
+        assert_eq!(client.call("session/delete", params), Ok(json!({})));
+        let all = client.call("session/list", json!({})).unwrap();
+        assert_eq!(all, json!({"sessions": []}));
+    }
+    let id = client.prompt(&session, "x");
+    assert_eq!(client.result(id), Err(-32002));
+    let old = json!({"cwd": place.cwd(), "sessionId": session, "mcpServers": []});
+    assert!(client.call("session/load", old).is_err());
+    let bad = json!({"sessionId": "../x"});
+    assert_eq!(client.call("session/delete", bad), Err(-32603));
+}
+
 /// Two sessions work at the same time, and each has its own.
 #[test]
 fn two_sessions() {
@@ -994,6 +1019,9 @@ fn nobody_reads() {
         let line = format!("{{\"id\": \"{}\", \"method\": \"x\"}}\n", "x".repeat(1000));
         while stdin.write_all(line.as_bytes()).is_ok() {}
     });
+    // Before its first answer a signal would just end it, and on a busy machine that takes a while.
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_exact(&mut [0]).unwrap();
     thread::sleep(Duration::from_millis(500));
     assert!(child.try_wait().unwrap().is_none());
     let pid = child.id().to_string();

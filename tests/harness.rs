@@ -4606,6 +4606,130 @@ fn the_steps_of_another_mode() {
     );
 }
 
+/// `keep_sessions`: an old one that is opened stays, and is what the user wanted.
+#[test]
+fn old_sessions_go() {
+    let project = Project::new();
+    let server = steps(vec![]);
+    let dir = project.0.join("sessions");
+    let settings = |keep: Option<u64>| {
+        let mut settings = server.settings();
+        settings.sessions = Some(dir.clone());
+        settings.keep_sessions = keep.map(|days| Duration::from_secs(days * 24 * 60 * 60));
+        settings
+    };
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let mut agent = project.agent(settings(None));
+        work(&mut agent, "yes");
+        ids.push(agent.session.clone());
+        agent.shutdown();
+    }
+    let file = |at: usize| dir.join(format!("{}.jsonl", ids[at].0));
+    let age = |at: usize, days: u64| {
+        let time = std::time::SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+        let file = fs::File::options().append(true).open(file(at)).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    for (at, days) in [(0, 40), (1, 40), (2, 20)] {
+        age(at, days);
+    }
+    // Nobody has said that they should go.
+    drop(project.agent(settings(None)));
+    assert!((0..3).all(|at| file(at).exists()));
+    // The old one is the first that is opened.
+    let (sender, events) = std::sync::mpsc::channel();
+    let sink = Box::new(move |event| drop(sender.send(event)));
+    let mut backend = HarnessBackend::start(settings(Some(30)), sink);
+    let mut wait = |command: Command, ends: &dyn Fn(&AgentEvent) -> bool| {
+        yach::backend::Backend::submit(&mut backend, command).unwrap();
+        let mut seen = Vec::new();
+        while !seen.last().is_some_and(ends) {
+            seen.push(events.recv_timeout(Duration::from_secs(20)).unwrap());
+        }
+        seen
+    };
+    let (id, cwd) = (ids[0].clone(), project.cwd());
+    let events = wait(
+        Command::LoadSession { id, cwd },
+        &|e| matches!(e, AgentEvent::Log(text) if text.contains("deleted 1 old")),
+    );
+    assert!(shown(&events).contains(&"User: go".into()));
+    assert!(file(0).exists() && !file(1).exists() && file(2).exists());
+
+    for (at, is_open) in [(0, true), (2, false)] {
+        let id = ids[at].clone();
+        let ends = |e: &AgentEvent| {
+            matches!(e, AgentEvent::Deleted(id) if *id == ids[at])
+                || matches!(e, AgentEvent::Failed { message, .. } if message.contains("is open"))
+        };
+        let events = wait(Command::DeleteSession { id }, &ends);
+        let is_refused = matches!(events.last(), Some(AgentEvent::Failed { .. }));
+        assert_eq!((is_refused, file(at).exists()), (is_open, is_open));
+    }
+}
+
+/// Deleting in the list, with a question before it.
+#[test]
+fn deleting_in_a_terminal() {
+    skip_without_tmux!();
+    let project = Project::new();
+    let server = steps(vec![]);
+    let t = Tmux::new((90, 20), &in_shell(&project, &server));
+    t.wait_for("idle");
+    for text in ["the first words", "the second words", "the third words"] {
+        t.prompt(text);
+        t.wait("the answer", |s| {
+            s.contains(text) && s.contains("end") && s.contains("idle")
+        });
+        t.prompt("/new");
+        t.wait("an empty session", |s| {
+            !s.contains(text) && s.contains("idle")
+        });
+    }
+    t.prompt("now");
+    t.wait("the answer", |s| s.contains("end") && s.contains("idle"));
+    let count = || {
+        fs::read_dir(project.0.join("state/yach/sessions"))
+            .unwrap()
+            .count()
+    };
+    t.prompt("/sessions");
+    let screen = t.wait_for("the first words");
+    assert!(
+        screen.contains("Sessions, ") && screen.contains(" KB"),
+        "{screen}"
+    );
+    assert!(screen.contains("Ctrl-D deletes"), "{screen}");
+    // Not the one that is open.
+    t.keys(&["C-d"]);
+    t.wait_for("this is the session that you are in");
+    t.typed("second");
+    t.wait("the search", |s| !s.contains("the third words"));
+    t.keys(&["C-d"]);
+    let screen = t.wait_for("Delete for good: the second words");
+    assert!(screen.contains("> No"), "{screen}");
+    // Enter alone does nothing.
+    t.keys(&["Enter"]);
+    t.wait_for("> the second words");
+    assert_eq!(count(), 4);
+    t.keys(&["DC"]);
+    t.wait_for("Delete for good: the second words");
+    t.keys(&["Down", "Enter"]);
+    t.wait_for("the session is deleted");
+    let screen = t.wait("the list without it", |s| {
+        !s.contains("second") && s.contains("> the first")
+    });
+    assert!(screen.contains("the third words"), "{screen}");
+    assert_eq!(count(), 3);
+    t.keys(&["Enter"]);
+    t.wait_for("❯ the first words");
+    // No list of anything else has that.
+    t.prompt("/status");
+    let screen = t.wait_for("Enter choose");
+    assert!(!screen.contains("Ctrl-D"), "{screen}");
+}
+
 /// What the user wants while a session loads is not forgotten when it cannot be loaded.
 #[test]
 fn a_new_session_while_another_one_loads() {

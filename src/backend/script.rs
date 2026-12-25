@@ -94,6 +94,7 @@ impl Backend for ScriptBackend {
             Command::NewSession { .. } => {}
             Command::LoadSession { .. }
             | Command::ListSessions { .. }
+            | Command::DeleteSession { .. }
             | Command::Steer { .. }
             | Command::Run { .. }
             | Command::OpenSide { .. }

@@ -410,13 +410,36 @@ fn only_what_the_agent_supports() {
         cwd: "/".into(),
     };
     let list = || Command::ListSessions { cwd: None };
+    let delete = || Command::DeleteSession { id: sid() };
     let mut connection = ready(&json!({}));
     assert_eq!(connection.submit(load()), Err(BackendError::Unsupported));
     assert_eq!(connection.submit(list()), Err(BackendError::Unsupported));
-    let all = json!({"loadSession": true, "sessionCapabilities": {"list": {}}});
+    assert_eq!(connection.submit(delete()), Err(BackendError::Unsupported));
+    let all = json!({"loadSession": true, "sessionCapabilities": {"list": {}, "delete": {}}});
     let mut connection = ready(&all);
     assert_eq!(submit(&mut connection, load())["method"], "session/load");
     assert_eq!(submit(&mut connection, list())["method"], "session/list");
+    // One that is not there is deleted too.
+    let no = |code: i64| json!({"error": {"code": code, "message": "no"}});
+    for (mut answer, is_deleted) in [
+        (json!({"result": {}}), true),
+        (no(-32002), true),
+        (no(-32603), false),
+    ] {
+        let asked = submit(&mut connection, delete());
+        assert_eq!(asked["method"], "session/delete");
+        assert_eq!(asked["params"], json!({"sessionId": sid().0}));
+        answer["id"] = asked["id"].clone();
+        let output = receive(&mut connection, &answer);
+        let expected = match is_deleted {
+            true => AgentEvent::Deleted(sid()),
+            false => AgentEvent::Failed {
+                request: Request::DeleteSession,
+                message: "no".into(),
+            },
+        };
+        assert_eq!(output.events, [expected]);
+    }
 }
 
 #[test]

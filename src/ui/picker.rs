@@ -2,6 +2,7 @@
 
 use super::line::{Color, Line, Look, Style};
 use super::sanitize::SafeText;
+use super::text::clusters;
 
 /// Something to choose.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +22,8 @@ pub struct Picker {
     shown: Vec<usize>,
     /// The chosen one, an index of shown.
     chosen: usize,
+    /// Whether an item can be deleted.
+    pub can_delete: bool,
     /// The first row, an index of shown.
     top: usize,
     /// Rows for items when it was drawn.
@@ -36,6 +39,7 @@ impl Picker {
             filter: String::new(),
             shown: Vec::new(),
             chosen: 0,
+            can_delete: false,
             top: 0,
             room: 1,
         };
@@ -130,9 +134,30 @@ impl Picker {
                     ("  ", Style::PLAIN)
                 };
                 line.text(mark, style);
-                line.text(SafeText::one_line(&item.name).as_str(), style);
+                let detail = SafeText::one_line(&item.detail);
+                // The start of a long name says enough, so it leaves room for the rest.
+                let most = match item.detail.is_empty() {
+                    true => width,
+                    false => width
+                        .saturating_sub(4 + columns(detail.as_str()))
+                        .max(width / 2),
+                };
+                let name = SafeText::one_line(&item.name);
+                if columns(name.as_str()) <= most {
+                    line.text(name.as_str(), style);
+                } else {
+                    let end = look.symbol("…", "...");
+                    let mut left = most.saturating_sub(columns(end));
+                    for cluster in clusters(name.as_str()) {
+                        let Some(less) = left.checked_sub(cluster.width) else {
+                            break;
+                        };
+                        left = less;
+                        line.cluster(cluster.text, cluster.width, style);
+                    }
+                    line.text(end, style);
+                }
                 if !item.detail.is_empty() {
-                    let detail = SafeText::one_line(&item.detail);
                     line.text(&format!("  {detail}"), Style::DIM);
                 }
             } else if row == 0 {
@@ -143,6 +168,10 @@ impl Picker {
         rows.truncate(height.max(1));
         rows
     }
+}
+
+fn columns(text: &str) -> usize {
+    clusters(text).map(|cluster| cluster.width).sum()
 }
 
 #[cfg(test)]
@@ -189,6 +218,38 @@ mod tests {
         assert!(picker.draw((60, 6), LOOK)[1].contains("nothing here"));
         picker.delete();
         assert_eq!(picker.choice(), Some(10));
+    }
+
+    /// When and how large is what the user needs to choose an old session.
+    #[test]
+    fn a_long_name_leaves_room() {
+        let item = |name: &str, detail: &str| Item {
+            name: name.into(),
+            detail: detail.into(),
+        };
+        let long = "日本 ".repeat(30);
+        let path = format!("22:40  2.0 MB  {}", "/x".repeat(60));
+        let items = vec![
+            item(&long, "22:40  2.0 MB"),
+            item(&long, &path),
+            item("short", &path),
+            item(&long, ""),
+        ];
+        let mut picker = Picker::new("Pick", items, 0);
+        let rows = picker.draw((60, 6), LOOK);
+        assert!(
+            rows[1].contains("…") && rows[1].contains("22:40  2.0 MB"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[2].contains("…") && rows[2].contains("22:40  2.0 MB  /x"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[3].contains("short") && !rows[3].contains("short…"),
+            "{rows:?}"
+        );
+        assert!(rows[4].matches("日本").count() > 9, "{rows:?}");
     }
 
     #[test]

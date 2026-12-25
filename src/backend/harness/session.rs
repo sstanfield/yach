@@ -3,7 +3,7 @@
 
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read as _, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
@@ -27,6 +27,9 @@ const MAX_TITLE: usize = 80;
 
 /// How long another thread of ours may take to leave the session.
 const LEAVE: Duration = Duration::from_secs(5);
+
+/// The same before it is deleted. The user waits for that, and it may well be open.
+const LEAVE_TO_DELETE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
@@ -345,12 +348,12 @@ impl Journal {
             .open(&path)
             .map_err(failed)?;
         // This thread or program may be about to leave it.
-        let start = Instant::now();
-        while let Err(TryLockError::WouldBlock) = file.try_lock() {
-            if start.elapsed() > LEAVE {
-                return Err("another yach works in this session".into());
-            }
-            thread::sleep(TICK);
+        if let Err(TryLockError::WouldBlock) = lock(&file, LEAVE) {
+            return Err("another yach works in this session".into());
+        }
+        if file.metadata().is_ok_and(|data| data.nlink() == 0) {
+            // While this one waited. All that is written would be lost.
+            return Err(format!("the session {} was just deleted", id.0));
         }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(failed)?;
@@ -382,6 +385,97 @@ impl Journal {
             },
         })
     }
+}
+
+/// Wait at most so long until nobody else has the file.
+fn lock(file: &File, most: Duration) -> Result<(), TryLockError> {
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) if start.elapsed() < most => thread::sleep(TICK),
+            result => return result,
+        }
+    }
+}
+
+/// Delete a session that nobody has open. One that is not there is deleted. The error is for the
+/// user.
+pub fn delete(dir: &Path, id: &SessionId) -> Result<(), String> {
+    remove(dir, id, LEAVE_TO_DELETE, |_| true).map(|_| ())
+}
+
+/// Delete all that were not changed for so long, and nobody has open. How many that were.
+pub fn delete_older(dir: &Path, keep: Duration) -> usize {
+    let Some(oldest) = SystemTime::now().checked_sub(keep) else {
+        return 0;
+    };
+    let is_old = |file: &File| {
+        let time = file.metadata().and_then(|data| data.modified());
+        time.is_ok_and(|time| time < oldest)
+    };
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    let removed = entries.filter(|entry| {
+        let path = entry.path();
+        let id = SessionId(
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into(),
+        );
+        path_of(dir, &id).is_some_and(|known| known == path)
+            && remove(dir, &id, Duration::ZERO, is_old) == Ok(true)
+    });
+    removed.count()
+}
+
+/// Whether it was there and was the right one.
+fn remove(
+    dir: &Path,
+    id: &SessionId,
+    patience: Duration,
+    is_it: impl Fn(&File) -> bool,
+) -> Result<bool, String> {
+    let path = path_of(dir, id).ok_or("this is no id of a session")?;
+    let failed = |err: io::Error| format!("cannot delete {}: {err}", path.display());
+    match path.symlink_metadata() {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(failed(err)),
+        Ok(data) if !data.is_file() => {
+            return Err(format!("{} is no file of yach", path.display()));
+        }
+        Ok(_) => {}
+    }
+    // As for `load`: some systems lock only what can be written.
+    let file = OpenOptions::new().read(true).append(true).open(&path);
+    let file = file.map_err(failed)?;
+    let mut first = Vec::new();
+    let mut start = BufReader::new((&file).take(HEAD));
+    start.read_until(b'\n', &mut first).map_err(failed)?;
+    if parse(&first).as_ref().and_then(cwd_of).is_none() {
+        return Err(format!("{} is no session, or damaged", path.display()));
+    }
+    if !is_it(&file) {
+        return Ok(false);
+    }
+    match lock(&file, patience) {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return Err("it is open, in this yach or another one".into());
+        }
+        Err(TryLockError::Error(err)) => {
+            // Without locks nobody knows who writes to it.
+            return Err(format!(
+                "cannot see whether it is open: {err}. Its file is {}",
+                path.display()
+            ));
+        }
+    }
+    // Somebody may have worked in it until now.
+    if !is_it(&file) {
+        return Ok(false);
+    }
+    fs::remove_file(&path).map_err(failed)?;
+    Ok(true)
 }
 
 fn write_line(file: &mut File, value: &Value) -> io::Result<()> {
@@ -435,6 +529,7 @@ pub fn list(dir: &Path, cwd: Option<&Path>) -> Vec<SessionSummary> {
             cwd: session_cwd,
             title,
             updated: Some(utc(updated)),
+            size: Some(data.len()),
         };
         found.push((updated, summary));
     }
@@ -616,6 +711,88 @@ mod tests {
         assert!(why.contains("another yach works"), "{why}");
         drop(journal);
         assert!(Journal::load(&p.base, &id).is_ok());
+    }
+
+    #[test]
+    fn deleting() {
+        let p = Project::new();
+        let dir = p.base.join("sessions");
+        let id = |id: &str| SessionId(id.into());
+        // One that is not there, or no session at all.
+        assert_eq!(delete(&dir, &id("nothing")), Ok(()));
+        let one = written(&dir, Path::new("/x"));
+        fs::write(p.base.join("x.jsonl"), "{}").unwrap();
+        fs::write(dir.join("other.jsonl"), "mine\n").unwrap();
+        fs::create_dir(dir.join("dir.jsonl")).unwrap();
+        let real = path_of(&dir, &one).unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("link.jsonl")).unwrap();
+        for (bad, why) in [
+            ("../x", "no id"),
+            ("", "no id"),
+            ("other", "no session"),
+            ("dir", "no file of yach"),
+            ("link", "no file of yach"),
+        ] {
+            let error = delete(&dir, &id(bad)).unwrap_err();
+            assert!(error.contains(why), "{bad}: {error}");
+        }
+        assert!(p.base.join("x.jsonl").exists() && dir.join("other.jsonl").exists());
+        assert!(dir.join("link.jsonl").exists());
+
+        let open = Journal::load(&dir, &one).unwrap();
+        assert!(delete(&dir, &one).unwrap_err().contains("it is open"));
+        assert!(real.exists());
+        // It waits a moment for a session that was just left.
+        let leaves = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(open);
+        });
+        assert_eq!(delete(&dir, &one), Ok(()));
+        leaves.join().unwrap();
+        assert!(!real.exists() && list(&dir, None).is_empty());
+    }
+
+    /// Whoever waits for a file that is deleted meanwhile must not write into nothing.
+    #[test]
+    fn deleted_while_another_one_waits() {
+        let p = Project::new();
+        let id = written(&p.base, Path::new("/x"));
+        let path = path_of(&p.base, &id).unwrap();
+        let file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.lock().unwrap();
+        let (dir, wanted) = (p.base.clone(), id.clone());
+        let waits = thread::spawn(move || Journal::load(&dir, &wanted));
+        thread::sleep(Duration::from_millis(300));
+        fs::remove_file(&path).unwrap();
+        drop(file);
+        let why = waits.join().unwrap().unwrap_err();
+        assert!(why.contains("was just deleted"), "{why}");
+    }
+
+    #[test]
+    fn old_ones_go() {
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        let p = Project::new();
+        let of_age = |days: u32| {
+            let id = written(&p.base, Path::new("/x"));
+            let file = File::open(path_of(&p.base, &id).unwrap()).unwrap();
+            file.set_modified(SystemTime::now() - DAY * days).unwrap();
+            id
+        };
+        let (_old, kept, open, new) = (of_age(31), of_age(29), of_age(90), of_age(0));
+        let other = p.base.join("notes.jsonl");
+        fs::write(&other, "mine\n").unwrap();
+        File::open(&other)
+            .unwrap()
+            .set_modified(SystemTime::now() - DAY * 90)
+            .unwrap();
+        let _journal = Journal::load(&p.base, &open).unwrap();
+        assert_eq!(delete_older(&p.base, Duration::MAX), 0);
+        assert_eq!(delete_older(&p.base, DAY * 30), 1);
+        let left: Vec<_> = list(&p.base, None).into_iter().map(|one| one.id).collect();
+        assert_eq!(left, [new, kept, open]);
+        assert!(other.exists());
+        assert_eq!(delete_older(&p.base.join("nothing"), DAY), 0);
     }
 
     #[test]

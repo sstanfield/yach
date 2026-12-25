@@ -63,10 +63,16 @@ pub fn agent_info(result: &Value) -> AgentInfo {
 
 pub fn features(result: &Value) -> Features {
     let capabilities = result.get("agentCapabilities").unwrap_or(&Value::Null);
-    let list = capabilities.pointer("/sessionCapabilities/list");
+    let can = |what| {
+        let found = capabilities
+            .get("sessionCapabilities")
+            .and_then(|all| all.get(what));
+        found.is_some_and(Value::is_object)
+    };
     Features {
         load_session: capabilities.get("loadSession") == Some(&Value::Bool(true)),
-        list_sessions: list.is_some_and(Value::is_object),
+        list_sessions: can("list"),
+        delete_sessions: can("delete"),
         steer: steering(result).is_some(),
         stop_helper: false,
         // ACP has nothing for it.
@@ -124,6 +130,7 @@ pub fn sessions(result: &Value) -> Vec<SessionSummary> {
             cwd: PathBuf::from(string(s, "cwd").unwrap_or_default()),
             title: string(s, "title"),
             updated: string(s, "updatedAt"),
+            size: None,
         })
     };
     list(result, "sessions")

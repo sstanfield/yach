@@ -304,6 +304,8 @@ enum List {
     Help(Vec<Option<String>>),
     /// Whether to overwrite this file.
     Overwrite(PathBuf),
+    /// Whether to delete the session with this index. The others are for the list after that.
+    Delete(Vec<SessionSummary>, usize),
 }
 
 /// Characters of a title in the list of tasks.
@@ -496,8 +498,9 @@ impl App {
                 self.ui.say(SafeText::one_line(text).as_str(), now);
             }
             AgentEvent::Sessions(sessions) if self.waits_for_sessions() => {
-                self.show_sessions(sessions.clone());
+                self.show_sessions(sessions.clone(), 0);
             }
+            AgentEvent::Deleted(id) => self.is_deleted(id, now),
             _ => {}
         }
         let is_closed = matches!(event, AgentEvent::Closed(_));
@@ -564,6 +567,7 @@ impl App {
                 }
             }
             Action::Picked(index) => self.picked(index, now)?,
+            Action::Delete(index) => self.delete_session(index, now),
             Action::Agents => self.show_agents(now),
             Action::Tasks => self.show_tasks(now),
             Action::CloseSide => self.close_side(),
@@ -967,13 +971,52 @@ impl App {
         self.ui.is_picking() && matches!(self.list, Some(List::NoSessions))
     }
 
-    fn show_sessions(&mut self, sessions: Vec<SessionSummary>) {
+    /// Ask before it is gone for good.
+    fn delete_session(&mut self, index: usize, now: Instant) {
+        let Some(List::Sessions(sessions)) = &self.list else {
+            return;
+        };
+        let Some(session) = sessions.get(index) else {
+            return;
+        };
+        if Some(&session.id) == self.state.session_id() {
+            self.ui.say(
+                "this is the session that you are in, /new starts another one",
+                now,
+            );
+            return;
+        }
+        let title = session.title.as_deref().unwrap_or(&session.id.0);
+        let title = format!("Delete for good: {title}");
+        let sessions = sessions.clone();
+        let items = vec![item("No", ""), item("Yes, delete it", "")];
+        self.show(&title, items, 0, List::Delete(sessions, index));
+    }
+
+    fn is_deleted(&mut self, id: &SessionId, now: Instant) {
+        self.ui.say("the session is deleted", now);
+        if !self.ui.is_picking() {
+            return;
+        }
+        if let Some(List::Sessions(mut sessions)) =
+            self.list.take_if(|list| matches!(list, List::Sessions(_)))
+        {
+            let at = sessions.iter().position(|session| session.id == *id);
+            sessions.retain(|session| session.id != *id);
+            self.show_sessions(sessions, at.unwrap_or(0));
+        }
+    }
+
+    fn show_sessions(&mut self, sessions: Vec<SessionSummary>, chosen: usize) {
         let ours = &self.state.cwd;
         let items = sessions.iter().map(|session| {
             // To the minute, the rest is noise.
             let updated = session.updated.as_deref().unwrap_or_default();
             let time = clock::local(updated).unwrap_or_else(|| updated.into());
             let mut detail = time;
+            if let Some(size) = session.size {
+                detail.push_str(&format!("  {}", megabytes(size)));
+            }
             if session.cwd != *ours {
                 detail.push_str(&format!("  {}", session.cwd.display()));
             }
@@ -982,8 +1025,20 @@ impl App {
             }
             item(session.title.as_deref().unwrap_or(&session.id.0), &detail)
         });
-        let items = items.collect();
-        self.show("Sessions", items, 0, List::Sessions(sessions));
+        let items: Vec<_> = items.collect();
+        let title = match sessions
+            .iter()
+            .map(|session| session.size)
+            .sum::<Option<u64>>()
+        {
+            Some(all) if all > 0 => format!("Sessions, {}", megabytes(all)),
+            _ => "Sessions".into(),
+        };
+        let chosen = chosen.min(items.len().saturating_sub(1));
+        let mut picker = Picker::new(&title, items, chosen);
+        picker.can_delete = self.state.features.delete_sessions;
+        self.ui.pick(picker);
+        self.list = Some(List::Sessions(sessions));
     }
 
     /// The user chose something from the list.
@@ -1008,6 +1063,16 @@ impl App {
                 if index == 1 {
                     self.save(path, true, now);
                 }
+            }
+            Some(List::Delete(sessions, at)) => {
+                if index == 1
+                    && let Some(session) = sessions.get(at)
+                {
+                    let id = session.id.clone();
+                    self.submit(Command::DeleteSession { id }, now);
+                }
+                // It goes from the list when it is gone.
+                self.show_sessions(sessions, at);
             }
             Some(List::Status(fields)) => {
                 let field = fields.get(index);
@@ -1166,6 +1231,14 @@ fn item(name: &str, detail: &str) -> Item {
     Item {
         name: name.into(),
         detail: detail.into(),
+    }
+}
+
+/// Small ones have a size too.
+fn megabytes(bytes: u64) -> String {
+    match bytes {
+        0..1_000_000 => format!("{} KB", bytes.div_ceil(1000)),
+        _ => format!("{}.{} MB", bytes / 1_000_000, bytes / 100_000 % 10),
     }
 }
 

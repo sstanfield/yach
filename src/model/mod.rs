@@ -40,6 +40,8 @@ pub enum Command {
     LoadSession { id: SessionId, cwd: PathBuf },
     /// Leads to `Sessions` or `Failed`.
     ListSessions { cwd: Option<PathBuf> },
+    /// Remove one that is not open. Leads to `Deleted` or `Failed`.
+    DeleteSession { id: SessionId },
     /// Leads to one `Turn` with `Idle`, whatever happens.
     Prompt { session: SessionId, text: String },
     /// Run a command of the user, as a turn without the model. The model reads it with the
@@ -86,6 +88,8 @@ pub enum AgentEvent {
         session: SessionId,
     },
     Sessions(Vec<SessionSummary>),
+    /// This session is not there any more.
+    Deleted(SessionId),
     Turn {
         session: SessionId,
         state: TurnState,
@@ -184,6 +188,7 @@ impl AgentEvent {
             | Self::Title { session, .. } => Some(session),
             Self::Ready { .. }
             | Self::Sessions(_)
+            | Self::Deleted(_)
             | Self::Failed { .. }
             | Self::Warning(_)
             | Self::Log(_)
@@ -198,6 +203,7 @@ pub enum Request {
     NewSession,
     LoadSession,
     ListSessions,
+    DeleteSession,
     SetOption,
 }
 
@@ -212,6 +218,8 @@ pub struct AgentInfo {
 pub struct Features {
     pub load_session: bool,
     pub list_sessions: bool,
+    /// It takes `DeleteSession`.
+    pub delete_sessions: bool,
     /// It takes `Steer`.
     pub steer: bool,
     /// It takes `OpenSide`.
@@ -247,6 +255,8 @@ pub struct SessionSummary {
     pub title: Option<String>,
     /// ISO 8601.
     pub updated: Option<String>,
+    /// In bytes, if the agent says so.
+    pub size: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
