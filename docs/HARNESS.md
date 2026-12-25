@@ -309,8 +309,9 @@ All of it is built. This was the order, by what they give for the work, by my ju
   call as the output of the tool while it works, and can watch all of it (design, section 6). That
   is not saved. Its tokens count for the turn.
 - What it has read does not count as read for `edit` and `write`: the model has not seen it (H7).
-- It ends after 200 steps (`helper_steps`), when it repeats itself, when its context is full and the old results are
-  gone already, on cancel, and with the time of the turn. A helper that fails is a failed call, and
+- When its context is full it makes room as a session does (4.4), also after a server has refused it as too long.
+- It ends after 200 steps (`helper_steps`), when it repeats itself, when its context is full and that does
+  not help, on cancel, and with the time of the turn. A helper that fails is a failed call, and
   the turn goes on. At most 16 are in the background.
 
 **Rules for `hand_over`:** [WRITERS.md](WRITERS.md) has the reasons.
@@ -453,7 +454,9 @@ models:
 
 **The start of the prompt never changes in a session:** the tools in a fixed order, the
 instructions, no time of day. The server's cache of the prompt depends on it, and on a local
-model this is the difference between an instant and many seconds for each step.
+model this is the difference between an instant and many seconds for each step. For the same reason a
+call goes back exactly as the model wrote it, with its arguments in the same order, unless it had to be
+repaired. Some models have their effort at the very start, so another `/effort` means to read all again.
 
 ### 4.3 Calls that are not right
 
@@ -483,8 +486,13 @@ text of a command or a path is never changed.**
      the limit are left. No model is needed for it. Not less at once, since the server has to
      read everything after such a place again. And not more: at first all but the last ones went,
      and a model made up what was in a file, because the file was gone before it had used it.
+     Only if the server has at most 40,000 tokens to read again then, so not with a large context: a
+     local one can read 440 in a second, and a summary is faster than minutes of that.
   2. Else the model writes a summary, which takes the place of what is old. It gets the whole
      conversation with one question at the end, so the server has read nearly all of it already.
+     **If that does not fit, it gets shorter at its end:** results and thoughts go, the last ones first,
+     and the question says so. The start stays as the server knows it. Only if that is not enough all results
+     go, and then the start.
 - **What always stays word for word:** the last 20,000 tokens, or a quarter of a small window. Never cut
   between a call and its result. Instructions are never part of a summary.
 - **What yach adds to a summary,** since models do not always copy well: the last prompts of the
@@ -1050,6 +1058,14 @@ needs shorter texts elsewhere, or a decision about the limit.**
   files count too. The next time it was refused, the model waited for the first one, and started the second after it.
 - oMLX sends something every 10 s while it reads a request, which takes 9 minutes for 235,000 new tokens. So that
   is no silence. A server that sends nothing meanwhile would be asked again after 10 minutes.
+
+- **Summaries of a large context**, from the log of oMLX on the same day: with a window of 262,144 each of the three
+  took 6 to 9 minutes until its first word, because old results were left out at the start and nearly all was read
+  again. Since then the end gets shorter. Tried with a window that is a little too small for a session of 21,787 tokens:
+  20,480 came from the cache, first word after 2.8 s. At first the last steps were left out completely, and the model
+  wrote that a file it had read was still to be read. Not tried again at 245,000 tokens.
+- **Start of a helper:** 1,157 tokens and 2.7 s until its first call, in a project without `AGENTS.md`. A session that was opened
+  again had 21,499 of 21,787 tokens in the cache.
 
 Not tried: a server that refuses an image (only the one of the tests does), other models that see,
 and a helper in a large project.

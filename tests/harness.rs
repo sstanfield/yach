@@ -4571,8 +4571,13 @@ fn results_of_one_answer_fit() {
     }
     let helped = bodies.iter().rfind(|body| is_helper(body)).unwrap();
     let all = results(helped);
-    assert!(!all[0].contains("let value"), "it has read this one");
-    assert!(all[1..].iter().all(|text| text.contains("let value")));
+    // It has read the first one, which is in the summary now.
+    assert!(
+        helped.contains("SUMMARY") && all.len() == 2,
+        "{}",
+        all.len()
+    );
+    assert!(all.iter().all(|text| text.contains("let value")));
 }
 
 /// Those of the mode auto do not count for the limit of the others.
@@ -5552,6 +5557,100 @@ fn calls_go_back_as_they_were() {
     assert_eq!(arguments(2), good);
     // What was repaired is in the new form.
     assert_eq!(arguments(4), r#"{"limit":20,"path":"a"}"#);
+}
+
+/// A large context that is full: the request for a summary begins as the one before it.
+#[test]
+fn a_summary_of_a_large_context() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a"), "line\n".repeat(400)).unwrap();
+    let next = AtomicUsize::new(0);
+    let server = ModelServer::start(move |request| {
+        if is_for_summary(request) {
+            return vec![Say::Text("SUMMARY"), Say::Count(1000)];
+        }
+        match next.fetch_add(1, Ordering::SeqCst) {
+            step @ 0..6 => vec![read("a"), Say::Count(100_000 + step * 29_200)],
+            _ => vec![Say::Text("end")],
+        }
+    });
+    let mut settings = server.settings();
+    settings.models[0].context = Some(262_144);
+    let (events, reason) = work(&mut project.agent(settings), "yes");
+    assert_eq!(reason, StopReason::Done);
+    assert_eq!(made_room(&events).len(), 1);
+    let bodies = server.bodies();
+    let at = bodies
+        .iter()
+        .position(|b| b.contains("Write a summary now"));
+    let at = at.unwrap();
+    let asked = messages(&bodies[at]);
+    let before = messages(&bodies[at - 1]);
+    let same = asked.iter().zip(&before).take_while(|(a, b)| a == b);
+    // The last result is new, the one before it may be shorter.
+    assert!(before.len() > 8 && same.count() + 2 >= before.len());
+    assert!(
+        messages(bodies.last().unwrap())[1]
+            .to_string()
+            .contains("SUMMARY")
+    );
+}
+
+/// A helper on a server that takes less than it was told.
+#[test]
+fn a_helper_with_too_much() {
+    let project = Project::new();
+    fs::write(project.cwd().join("a"), "some words\n".repeat(900)).unwrap();
+    for told in [None, Some(100_000)] {
+        let next = Arc::new(AtomicUsize::new(0));
+        let step = Arc::clone(&next);
+        let server = ModelServer::start(move |request| {
+            let text = request.to_string();
+            let tokens = text.len() / 3;
+            if tokens > 16_000 {
+                return vec![Say::Status(400, "Prompt is too long: 9 tokens > 8")];
+            }
+            let mut say = match (is_for_summary(request), is_helper(&text)) {
+                (true, _) => vec![Say::Text("SUMMARY OF IT")],
+                (_, true) => match step.fetch_add(1, Ordering::SeqCst) {
+                    // With words, so that not only results are in the way.
+                    step @ 0..12 => {
+                        let part = json!({"path": "a", "offset": step + 1}).to_string();
+                        vec![
+                            Say::Text("I look on, and think. "),
+                            Say::call("read", &part),
+                        ]
+                    }
+                    _ => vec![Say::Text("found it")],
+                },
+                _ if text.contains("found it") => vec![Say::Text("end")],
+                _ => vec![helper("look for it")],
+            };
+            say.push(Say::Count(tokens));
+            say
+        });
+        let mut settings = server.settings();
+        settings.models[0].context = told;
+        let (_, reason) = work(&mut project.agent(settings), "yes");
+        assert_eq!(reason, StopReason::Done);
+        assert!(next.load(Ordering::SeqCst) > 12, "{told:?}");
+        let bodies = server.bodies();
+        assert!(bodies.last().unwrap().contains("found it"), "{told:?}");
+        // The task is still there, word for word.
+        let helped = bodies.iter().filter(|body| is_helper(body));
+        for body in helped {
+            check_history(body);
+            assert!(messages(body)[1].to_string().contains("look for it"));
+        }
+        let refused = bodies.iter().filter(|body| body.len() / 3 > 16_000);
+        assert!(refused.count() < 6);
+        // One helper has done it, and no second one after an error.
+        let others = bodies.iter().filter(|body| !is_helper(body));
+        let others: Vec<_> = others
+            .map(|b| messages(b).last().unwrap().to_string())
+            .collect();
+        assert_eq!(others.len(), 2, "{told:?} {others:?}");
+    }
 }
 
 /// The start of the conversation after so much that `/compact` has something to do.

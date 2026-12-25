@@ -211,7 +211,9 @@ the entry names a `model`.
 
 **`context` matters.** yach makes room before it is full. Many servers say how much fits, in
 `max_model_len` or `context_length` of their list, and then you do not need it. If yours does not,
-write it down. Ollama cuts off the start of a conversation without an error.
+write it down. Ollama cuts off the start of a conversation without an error. You can also write down less
+than there is: then room is made earlier. A local server reads each new conversation once more after that,
+at most some hundred tokens in a second.
 
 **The key in the file** is fine for a server on your own machine. Otherwise use `key_env`: yach
 hides that variable from the commands of the agent. If it is not set, yach does not start with a model or a
@@ -435,6 +437,9 @@ efforts:
 ```
 
 `default` is always there and sends nothing. `efforts: []` hides `/effort`.
+
+With some models, such as Qwen4, the server has to read the whole conversation again after `/effort`. When it is long
+and the server is slow, use `/compact` before.
 
 If a model thinks as much as before, whatever you choose, the server decides. oMLX for example
 can force a setting of a model (`forced_ct_kwargs` in its model settings), and then ignores what a

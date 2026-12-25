@@ -70,6 +70,15 @@ const MOST_PER_TOKEN: usize = 16;
 /// Results up to this size stay, "Changed 2 places" for example.
 const SMALL: usize = 300;
 
+/// The most tokens that the server may have to read again only because old results went. A
+/// local one reads some hundred in a second. A summary costs less than more of that.
+const MAX_AGAIN: u64 = 40_000;
+
+/// For the question for a summary, when not all fits.
+const SHORTER: &str = "\nTo make room for the summary, results and thoughts of the last steps are not \
+                       shown here. You have seen them, and your answers after them are right. Do not \
+                       write that something was not read or not done because of that.";
+
 /// The most of the user's own words that a summary has besides the text of the model.
 const MAX_PROMPTS: usize = 8 * 1024;
 
@@ -88,7 +97,7 @@ impl Room {
 
     /// The most that still leaves room for a summary.
     fn most(self) -> u64 {
-        self.window - self.window / 16
+        self.window - (self.window / 16).min(16 * 1024)
     }
 
     /// What stays word for word.
@@ -333,20 +342,26 @@ impl Context {
     }
 
     /// How many messages keep their results when just enough of the old ones are left out,
-    /// or `None` if that is not enough. The model may not have used the last ones yet.
+    /// or `None` if that is not enough, or if the server would have to read too much again. The
+    /// model may not have used the last ones yet.
     pub fn clear_some(&self, room: Room) -> Option<usize> {
         // Those of the last answer can be larger than what stays.
         let old = self.tail(room.keep()).min(self.last_answer());
         let most = room.limit() / 3 * 2;
         let (all, before) = (self.messages.len(), self.size());
-        let mut freed = 0;
+        let (mut freed, mut known, mut same) = (0, self.fixed, None);
         for (at, message) in self.messages.iter().enumerate().take(old) {
             if let Some(short) = cleared(message) {
+                // From the first one on nothing is as the server knows it.
+                let same = *same.get_or_insert(known);
                 freed += size(message) - size(&short);
-                if before.saturating_sub(self.share(freed)) <= most {
-                    return Some(all - at - 1);
+                let left = before.saturating_sub(self.share(freed));
+                if left <= most {
+                    let again = left.saturating_sub(self.share(same));
+                    return (again <= MAX_AGAIN).then(|| all - at - 1);
                 }
             }
+            known += size(message);
         }
         None
     }
@@ -368,6 +383,11 @@ impl Context {
                 *message = short;
             }
         }
+        self.now(messages);
+    }
+
+    /// Other messages, that are less than before.
+    fn now(&mut self, messages: Vec<Value>) {
         let left = messages.iter().map(size).sum();
         self.counted = Some((self.share(self.fixed + left), left));
         (self.messages, self.bytes) = (messages, left);
@@ -413,21 +433,52 @@ impl Context {
         self.counted = Some((before.saturating_mul(left) / all, self.bytes));
     }
 
-    /// The request for a summary: everything, so that the server knows its start, or as much
-    /// of the end as fits.
+    /// The request for a summary: everything, or as much as fits. The server knows it already, as
+    /// long as its start is the same. So first results and thoughts go at the end.
     pub fn ask_for_summary(&self, model: &Model, question: &str, room: Option<Room>) -> Value {
         let mut all = self.copy();
-        if let Some(room) = room.filter(|room| self.size() > room.most()) {
-            all.clear(0);
-            let fixed = all.share(all.fixed + question.len());
-            let start = all.tail(room.limit().saturating_sub(fixed));
-            if start > 0 {
-                let keep = all.messages.len() - start;
-                all.replace("[yach: what was before this is left out.]", keep);
+        let mut question = question.to_string();
+        let most = |room: Room| {
+            let question = tokens(question.len() + SHORTER.len());
+            room.most().saturating_sub(question)
+        };
+        if let Some((room, most)) = room.map(|room| (room, most(room)))
+            && self.size() > most
+        {
+            all.shorten_end(most);
+            if all.size() <= most {
+                question.push_str(SHORTER);
+            } else {
+                // Too much for that. The end counts most then.
+                all = self.copy();
+                all.clear(0);
+                let fixed = all.share(all.fixed + question.len());
+                let start = all.tail(room.limit().saturating_sub(fixed));
+                if start > 0 {
+                    let keep = all.messages.len() - start;
+                    all.replace("[yach: what was before this is left out.]", keep);
+                }
             }
         }
-        all.user(question);
+        all.user(&question);
         all.body(model)
+    }
+
+    /// Leave out results and thoughts, the last ones first, until it has at most so many tokens.
+    fn shorten_end(&mut self, most: u64) {
+        let (before, mut freed) = (self.size(), 0);
+        let mut messages = self.messages.clone();
+        for message in messages.iter_mut().rev() {
+            // One less, since each division can lose one.
+            if before.saturating_sub(self.share(freed)) < most {
+                break;
+            }
+            if let Some(short) = cleared(message).or_else(|| without_thoughts(message)) {
+                freed += size(message).saturating_sub(size(&short));
+                *message = short;
+            }
+        }
+        self.now(messages);
     }
 
     fn copy(&self) -> Self {
@@ -577,10 +628,9 @@ impl Context {
                 false => only_text(message),
             };
             if !model.thoughts
-                && message["role"] == "assistant"
-                && let Some(fields) = message.as_object_mut()
+                && let Some(short) = without_thoughts(&message)
             {
-                fields.retain(|name, _| !THOUGHTS.contains(&name.as_str()));
+                message = short;
             }
             let extra = message.as_object_mut().and_then(|m| m.remove(EXTRA));
             let extra = extra.filter(|extra| extra["home"] == home.as_str());
@@ -688,7 +738,16 @@ fn only_text(message: &Value) -> Value {
     message
 }
 
-fn tokens(bytes: usize) -> u64 {
+/// The answer without its thoughts, if it has any.
+fn without_thoughts(message: &Value) -> Option<Value> {
+    let mut short = message.clone();
+    let fields = short.as_object_mut()?;
+    let before = fields.len();
+    fields.retain(|name, _| !THOUGHTS.contains(&name.as_str()));
+    (message["role"] == "assistant" && fields.len() < before).then_some(short)
+}
+
+pub fn tokens(bytes: usize) -> u64 {
     (bytes / PER_TOKEN) as u64
 }
 
@@ -1220,6 +1279,76 @@ mod tests {
             assert_eq!(messages.last().unwrap()["role"], "user");
             assert!(tokens(messages.iter().map(size).sum()) <= room.window);
         }
+    }
+
+    /// The server has read the start already, and at some hundred tokens in a second it matters
+    /// whether it can use that.
+    #[test]
+    fn a_summary_starts_with_what_the_server_knows() {
+        let calls = |step: usize, thoughts: usize, bytes: usize| {
+            let id = step.to_string();
+            let mut answer = answer("I read on.", &[&id]);
+            if let Entry::Answer { thoughts: all, .. } = &mut answer {
+                *all = "hm ".repeat(thoughts / 3);
+            }
+            let text = "x".repeat(bytes);
+            let failed = false;
+            [answer, Entry::Result { id, text, failed }]
+        };
+        for window in [100_000, 262_144, 1_000_000] {
+            // The last answer is as usual, or larger than all that may be left.
+            for last in [30, usize::try_from(window).unwrap() / 3] {
+                let room = Room { window };
+                let mut context = Context::new("system".into(), json!([]));
+                context.add(&prompt("go"), true);
+                let mut step = 0;
+                while context.size() + 5000 < room.limit() {
+                    step += 1;
+                    let new = calls(step, 3000, 9000);
+                    new.iter().for_each(|entry| context.add(entry, true));
+                }
+                let new = calls(step + 1, last, 20_000);
+                new.iter().for_each(|entry| context.add(entry, true));
+                assert!(context.is_full(room), "{window}");
+                assert_eq!(context.clear_some(room), None, "that is too much again");
+
+                let question = "What was it?";
+                let body = context.ask_for_summary(&model(), question, Some(room));
+                let asked = body["messages"].as_array().unwrap();
+                let size = asked.iter().map(size).sum();
+                assert!(tokens(size) <= room.most(), "{window} {last}");
+                let (question_there, asked) = asked.split_last().unwrap();
+                assert!(text_in(&question_there["content"]).starts_with(question));
+                let known: Value = serde_json::from_slice(&context.request(&model())).unwrap();
+                let known = known["messages"].as_array().unwrap();
+                let same = asked.iter().zip(known).take_while(|(a, b)| a == b).count();
+                // Nothing is missing, and only the last ones are shorter.
+                assert_eq!(asked.len(), known.len());
+                assert!(same + 12 >= known.len(), "{window} {last}: {same}");
+            }
+        }
+    }
+
+    /// Old results go without a summary only where the server has little to read again.
+    #[test]
+    fn when_old_results_go() {
+        let mut context = Context::new("system".into(), json!([]));
+        context.add(&prompt("go"), true);
+        let mut add = |bytes: usize, steps: std::ops::Range<usize>| {
+            for step in steps {
+                let id = step.to_string();
+                context.add(&answer("", &[&id]), true);
+                let text = "x".repeat(bytes);
+                let failed = false;
+                context.add(&Entry::Result { id, text, failed }, true);
+            }
+            context.copy()
+        };
+        let small = add(9000, 0..17);
+        assert!(small.clear_some(Room { window: 64_000 }).is_some());
+        // The same results, but far more after them.
+        let large = add(9000, 17..40);
+        assert_eq!(large.clear_some(Room { window: 132_000 }), None);
     }
 
     /// The server knows better how many tokens a text has, also after room was made.

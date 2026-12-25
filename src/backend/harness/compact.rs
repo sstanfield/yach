@@ -3,14 +3,15 @@
 //! it. Only the model forgets.
 
 use super::client::Failure;
-use super::context::{self, Room};
+use super::context::{self, Context, Room};
 use super::model::Model;
+use super::model::chat::Reply;
 use super::session::Entry;
-use super::tools::{Cancel, plan};
+use super::tools::{Cancel, Jobs, plan};
 use super::turn::{NO_SHELL, Turns};
 use crate::model::{AgentEvent, Tokens, ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus};
 
-const QUESTION: &str = include_str!("summary.md");
+pub const QUESTION: &str = include_str!("summary.md");
 
 /// How often to ask for a summary, before it has to go without.
 const TRIES: u32 = 4;
@@ -57,6 +58,79 @@ pub fn room(model: &Model) -> Room {
             .chain(model.refused)
             .min()
             .unwrap_or(u64::MAX),
+    }
+}
+
+/// A server has refused so many tokens. Results are as large as what fits from now on.
+pub fn learn(refused: &mut Option<(String, u64)>, model: &Model, size: u64) {
+    let known = refused.as_ref().filter(|(name, _)| *name == model.name);
+    let mut size = size.min(known.map_or(u64::MAX, |(_, size)| *size));
+    if model.context.is_none() {
+        // Nobody knows by how much it was too long.
+        size = size / 4 * 3;
+    }
+    *refused = Some((model.name.clone(), size));
+}
+
+/// Ask for a summary. `None` if there never is one.
+pub fn summary(
+    context: &Context,
+    model: &Model,
+    question: &str,
+    room: Room,
+    mut ask: impl FnMut(&[u8]) -> Result<Reply, Failure>,
+) -> Result<Option<String>, Failure> {
+    let mut fits = (room.window < u64::MAX).then_some(room);
+    for number in 0..TRIES {
+        let mut body = context.ask_for_summary(model, question, fits);
+        if number > 0 {
+            // Not at first: with it some servers have to read everything again.
+            body["tool_choice"] = "none".into();
+        }
+        let body = body.to_string();
+        match ask(body.as_bytes()) {
+            Ok(reply) => {
+                let mut text = reply.text.trim().to_string();
+                let most = MAX_SUMMARY.min(room.result() / 2);
+                text.truncate(text.floor_char_boundary(most));
+                if !text.is_empty() {
+                    return Ok(Some(text));
+                }
+            }
+            Err(Failure::TooLong(_)) => {
+                let window = fits.map_or(u64::MAX, |room| room.window);
+                let window = window.min(context.size()).min(context::tokens(body.len())) / 4 * 3;
+                fits = Some(Room { window });
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(None)
+}
+
+/// What takes the place of the older part: the summary, and what the model must know besides its
+/// own words, since it does not always copy well.
+pub fn instead(summary: &str, context: &Context, keep: usize, room: Room, jobs: &Jobs) -> String {
+    let start = format!("{START}\n\n{summary}");
+    let mut text = with_prompts(&start, context, keep, room);
+    add_jobs(&mut text, jobs);
+    text
+}
+
+fn with_prompts(start: &str, context: &Context, keep: usize, room: Room) -> String {
+    let prompts = context.old_prompts(keep, room);
+    match prompts.is_empty() {
+        true => start.into(),
+        false => format!(
+            "{start}\n\nWhat the user asked before, word for word, the last one at the end:\n{prompts}"
+        ),
+    }
+}
+
+fn add_jobs(text: &mut String, jobs: &Jobs) {
+    let jobs = jobs.list_running();
+    if !jobs.is_empty() {
+        text.push_str(&format!("\n\n[yach: these run in the background:]\n{jobs}"));
     }
 }
 
@@ -167,33 +241,21 @@ impl Turns {
         {
             question.push_str(&format!("\nThe user says what matters most: {focus}"));
         }
-        let mut fits = (room.window < u64::MAX).then_some(room);
-        for number in 0..TRIES {
-            let mut body = self.context.ask_for_summary(model, &question, fits);
-            if number > 0 {
-                // Not at first: with it some servers have to read everything again.
-                body["tool_choice"] = "none".into();
+        let text = summary(&self.context, model, &question, room, |body| {
+            let reply = self.client.ask(model, body, cancel);
+            if let Err(Failure::TooLong(_)) = reply {
+                let size = context::tokens(body.len());
+                learn(&mut self.refused, model, size);
             }
-            match self.ask(model, body.to_string().as_bytes(), cancel) {
-                Ok(reply) => {
-                    if let Some(count) = reply.count {
-                        tokens.total += count.read + count.written;
-                        tokens.written += count.written;
-                    }
-                    let mut text = reply.text.trim().to_string();
-                    let most = MAX_SUMMARY.min(room.result() / 2);
-                    text.truncate(text.floor_char_boundary(most));
-                    if !text.is_empty() {
-                        return Ok(text);
-                    }
-                }
-                Err(Failure::TooLong(_)) => {
-                    let window = fits.map_or(u64::MAX, |room| room.window);
-                    let window = window.min(self.context.size()) / 4 * 3;
-                    fits = Some(Room { window });
-                }
-                Err(other) => return Err(other),
+            let reply = reply?;
+            if let Some(count) = reply.count {
+                tokens.total += count.read + count.written;
+                tokens.written += count.written;
             }
+            Ok(reply)
+        })?;
+        if let Some(text) = text {
+            return Ok(text);
         }
         self.send(AgentEvent::Warning(
             "the model gave no summary, so it has forgotten the older conversation".into(),
@@ -203,13 +265,7 @@ impl Turns {
 
     /// What the model must know besides its own words, since it does not always copy well.
     fn frame(&self, start: &str, keep: usize, room: Room) -> String {
-        let mut text = start.to_string();
-        let prompts = self.context.old_prompts(keep, room);
-        if !prompts.is_empty() {
-            text.push_str(&format!(
-                "\n\nWhat the user asked before, word for word, the last one at the end:\n{prompts}"
-            ));
-        }
+        let mut text = with_prompts(start, &self.context, keep, room);
         if let Some(plan) = &self.handed {
             let end = plan.floor_char_boundary(MAX_SUMMARY.min(room.result() / 2));
             let more = if end < plan.len() {
@@ -244,10 +300,7 @@ impl Turns {
                 "\n\n[yach: your plan, as you wrote it last:]\n{plan}"
             ));
         }
-        let jobs = self.place.jobs.list_running();
-        if !jobs.is_empty() {
-            text.push_str(&format!("\n\n[yach: these run in the background:]\n{jobs}"));
-        }
+        add_jobs(&mut text, &self.place.jobs);
         let tasks = self.helpers.tasks();
         if !tasks.is_empty() {
             text.push_str(&format!(

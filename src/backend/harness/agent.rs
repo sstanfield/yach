@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::Session;
 use super::client::{Client, Failure};
-use super::compact::room;
+use super::compact::{self, room};
 use super::context::Context;
 use super::model::Model;
 use super::model::chat::Reply;
@@ -584,6 +584,53 @@ impl Helper {
         reply
     }
 
+    /// Its context is full. As in a session: first without old results, then with a summary.
+    fn make_room(
+        &mut self,
+        context: &mut Context,
+        model: &Model,
+        slot: &Slot,
+    ) -> Result<(), ToolError> {
+        let room = room(model);
+        let entry = match (context.clear_some(room), context.keep(room, true)) {
+            (Some(keep), _) => Entry::Cleared { keep },
+            (None, None) => Entry::Cleared {
+                keep: context.clear_read(),
+            },
+            (None, Some(keep)) => {
+                let text =
+                    compact::summary(context, model, compact::QUESTION.trim_end(), room, |body| {
+                        let reply = self.ask(model, slot, body)?;
+                        if let Some(count) = reply.count {
+                            self.tokens.total += count.read + count.written;
+                            self.tokens.written += count.written;
+                        }
+                        Ok(reply)
+                    });
+                match text {
+                    Err(Failure::Cancelled) => return Err(ToolError(STOPPED.into())),
+                    Ok(Some(text)) => Entry::Summary {
+                        text: compact::instead(&text, context, keep, room, &self.place.jobs),
+                        keep,
+                    },
+                    // It can still go on with its own words.
+                    Ok(None) | Err(_) => Entry::Cleared {
+                        keep: context.clear_read(),
+                    },
+                }
+            }
+        };
+        let text = match entry {
+            Entry::Summary { .. } => "it goes on with a summary of what it did, to make room",
+            _ => "it has forgotten old results, to make room",
+        };
+        context.add(&entry, true);
+        // To replace a file it has to be read again.
+        self.place.seen.forget();
+        self.client.apart_event(AgentEvent::Warning(text.into()));
+        Ok(())
+    }
+
     fn search(&mut self, id: &ToolId, task: &str) -> Result<String, ToolError> {
         // Before it waits for a model: it starts from the files as they are now.
         let system = match self.project.take() {
@@ -613,13 +660,7 @@ impl Helper {
             }
             let room = room(&model);
             if context.is_full(room) {
-                let keep = context.clear_some(room);
-                let keep = keep.unwrap_or_else(|| context.clear_read());
-                context.add(&Entry::Cleared { keep }, true);
-                // To replace a file it has to be read again.
-                self.place.seen.forget();
-                let text = "it has forgotten old results, to make room";
-                self.client.apart_event(AgentEvent::Warning(text.into()));
+                self.make_room(&mut context, &model, &slot)?;
                 if !context.fits(room) {
                     return Err(no_answer("its context is full. Give it a smaller task"));
                 }
@@ -634,6 +675,17 @@ impl Helper {
                     // The place is for others while this one waits.
                     drop(slot);
                     (model, slot) = self.next_model(id, task)?;
+                    continue;
+                }
+                Err(Failure::TooLong(_))
+                    if model.refused.is_none_or(|was| context.size() < was) =>
+                {
+                    // The window is smaller than we were told, or nobody told us.
+                    let size = context.size();
+                    model.refused = Some(match model.context {
+                        Some(_) => size,
+                        None => size / 4 * 3,
+                    });
                     continue;
                 }
                 reply => reply.map_err(why)?,

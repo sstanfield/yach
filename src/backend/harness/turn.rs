@@ -1323,13 +1323,7 @@ impl Turns {
         }
         match self.ask(model, &self.context.request(model), cancel) {
             Err(Failure::TooLong(why)) => {
-                // Its results are as large as what fits from now on.
-                let mut size = self.context.size().min(model.refused.unwrap_or(u64::MAX));
-                if model.context.is_none() {
-                    // Nobody knows by how much it was too long.
-                    size = size / 4 * 3;
-                }
-                self.refused = Some((model.name.clone(), size));
+                compact::learn(&mut self.refused, model, self.context.size());
                 // Once: if that does not help nothing will.
                 if !self.compact(model, Reason::Refused, cancel, tokens)? {
                     return Err(Failure::TooLong(why));
