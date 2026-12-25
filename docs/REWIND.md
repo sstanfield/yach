@@ -1,6 +1,6 @@
 # Going back in the conversation
 
-Status, 2026-12-25: **a plan, nothing of it is built.** The questions at the end are open.
+Status, 2026-12-25: **a plan, nothing of it is built.** The decisions are at the end.
 
 All that is said stays in the context until yach makes room. Much of it is of no use later: a small job
 on the side, a wrong way, the search for a bug that is fixed now. With the small context of a local model
@@ -39,11 +39,32 @@ of the user there and its questions back, and two would work in the same files. 
 
 | Command | What it does |
 |---|---|
-| `/mark [NAME]` | Remember this place. Without a name it is the mark of a side quest, and the next one replaces it. |
-| `/forget [NAME]` | Go back to that mark, and leave a note. Without a name: to the mark of the side quest, or if there is none, to before the last prompt. |
+| `/mark [NAME] [NUMBER]` | Remember this place, or the one with this number if it was forgotten. Without a name it is the mark of a side quest, and the next one replaces it. |
+| `/forget [NAME or NUMBER]` | Go back to there, and leave a note. With nothing after it: to the mark of the side quest, or if there is none, the same as `/forget -1`. |
 | `/once PROMPT` | Do this, and forget it when it is done. |
-| `/rewind [NAME]` | Choose where to go back to: the start, a mark or one of your prompts. A prompt that is chosen comes back into the editor, to change it. |
+| `/rewind [NAME or NUMBER]` | The same without the words of the note. With nothing after it: choose from a list of the marks and your prompts. One that is chosen there comes back into the editor, to change it. |
 | `/back` | Undo the last of these: go to where the conversation was before it. Again: forward once more. |
+
+**A number names a prompt, and the place is always the one before it:**
+
+| Number | Place |
+|---|---|
+| `-1` | before the last prompt, so one goes |
+| `-3` | before the third last, so three go |
+| `1` | before the first: only the instructions and `AGENTS.md`, as in a new session |
+| `4` | before the fourth: the first three stay |
+
+- So nobody has to think of a mark first. `/forget -3` ends a side quest that was none at the start, and
+  `/mark base -2` sets the mark that was forgotten.
+- Only prompts that are in the context count, not those that were taken out. One that the agent got while it
+  worked belongs to the prompt before it, since there is no place between them. `!command` and the commands of yach do not count.
+  The output of a `!command` goes with the prompt after it.
+- Prompts before a summary count too: one can go back over it.
+- The list of `/rewind` shows both numbers beside each prompt, so that nobody has to count.
+- **What it did is said each time:** "taken out: 3 prompts from »why does the parser test …«, 18k tokens. /back undoes it."
+  So a `3` instead of a `-3` is seen at once, and does no harm.
+- A number that is not there, or `0`, changes nothing and says how many there are. A mark cannot have a number as its name.
+- `/forget` needs a place in the conversation as it is now. For a mark in a part that was taken out there is `/rewind`.
 
 A side quest:
 
@@ -64,12 +85,12 @@ add the operator "**"            (work, more prompts)
 /back                            (or on with the first one)
 ```
 
-- A mark with a name stays after `/forget` and `/rewind`, so it can be used again and again. Marks belong to
+- A mark with a name can also be set again somewhere else, and stays after `/forget` and `/rewind`, so it can be used again and again. Marks belong to
   the session and are there after it was opened again.
 - While the agent works these commands wait as a prompt does.
 - **If `/once` fails or is stopped it is not forgotten.** The user may want to go on with it, or `/forget` it.
 - In the editor over ACP (`yach --acp`) they are commands of the agent, as `/compact` is. `/rewind` without a name
-  lists the places there with numbers. An agent that yach only drives does not have them.
+  lists the places there. An agent that yach only drives does not have them.
 
 ## The note
 
@@ -85,7 +106,7 @@ Its last answer: The test compared paths with ... It passes now.]
 ```
 
 - The answer is cut to about 1 KiB. It mostly is a good summary already, and it costs nothing.
-- **`/forget NAME: WHAT MATTERS`** asks the model for the note, before the part goes. That is one short answer: the
+- **`/forget NAME: WHAT MATTERS`**, also with a number or only the colon, asks the model for the note, before the part goes. That is one short answer: the
   server knows all of what it is about. The list of files stays the one of yach. If it fails, nothing goes.
 - After `/rewind` and `/back` there is no answer and no prompt in it, only files and commands. If nothing has
   changed, there is no note.
@@ -118,17 +139,17 @@ Measured on 2026-12-25 with oMLX and Qwen4, one run with small sizes:
 |---|---|---|---|
 | The side quest, 3,000 tokens | 11,939 | 8,948 | 9.7 s |
 | After `/forget`, with a note | 8,984 | 8,948 | 2.7 s |
-| Rewind to the start, and 2,000 new tokens | 4,970 | 0 | 18.8 s |
+| `/rewind 1`, and 2,000 new tokens | 4,970 | 0 | 18.8 s |
 | `/back` to where it was | 9,003 | 8,980 | 1.2 s |
 
 - The start stays the same, so going back is nearly free. A summary changes the start and all after it is read again.
 - **This server only finds places where a request has ended.** The start alone is none, so a rewind to there
-  reads the instructions again. A mark after the first prompt is found.
+  (`1`) reads the instructions again, some seconds for a few thousand tokens. The places after it are found.
 - Other servers can be worse at `/back`: one that keeps only the last conversation reads all of it again. Not measured.
 
 ## Steps
 
-1. **`/mark`, `/forget` and `/back`** with the note of yach, the two entries, the folded part, opening again.
+1. **`/mark`, `/forget` and `/back`**, with names and numbers, the note of yach, the two entries, the folded part, opening again.
 2. **`/once`**, and the mark in the status line.
 3. **`/rewind`** with the list.
 4. **The note by the model**, `/forget NAME: WHAT MATTERS`.
@@ -140,13 +161,15 @@ Each is of use alone. Checks for all of them:
 - Going back over a summary, over results that were left out, and over images.
 - With a helper or a command still running in the background: its news comes later, and the model can understand it.
 - A file changed in the part that is gone is not replaced without a new look at it.
+- Numbers after a part was taken out, after `/back`, over a summary, and with prompts sent while the agent worked.
 - `/back` after `/forget`, twice, and after more prompts.
 - A crash between the part and the `back` entry leaves the session as it was before.
 - After a change to a model with a smaller window the place may not fit: room is made as usual.
 
-## Questions
+## Decided on 2026-12-25
 
-1. **Names.** `/mark`, `/forget`, `/once`, `/rewind`, `/back`?
-2. **The note by default:** the one of yach, free and at once, or always one by the model? The plan has the first.
-3. **`/forget` while no mark is set** takes out the last prompt at once. Enough, since `/back` undoes it, or should it ask?
-4. **Files.** Is it right that they never go back?
+1. The names are as above.
+2. yach writes the note. The model does it only when asked, with `/forget NAME: WHAT MATTERS`.
+3. `/forget` does not ask first, since `/back` undoes it.
+4. Files never go back: this is about the context.
+5. Places have numbers too, from the end and from the start.
