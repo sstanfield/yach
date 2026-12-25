@@ -108,6 +108,8 @@ What is still hard about it:
   again for each writer. A line `setup: [command]` in the configuration could prepare a copy. Not built: first see what is
   missed.
 - **One local server** does not get faster with more writers. It pays with several servers, or in the cloud.
+- **If git does not want to work in the repository** (it belongs to somebody else, its configuration is broken), no copy is
+  made, and the helper does not start. A copy without git would bring in what git ignores too.
 - **Only the case of a name**: on a disk that does not care about it (macOS), a file that is renamed from `a` to `A` keeps its
   old name.
 - **The way back is by file**: who renames a file that somebody else changes meanwhile gets a conflict.

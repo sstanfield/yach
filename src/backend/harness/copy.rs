@@ -146,6 +146,8 @@ pub struct Copy {
     known: OnceCell<BTreeMap<PathBuf, bool>>,
     /// Those of them that are on the disk as they were.
     fetched: RefCell<BTreeSet<PathBuf>>,
+    /// What the user does not want to have on the disk.
+    hidden: OnceCell<BTreeSet<PathBuf>>,
     /// What the copy has got from the project since it was made.
     newer: BTreeMap<PathBuf, Option<Entry>>,
     /// Held as long as somebody works with it.
@@ -153,8 +155,7 @@ pub struct Copy {
     is_kept: bool,
 }
 
-/// Also what the user does not want to have on the disk (`git sparse-checkout`): git refuses to
-/// add a file there.
+/// Also what the user does not want to have on the disk (`git sparse-checkout`).
 const WHOLE: [&str; 2] = ["-c", "core.sparseCheckout=false"];
 
 struct Ran {
@@ -307,11 +308,13 @@ fn add_all(root: &Path, at: Where) -> Result<Vec<PathBuf>, String> {
             empty.push(path);
         }
     }
-    let mut args: Vec<String> = [&WHOLE[..], &["add", "--all"]]
-        .concat()
-        .iter()
-        .map(|arg| arg.to_string())
-        .collect();
+    let mut args = vec!["add".to_string(), "--all".into()];
+    let sparse = run_git(root, at, &["config", "--bool", "core.sparseCheckout"]);
+    if sparse.is_ok_and(|ran| line(ran.out) == "true") {
+        // Also what the user does not want to have on the disk, if it is there. Without this git
+        // refuses new files there, and says nothing about changed ones.
+        args.push("--sparse".into());
+    }
     if !empty.is_empty() {
         args.extend(["--".into(), ".".into()]);
         for path in &empty {
@@ -321,6 +324,26 @@ fn add_all(root: &Path, at: Where) -> Result<Vec<PathBuf>, String> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     git(root, at, &args)?;
     Ok(empty)
+}
+
+/// Whether git sees a repository here. A `.git` can be none, and git would take one that is above
+/// it. If git does not want to work here, that is no reason to do it without: what it ignores
+/// would come into the project.
+fn is_root(root: &Path) -> Result<bool, String> {
+    let ran = run_git(root, Where::default(), &["rev-parse", "--show-toplevel"]);
+    let ran = ran.map_err(|err| format!("cannot run git: {err}"))?;
+    if ran.code == 0 {
+        let found = Path::new(&line(ran.out)).canonicalize().ok();
+        return Ok(found.is_some() && found == root.canonicalize().ok());
+    }
+    if ran.err.contains("not a git repository (or any") {
+        return Ok(false);
+    }
+    Err(format!(
+        "git does not work in {}: {}",
+        root.display(),
+        ran.err
+    ))
 }
 
 /// A commit of all files as they are, that no branch has.
@@ -569,6 +592,7 @@ impl Copy {
             base: Base::Plain,
             known: OnceCell::new(),
             fetched: RefCell::default(),
+            hidden: OnceCell::new(),
             newer: BTreeMap::new(),
             _lock: lock,
             is_kept: false,
@@ -594,14 +618,10 @@ impl Copy {
             let args = ["check-ignore", "-q", "."];
             root != cwd && run_git(cwd, Where::default(), &args).is_ok_and(|ran| ran.code == 0)
         };
-        // A `.git` that is none, in another repository: git would take the outer one.
-        let is_root = |root: &PathBuf| {
-            let found = run_git(root, Where::default(), &["rev-parse", "--show-toplevel"]);
-            let found = found.ok().filter(|ran| ran.code == 0);
-            let found = found.and_then(|ran| Path::new(&line(ran.out)).canonicalize().ok());
-            found.is_some() && found == root.canonicalize().ok()
+        let root = match root {
+            Some(root) if is_root(&root)? => Some(root),
+            _ => None,
         };
-        let root = root.filter(is_root);
         let Some(root) = root.filter(|root| !is_ignored(root)) else {
             return copy_all(cwd, [&self.to, &self.dir.join("base")]);
         };
@@ -700,6 +720,21 @@ impl Copy {
         Ok(self
             .known
             .get_or_init(|| all.split(|b| *b == 0).filter_map(one).collect()))
+    }
+
+    /// Whether git keeps a file of the project from the disk (`git sparse-checkout`).
+    fn is_hidden(&self, path: &Path) -> Result<bool, String> {
+        if matches!(self.base, Base::Plain) {
+            return Ok(false);
+        }
+        if self.hidden.get().is_none() {
+            let all = git(&self.from, Where::default(), &["ls-files", "-z", "-t"])?;
+            let all = all.split(|b| *b == 0);
+            let all = all.filter_map(|line| line.strip_prefix(b"S "));
+            let all = all.map(|name| PathBuf::from(OsStr::from_bytes(name)));
+            let _ = self.hidden.set(all.collect());
+        }
+        Ok(self.hidden.get().is_some_and(|all| all.contains(path)))
     }
 
     /// Write files as they were at the start, all at once: a git for each took minutes for
@@ -903,6 +938,15 @@ impl Copy {
             let theirs = entry(&self.from.join(&path)).map_err(|err| err.to_string())?;
             as_in(&theirs, [&mut base, &mut mine]);
             if theirs == mine {
+                continue;
+            }
+            if theirs.is_none() && base.is_some() && self.is_hidden(&path)? {
+                // Not on the disk is not deleted.
+                merge.changes.push(Change {
+                    path,
+                    before: None,
+                    after: mine,
+                });
                 continue;
             }
             if let Some(Entry::File { bytes, .. }) = &mine
@@ -1360,6 +1404,7 @@ pub fn clean_up(copies: &Path, outputs: Option<&Path>) -> Vec<String> {
             },
             known: OnceCell::new(),
             fetched: RefCell::default(),
+            hidden: OnceCell::new(),
             newer: BTreeMap::new(),
             _lock: lock,
             is_kept: false,
@@ -2076,6 +2121,72 @@ mod tests {
         assert_eq!(read(dir.join("out/user")), "mine\n");
         drop(copy);
         is_clean(&p);
+    }
+
+    /// The helper writes a file that the project has and the user's disk has not.
+    #[test]
+    fn a_file_that_is_not_on_the_disk() {
+        let p = project(true);
+        let dir = &p.place.cwd;
+        sh(
+            dir,
+            "mkdir out && echo x > out/f && echo x > out/g && git add out && git commit -qm x && \
+             git sparse-checkout set sub",
+        );
+        let mut copy = make(&p);
+        assert!(!copy.cwd().join("out").exists());
+        sh(
+            &copy.cwd(),
+            "mkdir out && echo mine > out/f && echo mine > a",
+        );
+        // The same after the copy has got the news of the project.
+        for _ in 0..2 {
+            let merge = copy.merge(&p.place).unwrap();
+            let paths: Vec<_> = merge.changes.iter().map(|one| one.path.clone()).collect();
+            assert_eq!(paths, [Path::new("a"), Path::new("out/f")], "{merge:?}");
+            assert!(!merge.has_conflicts() && merge.left_out.is_empty());
+            copy.renew(&merge).unwrap();
+        }
+        copy.apply(&copy.merge(&p.place).unwrap()).unwrap();
+        assert_eq!(read(dir.join("out/f")), "mine\n");
+        assert!(!dir.join("out/g").exists());
+    }
+
+    /// git can have a reason not to work in a repository, here a broken configuration. Then what
+    /// it ignores must not come in as if there was no git.
+    #[test]
+    fn a_git_that_does_not_want_to() {
+        let p = project(true);
+        fs::write(p.place.cwd.join(".git/config"), "[core\n").unwrap();
+        let why = Copy::make(&p.base.join("copies"), &p.place.cwd).unwrap_err();
+        assert!(
+            why.contains("git does not work") && why.contains("config"),
+            "{why}"
+        );
+        assert_eq!(fs::read_dir(p.base.join("copies")).unwrap().count(), 0);
+    }
+
+    /// A name can be anything but a zero.
+    #[test]
+    fn strange_names() {
+        let p = project(true);
+        let dir = &p.place.cwd;
+        let all =
+            "for f in '-a' '-d/x' ':(x)/y' ':!z' 'n\nl' '*' 'q\"' ' s ' 'a[b]' '\\b'; do echo";
+        sh(
+            dir,
+            &format!(
+                "mkdir -- -d ':(x)' && {all} 1 > \"./$f\"; done; git add . && git commit -qm x"
+            ),
+        );
+        let copy = make(&p);
+        sh(&copy.cwd(), &format!("{all} 2 > \"./$f\"; done"));
+        let merge = copy.merge(&p.place).unwrap();
+        assert_eq!(merge.changes.len(), 10, "{merge:?}");
+        let old = |one: &Change| matches!(&one.before, Some(Entry::File { bytes, .. }) if bytes == b"1\n");
+        assert!(merge.changes.iter().all(old));
+        copy.apply(&merge).unwrap();
+        assert_eq!(read(dir.join("n\nl")), "2\n");
     }
 
     /// Where case does not matter this is one file with two names.

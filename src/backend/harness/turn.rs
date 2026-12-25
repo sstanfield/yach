@@ -1273,12 +1273,16 @@ impl Turns {
     fn model(&self, cancel: &Cancel) -> Result<Model, Failure> {
         let chosen = self.session.settings();
         let mut model = self.ready(chosen.model, cancel)?;
-        let refused = self
-            .refused
-            .as_ref()
-            .filter(|(name, _)| *name == model.name);
-        model.refused = refused.map(|(_, size)| *size);
+        model.refused = self.refused_by(&model);
         Ok(model.with_effort(chosen.effort.as_deref()))
+    }
+
+    /// The size that this model has refused.
+    pub fn refused_by(&self, model: &Model) -> Option<u64> {
+        let refused = self.refused.as_ref();
+        refused
+            .filter(|(name, _)| *name == model.name)
+            .map(|(_, size)| *size)
     }
 
     /// A model that can be asked: its server may have to say first what it has.

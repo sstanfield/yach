@@ -266,7 +266,9 @@ impl Client {
                     text.extend(part.into_iter().take(room));
                 }
                 (Piece::Data(part), None) => {
-                    let deltas = parser.feed(&part).map_err(|fault| failure(model, fault))?;
+                    let deltas = parser
+                        .feed(&part)
+                        .map_err(|fault| self.failed(model, fault))?;
                     // Not every page with the status 200 is from a model.
                     self.has_worked |= !deltas.is_empty();
                     self.show(deltas);
@@ -282,8 +284,16 @@ impl Client {
         }
     }
 
+    /// The error came within an answer, and can have a status there.
+    fn failed(&mut self, model: &Model, fault: Fault) -> Failure {
+        if let Fault::Server(_, status) = &fault {
+            self.status = *status;
+        }
+        failure(model, fault)
+    }
+
     fn complete(&mut self, model: &Model, parser: Parser) -> Result<Reply, Failure> {
-        let (reply, deltas) = parser.finish().map_err(|fault| failure(model, fault))?;
+        let (reply, deltas) = parser.finish().map_err(|fault| self.failed(model, fault))?;
         self.show(deltas);
         Ok(reply)
     }

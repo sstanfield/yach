@@ -241,7 +241,8 @@ fn main() {
                 json!({"sessions": all.iter().map(one).collect::<Vec<_>>()})
             }
             "session/delete" => {
-                thread::sleep(Duration::from_secs(2));
+                // The test does several things in this time.
+                thread::sleep(Duration::from_secs(4));
                 json!({})
             }
             "session/list" => json!({"sessions": [

@@ -6132,5 +6132,78 @@ fn many_long_answers_of_helpers() {
     assert_eq!(main.matches("REPORT").count(), 6);
 }
 
+/// The size of the window is only known from a refusal, and then helpers answer together.
+#[test]
+fn answers_for_a_learned_window() {
+    let started = std::sync::atomic::AtomicBool::new(false);
+    let project = Project::new();
+    let long: &'static str =
+        Box::leak(format!("REPORT {}", "some words ".repeat(1200)).into_boxed_str());
+    let server = ModelServer::start(move |request| {
+        let text = request.to_string();
+        if text.len() / 3 > 20_000 {
+            return vec![Say::Status(400, "Prompt is too long: 9 tokens > 8")];
+        }
+        if is_helper(&text) {
+            return vec![Say::Text(long)];
+        }
+        if is_for_summary(request) {
+            return vec![Say::Text("SUMMARY")];
+        }
+        if !text.contains("START HELPERS") {
+            return vec![Say::Text("noted")];
+        }
+        match text.contains("\"tool\"") || started.swap(true, Ordering::SeqCst) {
+            true => vec![Say::Text("end")],
+            false => ["a b c", "d e f", "g h i", "j k l", "m n o", "p q r"]
+                .map(in_background)
+                .into(),
+        }
+    });
+    let mut settings = server.settings();
+    settings.models[0].context = None;
+    settings.models[0].parallel = 8;
+    let mut agent = project.agent(settings);
+    agent.prompt(&"word ".repeat(7000)).unwrap();
+    agent.wait_for(is_idle);
+    agent
+        .prompt(&format!("START HELPERS {}", "word ".repeat(5000)))
+        .unwrap();
+    agent.wait_for(is_idle);
+    let bodies = server.bodies();
+    let main = bodies.iter().rfind(|body| !is_helper(body)).unwrap();
+    assert_eq!(main.matches("REPORT").count(), 6);
+}
+
+/// The server says within its answer that it cannot take the image, with the code 500.
+#[test]
+fn an_image_refused_in_the_stream() {
+    let project = Project::new();
+    fs::write(
+        project.cwd().join("a.png"),
+        b"\x89PNG\r\n\x1a\nnot really\0",
+    )
+    .unwrap();
+    let server = ModelServer::start(move |request| {
+        let text = request.to_string();
+        if text.contains("image_url") {
+            return vec![Say::Raw(
+                b"data: {\"error\": {\"code\": 500, \"message\": \"failed to process image\"}}\n\n"
+                    .to_vec(),
+            )];
+        }
+        match text.contains("\"tool\"") {
+            true => vec![Say::Text("end")],
+            _ => vec![read("a.png")],
+        }
+    });
+    let mut settings = server.settings();
+    settings.models[0].images = true;
+    settings.patience = Duration::from_millis(300);
+    let mut agent = project.agent(settings);
+    let (_, reason) = work(&mut agent, "yes");
+    assert_eq!(reason, StopReason::Done);
+}
+
 #[path = "harness/writers.rs"]
 mod writers;

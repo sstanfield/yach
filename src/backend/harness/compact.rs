@@ -99,7 +99,8 @@ pub fn summary(
                 text.truncate(text.floor_char_boundary(most));
                 if !reply.calls.is_empty() {
                     // It goes on with the work: "Let me look at the file."
-                    beside = beside.max(Some(text).filter(|text| text.len() > LEAST_BESIDE));
+                    let least = beside.as_ref().map_or(LEAST_BESIDE, String::len);
+                    beside = Some(text).filter(|text| text.len() > least).or(beside);
                 } else if !text.is_empty() {
                     return Ok(Some(text));
                 }

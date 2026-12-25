@@ -418,7 +418,11 @@ impl Turns {
             answers.push((one, answer));
         }
         let model = self.common.models.get(self.session.settings().model);
-        let room = model.map(|model| room(&model));
+        let room = model.map(|model| {
+            let mut model = Model::clone(&model);
+            model.refused = self.refused_by(&model);
+            room(&model)
+        });
         let all = room.map_or(usize::MAX, |room| room.result().saturating_mul(2));
         let each = all.saturating_sub(used + self.waiting()) / answers.len().max(1);
         let most = room.map_or(each, |room| each.clamp(room.least(), room.result()));
