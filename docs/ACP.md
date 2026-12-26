@@ -40,7 +40,9 @@ What works:
   and Zed shows them. What needs a question depends on the mode.
 - Mode, model, effort and sandbox are in the menus of the thread. They start as the configuration
   says.
-- The commands `/compact`, `/mark`, `/forget`, `/once`, `/back`, `/project`, `/shell`, `/jobs`, `/mcp`, `/skills` and `/skill`.
+- The commands `/compact`, `/mark`, `/forget`, `/once`, `/rewind`, `/back`, `/project`, `/shell`, `/jobs`, `/mcp`,
+  `/skills` and `/skill`. `/rewind` alone answers with the places as text, to type one of them. What it takes out of
+  the context stays in the thread of the editor.
 - `@` to name files, directories, symbols, selections and other context. A file of more than 32 KiB is only
   named, and the model reads what it needs of it.
 - Old sessions: those of the terminal are in the list of Zed too, and the other way around

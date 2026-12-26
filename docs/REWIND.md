@@ -1,7 +1,6 @@
 # Going back in the conversation
 
-Status, 2026-12-25: **steps 1 and 2 are built:** `/mark`, `/forget`, `/back` and `/once`. `/rewind` and
-the note by the model are still a plan. The decisions are at the end.
+Status, 2026-12-25: **all of it is built.** Tried with scripted servers and shortly with Qwen4, not in Zed.
 
 All that is said stays in the context until yach makes room. Much of it is of no use later: a small job
 on the side, a wrong way, the search for a bug that is fixed now. With the small context of a local model
@@ -41,7 +40,7 @@ of the user there and its questions back, and two would work in the same files. 
 | Command | What it does |
 |---|---|
 | `/mark [NAME] [NUMBER]` | Remember this place, or the one with this number if it was forgotten. Without a name it is the mark of a side quest, and the next one replaces it. |
-| `/forget [NAME or NUMBER]` | Go back to there, and leave a note. With nothing after it: to the mark of the side quest, or if there is none, the same as `/forget -1`. |
+| `/forget [NAME or NUMBER] [: WHAT MATTERS]` | Go back to there, and leave a note. With nothing after it: to the mark of the side quest, or if there is none, the same as `/forget -1`. |
 | `/once PROMPT` | Do this, and forget it when it is done. |
 | `/rewind [NAME or NUMBER]` | The same without the words of the note. With nothing after it: choose from a list of the marks and your prompts. One that is chosen there comes back into the editor, to change it. |
 | `/back` | Undo the last of these: go to where the conversation was before it. Again: forward once more. |
@@ -65,8 +64,8 @@ of the user there and its questions back, and two would work in the same files. 
 - **What it did is said each time:** "Took out 3 prompts from »why does the parser test …« on. /back undoes it."
   So a `3` instead of a `-3` is seen at once, and does no harm.
 - A number that is not there, or `0`, changes nothing and says how many there are. A mark cannot have a number as its name.
-- **`/back` goes from one to the other and back.** It undoes the last `/forget`, not one after the other: for places before
-  that there are marks. What was said after the `/forget` is taken out by it, and there again with the next `/back`.
+- **`/back` goes from one to the other and back.** It undoes the last `/forget`, `/once` or `/rewind`, not one after the
+  other: for places before that there are marks. What was said after it is taken out, and there again with the next `/back`.
 - `/forget` needs a place in the conversation as it is now. For a mark in a part that was taken out there is `/rewind`.
 
 A side quest:
@@ -158,8 +157,8 @@ Measured on 2026-12-25 with oMLX and Qwen4, one run with small sizes:
 1. **`/mark`, `/forget` and `/back`**, with names and numbers, the note of yach, the two entries, opening again. **Done**, also
    tried with Qwen4: it knew from the note what was done, and looked at the file again.
 2. **`/once`**, and the mark in the status line. **Done.**
-3. **`/rewind`** with the list.
-4. **The note by the model**, `/forget NAME: WHAT MATTERS`.
+3. **`/rewind`** with the list. **Done.** The backend sends the places as an event, and who has no lists shows them as text.
+4. **The note by the model**, `/forget NAME: WHAT MATTERS`. **Done**, also tried with Qwen4.
 
 Each is of use alone. Checks for all of them:
 

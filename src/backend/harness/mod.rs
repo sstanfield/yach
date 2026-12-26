@@ -773,6 +773,13 @@ impl HarnessBackend {
                         description: "take the last prompt out of the context, or all since a \
                                       mark; files stay as they are"
                             .into(),
+                        hint: Some("[NAME or -2] [: WHAT MATTERS]".into()),
+                    },
+                    AgentCommand {
+                        name: REWIND.into(),
+                        description: "go back in the conversation, to a mark or one of your \
+                                      prompts; files stay as they are"
+                            .into(),
                         hint: Some("[NAME or -2]".into()),
                     },
                     AgentCommand {
@@ -783,7 +790,8 @@ impl HarnessBackend {
                     },
                     AgentCommand {
                         name: BACK.into(),
-                        description: "undo the last /forget, and the other way round".into(),
+                        description: "undo the last /forget or /rewind, and the other way round"
+                            .into(),
                         hint: None,
                     },
                     AgentCommand {
@@ -932,6 +940,7 @@ const COMPACT: &str = "compact";
 const MARK: &str = "mark";
 const FORGET: &str = "forget";
 const ONCE: &str = "once";
+const REWIND: &str = "rewind";
 const BACK: &str = "back";
 const SHELL: &str = "shell";
 const MCP: &str = "mcp";

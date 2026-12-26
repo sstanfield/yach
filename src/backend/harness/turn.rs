@@ -167,6 +167,7 @@ pub enum Own<'a> {
     Mark(&'a str),
     Forget(&'a str),
     Once(&'a str),
+    Rewind(&'a str),
     Back,
     Shell(&'a str),
     Jobs(&'a str),
@@ -188,12 +189,20 @@ pub fn own_command(prompt: &str) -> Option<Own<'_>> {
         super::ONCE => return Some(Own::Once(after)),
         _ => {}
     }
+    // The colon belongs to what follows.
+    if let Some(rest) = prompt.strip_prefix(super::FORGET)
+        && rest.starts_with(':')
+        && !rest.contains('\n')
+    {
+        return Some(Own::Forget(rest));
+    }
     match name {
         _ if rest.contains('\n') => None,
         super::PROJECT => Some(Own::Project(rest)),
         super::COMPACT => Some(Own::Compact(rest)),
         super::MARK => Some(Own::Mark(rest)),
         super::FORGET => Some(Own::Forget(rest)),
+        super::REWIND => Some(Own::Rewind(rest)),
         super::BACK if rest.is_empty() => Some(Own::Back),
         super::SHELL => Some(Own::Shell(rest)),
         super::JOBS => Some(Own::Jobs(rest)),
@@ -533,7 +542,7 @@ impl Turns {
                             | Own::Jobs(_)
                             | Own::Skills
                             | Own::Mark(_)
-                            | Own::Forget(_)
+                            | Own::Rewind(_)
                             | Own::Back
                     )
                 )
@@ -541,7 +550,7 @@ impl Turns {
                 self.wait_for_servers(&cancel);
             }
             // The prompts that wait for an answer can be gone, or are not the last ones.
-            let goes_back = matches!(command, Some(Own::Forget(_) | Own::Back));
+            let goes_back = matches!(command, Some(Own::Forget(_) | Own::Rewind(_) | Own::Back));
             let done = if is_run {
                 Some(self.run_for_user(&text, &cancel))
             } else if let Some(command) = command.filter(|_| !matches!(skill, Some(Ok(_)))) {
@@ -557,7 +566,8 @@ impl Turns {
                     Own::Shell(what) => (self.shell(what), StopReason::Done),
                     Own::Jobs(what) => (self.jobs(what), StopReason::Done),
                     Own::Mark(rest) => (self.mark(rest), StopReason::Done),
-                    Own::Forget(rest) => (self.forget_part(rest), StopReason::Done),
+                    Own::Rewind(rest) => (self.rewind(rest), StopReason::Done),
+                    Own::Forget(rest) => self.forget_part(rest, &cancel, &mut tokens),
                     Own::Back => (self.undo_back(), StopReason::Done),
                     Own::Once(_) => (NOT_ONCE.into(), StopReason::Done),
                     Own::Compact(focus) => self.compact_now(focus, &cancel, &mut tokens),
@@ -1311,7 +1321,7 @@ impl Turns {
     // ----- the model -----
 
     /// The one that the user has chosen, and as much as it should think.
-    fn model(&self, cancel: &Cancel) -> Result<Model, Failure> {
+    pub fn model(&self, cancel: &Cancel) -> Result<Model, Failure> {
         let chosen = self.session.settings();
         let mut model = self.ready(chosen.model, cancel)?;
         model.refused = self.refused_by(&model);

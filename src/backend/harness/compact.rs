@@ -265,7 +265,25 @@ impl Turns {
         {
             question.push_str(&format!("\nThe user says what matters most: {focus}"));
         }
-        let text = summary(&self.context, model, &question, room, |body| {
+        if let Some(text) = self.ask_aside(model, room, &question, cancel, tokens)? {
+            return Ok(text);
+        }
+        self.send(AgentEvent::Warning(
+            "the model gave no summary, so it has forgotten the older conversation".into(),
+        ));
+        Ok(NONE.into())
+    }
+
+    /// A question about the conversation that is no part of it. `None` if there is no answer.
+    pub fn ask_aside(
+        &mut self,
+        model: &Model,
+        room: Room,
+        question: &str,
+        cancel: &Cancel,
+        tokens: &mut Tokens,
+    ) -> Result<Option<String>, Failure> {
+        summary(&self.context, model, question, room, |body| {
             let reply = self.client.ask(model, body, cancel);
             if let Err(Failure::TooLong(_)) = reply {
                 let size = context::tokens(body.len());
@@ -277,14 +295,7 @@ impl Turns {
                 tokens.written += count.written;
             }
             Ok(reply)
-        })?;
-        if let Some(text) = text {
-            return Ok(text);
-        }
-        self.send(AgentEvent::Warning(
-            "the model gave no summary, so it has forgotten the older conversation".into(),
-        ));
-        Ok(NONE.into())
+        })
     }
 
     /// What the model must know besides its own words, since it does not always copy well.

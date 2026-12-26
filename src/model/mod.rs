@@ -129,6 +129,11 @@ pub enum AgentEvent {
         session: SessionId,
         commands: Vec<AgentCommand>,
     },
+    /// The user wants to choose one of these places in the conversation.
+    Places {
+        session: SessionId,
+        places: Vec<Place>,
+    },
     Usage {
         session: SessionId,
         usage: Usage,
@@ -181,6 +186,7 @@ impl AgentEvent {
             | Self::Permission { session, .. }
             | Self::Options { session, .. }
             | Self::Commands { session, .. }
+            | Self::Places { session, .. }
             | Self::Usage { session, .. }
             | Self::Tokens { session, .. }
             | Self::Steered { session, .. }
@@ -440,6 +446,28 @@ pub struct AgentCommand {
     pub description: String,
     /// What to type after it.
     pub hint: Option<String>,
+}
+
+/// Where a conversation can go back to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    /// The prompt for the agent that goes there.
+    pub command: String,
+    pub name: String,
+    pub detail: String,
+    /// What the user has asked there, to ask it in another way.
+    pub prompt: Option<String>,
+}
+
+impl Place {
+    /// For who has no lists.
+    pub fn list(places: &[Self]) -> String {
+        let line = |place: &Self| {
+            let (command, detail) = (&place.command, &place.detail);
+            format!("- `{command}` ({}): {detail}\n", place.name.trim())
+        };
+        places.iter().map(line).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

@@ -110,6 +110,9 @@ impl<W: Write> Printer<'_, W> {
                 text,
                 ..
             } => self.print(message, &text),
+            AgentEvent::Places { places, .. } => {
+                self.print(None, &crate::model::Place::list(&places))
+            }
             AgentEvent::Permission { request, ask, .. } => {
                 let what = if ask.question.is_some() {
                     "answered"

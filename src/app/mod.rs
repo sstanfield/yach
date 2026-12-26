@@ -303,6 +303,8 @@ enum List {
     Stop(Vec<Option<usize>>, u32),
     /// The text for the editor, for those that have one.
     Help(Vec<Option<String>>),
+    /// Where to go back to in the conversation.
+    Places(Vec<crate::model::Place>),
     /// Whether to overwrite this file.
     Overwrite(PathBuf),
     /// Whether to delete the session with this index. The others, and what the user has searched,
@@ -502,6 +504,17 @@ impl App {
                 self.show_sessions(sessions.clone(), 0, &typed);
             }
             AgentEvent::Deleted(id) => self.is_deleted(id, now),
+            AgentEvent::Places { places, .. } => {
+                let items = places.iter().map(|place| item(&place.name, &place.detail));
+                let first = places.iter().position(|place| place.prompt.is_some());
+                let list = List::Places(places.clone());
+                self.show(
+                    "Go back to before",
+                    items.collect(),
+                    first.unwrap_or(0),
+                    list,
+                );
+            }
             _ => {}
         }
         let is_closed = matches!(event, AgentEvent::Closed(_));
@@ -1105,6 +1118,12 @@ impl App {
             Some(List::Choices(option)) => {
                 if let Some(choice) = option.choices.into_iter().nth(index) {
                     self.set_option(option.id, choice.value, now);
+                }
+            }
+            Some(List::Places(places)) => {
+                if let Some(place) = places.into_iter().nth(index) {
+                    self.prompt(place.command, now);
+                    self.type_in = place.prompt;
                 }
             }
             Some(List::Overwrite(path)) => {

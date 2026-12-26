@@ -10,12 +10,24 @@ fn start(project: &Project) -> (ModelServer, impl Fn() -> Settings) {
         if is_for_summary(request) {
             return vec![Say::Text("THE SUMMARY")];
         }
+        if text.contains("Write a note now") {
+            let hangs = text.ends_with("HANG");
+            return match hangs {
+                true => vec![Say::Text("part"), Say::Hang],
+                false if text.ends_with("NOTHING") => vec![Say::Text(" ")],
+                false => vec![Say::Text("THE NOTE")],
+            };
+        }
         let line = text.lines().last().unwrap_or_default();
         let words: Vec<_> = line.splitn(3, ' ').collect();
         match words[..] {
             _ if role != "user" => vec![Say::Text("it is done")],
             ["write", file, text] => vec![write(file, text)],
             ["run", command, rest] => vec![shell(&format!("{command} {rest}"))],
+            ["job", ..] => {
+                let args = json!({"command": "sleep 30", "background": true});
+                vec![Say::call("shell", &args.to_string())]
+            }
             ["steps", ..] => vec![plan(&["completed", "pending"])],
             _ => vec![Say::Text("an answer")],
         }
@@ -420,4 +432,257 @@ fn a_side_quest_in_a_terminal() {
     t.wait("no mark", |screen| {
         !screen.lines().last().unwrap().contains("mark")
     });
+}
+
+fn places(events: &[AgentEvent]) -> Vec<Place> {
+    let places = events.iter().find_map(|event| match event {
+        AgentEvent::Places { places, .. } => Some(places.clone()),
+        _ => None,
+    });
+    places.unwrap()
+}
+
+/// `/rewind` lists the places, goes there without the words of a note, and also to a mark in a
+/// part that was taken out.
+#[test]
+fn rewinds() {
+    let project = Project::new();
+    let (server, settings) = start(&project);
+    let mut agent = project.agent(settings());
+    assert!(say(&mut agent, "/rewind").contains("there is no prompt"));
+    say(&mut agent, "one");
+    say(&mut agent, "/mark base");
+    say(&mut agent, "two\nlines");
+    say(&mut agent, "write a.txt A");
+    let (branch, _) = before_and_last(&server, &mut agent, "four");
+    say(&mut agent, "/mark there");
+    agent.prompt("/rewind").unwrap();
+    let list = places(&agent.turn().0);
+    let show = |place: &Place| format!("{}|{}|{}", place.command, place.name.trim(), place.detail);
+    let shown: Vec<_> = list.iter().map(show).collect();
+    assert_eq!(
+        shown,
+        [
+            "/rewind base|mark base|before: two",
+            "/rewind there|mark there|the end",
+            "/rewind 4|-1    4|four",
+            "/rewind 3|-2    3|write a.txt A",
+            "/rewind 2|-3    2|two",
+            "/rewind 1|-4    1|one",
+        ]
+    );
+    assert_eq!(list[4].prompt.as_deref(), Some("two\nlines"));
+
+    let said = say(&mut agent, "/rewind 4");
+    assert!(
+        said.starts_with("The conversation is before »four«, with 1 prompt taken out."),
+        "{said}"
+    );
+    // Nothing has changed since then.
+    let (now, last) = before_and_last(&server, &mut agent, "five");
+    assert!(now == branch && last == "five");
+    say(&mut agent, "/rewind base");
+    let (now, last) = before_and_last(&server, &mut agent, "six");
+    assert!(
+        now.len() == 3 && !last.contains("two") && last.contains("stay so: a.txt."),
+        "{last}"
+    );
+    let said = say(&mut agent, "/rewind there");
+    assert!(
+        said.contains("at the mark there, with 3 prompts again and 1 prompt taken out"),
+        "{said}"
+    );
+    let (now, last) = before_and_last(&server, &mut agent, "seven");
+    assert!(
+        now.starts_with(&branch) && now.len() == branch.len() + 2,
+        "{now:?}"
+    );
+    assert!(last.ends_with("seven"));
+    say(&mut agent, "/back");
+    assert_eq!(before_and_last(&server, &mut agent, "eight").0.len(), 5);
+    for (wrong, why) in [
+        ("/rewind x", "only base, there"),
+        ("/rewind 9", "there are 3 prompts"),
+    ] {
+        assert!(say(&mut agent, wrong).contains(why), "{wrong}");
+    }
+}
+
+/// The model writes the note when the user says what matters. Without one nothing goes.
+#[test]
+fn a_note_by_the_model() {
+    let project = Project::new();
+    let (server, settings) = start(&project);
+    let mut agent = project.agent(settings());
+    say(&mut agent, "one");
+    say(&mut agent, "/mark");
+    say(&mut agent, "write a.txt A");
+    let (all, _) = before_and_last(&server, &mut agent, "three");
+    let stays = |server: &ModelServer, agent: &mut Agent| {
+        assert!(before_and_last(server, agent, "more").0.starts_with(&all));
+    };
+    let said = say(&mut agent, "/forget: NOTHING");
+    assert!(said.contains("the model did not write a note"), "{said}");
+    stays(&server, &mut agent);
+    agent.prompt("/forget : HANG").unwrap();
+    agent.wait_for(|event| format!("{event:?}").contains("part"));
+    agent.cancel();
+    let end = agent.wait_for(is_idle);
+    assert!(format!("{:?}", end.last()).contains("Cancelled"));
+    stays(&server, &mut agent);
+    // What is wrong with the place is said before the model is asked.
+    let count = server.bodies().len();
+    assert!(say(&mut agent, "/forget x: the names").contains("there is no mark x"));
+    assert_eq!(server.bodies().len(), count);
+
+    let said = say(&mut agent, "/forget: the names");
+    assert!(
+        said.contains("Took out 4 prompts from »write a.txt A« on"),
+        "{said}"
+    );
+    let asked = messages(server.bodies().last().unwrap());
+    assert!(asked.starts_with(&all));
+    let question = asked.last().unwrap().to_string();
+    assert!(question.contains("starts with: write a.txt A") && question.contains("the names"));
+    let (before, last) = before_and_last(&server, &mut agent, "go on");
+    assert_eq!(before.len(), 3);
+    assert!(
+        last.contains("stay so: a.txt.") && last.contains("Your note about it: THE NOTE]"),
+        "{last}"
+    );
+}
+
+/// The list in the interface: a prompt that is chosen is in the editor again.
+#[test]
+fn rewinds_in_a_terminal() {
+    skip_without_tmux!();
+    let project = Project::new();
+    let (server, _) = start(&project);
+    let t = Tmux::new((90, 24), &in_shell(&project, &server));
+    t.wait_for("idle");
+    for prompt in ["first question", "second question", "third question"] {
+        t.prompt(prompt);
+        t.wait_for(&format!("❯ {prompt}"));
+        t.wait_for("idle");
+    }
+    t.prompt("/rewind");
+    let screen = t.wait_for("Go back to before");
+    assert!(
+        screen.contains("-1    3") && screen.contains("-3    1"),
+        "{screen}"
+    );
+    t.keys(&["Down", "Enter"]);
+    let screen = t.wait_for("undoes it");
+    assert!(screen.contains("before »second question«"), "{screen}");
+    t.wait_for("> second question");
+}
+
+/// A prompt that came while the model worked has a place of its own.
+#[test]
+fn a_prompt_in_between() {
+    let project = Project::new();
+    let (server, settings) = start(&project);
+    let mut agent = project.agent(settings());
+    agent.prompt("run sleep 0.5").unwrap();
+    agent.wait_for(|event| format!("{event:?}").contains("Running"));
+    let session = agent.session.clone();
+    agent.submit(Command::Steer {
+        session,
+        id: SteerId(1),
+        text: "and quick".into(),
+    });
+    agent.wait_for(is_idle);
+    let said = say(&mut agent, "/forget -1");
+    assert!(
+        said.contains("Took out 1 prompt from »and quick« on"),
+        "{said}"
+    );
+    let (before, _) = before_and_last(&server, &mut agent, "next");
+    check_history(server.bodies().last().unwrap());
+    assert_eq!(before.last().unwrap()["role"], "tool");
+}
+
+/// The model still knows what runs, and that it may ask for it.
+#[test]
+fn a_command_in_the_background() {
+    let project = Project::new();
+    let (server, settings) = start(&project);
+    let mut agent = project.agent(settings());
+    say(&mut agent, "one");
+    say(&mut agent, "job");
+    say(&mut agent, "/forget");
+    let (before, last) = before_and_last(&server, &mut agent, "two");
+    assert_eq!(before.len(), 3);
+    assert!(
+        last.contains("these run in the background:]") && last.contains("sleep 30"),
+        "{last}"
+    );
+}
+
+/// Whatever the user does, a session that is opened again sends the same bytes, and every call has
+/// its result.
+#[test]
+fn any_order() {
+    const DO: [&str; 22] = [
+        "a question",
+        "another\none",
+        "write a.txt A",
+        "write b.txt B",
+        "run echo loud",
+        "steps",
+        "/mark",
+        "/mark x",
+        "/mark y -2",
+        "/forget",
+        "/forget -2",
+        "/forget x",
+        "/forget 1",
+        "/forget: this",
+        "/rewind 2",
+        "/rewind x",
+        "/rewind y",
+        "/back",
+        "/once write c.txt C",
+        "/compact",
+        "/shell off",
+        "/shell on",
+    ];
+    let count: u64 = std::env::var("COUNT").map_or(12, |count| count.parse().unwrap());
+    let first: u64 = std::env::var("SEED").map_or(1, |seed| seed.parse().unwrap());
+    for seed in first..first + count {
+        let project = Project::new();
+        let (server, settings) = start(&project);
+        let mut agent = project.agent(settings());
+        let mut random = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = |most: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            usize::try_from(random % 1000).unwrap() % most
+        };
+        let mut done = Vec::new();
+        for round in 0..3 {
+            for _ in 0..8 {
+                let what = DO[next(DO.len())];
+                done.push(what);
+                say(&mut agent, what);
+            }
+            let now = format!("round {round}");
+            say(&mut agent, &now);
+            let body = server.bodies().last().unwrap().clone();
+            check_history(&body);
+            let id = agent.session.clone();
+            drop(agent);
+            agent = project.agent(settings());
+            load(&mut agent, &id, project.cwd());
+            agent.session = id;
+            done.push("(opened again)");
+            say(&mut agent, "same");
+            let (before, after) = (messages(&body), last_messages(&server));
+            assert!(
+                after.starts_with(&before) && after.len() == before.len() + 2,
+                "{seed}: {done:?}\n{before:#?}\n{after:#?}"
+            );
+        }
+    }
 }

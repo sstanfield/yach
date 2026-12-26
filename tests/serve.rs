@@ -742,6 +742,29 @@ fn options() {
     assert!(!client.seen.iter().any(is("session/request_permission")));
 }
 
+/// Commands of yach are in the list for the client, and one that would show a list gives a text.
+#[test]
+fn commands() {
+    let place = Place::new();
+    let server = steps(vec![]);
+    let (mut client, session) = Client::with_session(&place, &server, json!({}));
+    let known = client
+        .wait(|m| m["params"]["update"]["sessionUpdate"] == "available_commands_update")
+        .to_string();
+    for name in ["mark", "forget", "once", "rewind", "back"] {
+        assert!(known.contains(&format!("\"{name}\"")), "{name}: {known}");
+    }
+    for prompt in ["one", "two", "/rewind"] {
+        client.seen.clear();
+        let id = client.prompt(&session, prompt);
+        client.result(id).unwrap();
+    }
+    assert_eq!(
+        client.text("agent_message_chunk"),
+        "- `/rewind 2` (-1    2): two\n- `/rewind 1` (-2    1): one\n"
+    );
+}
+
 /// The output of a command is there while it runs.
 #[test]
 fn output_while_it_runs() {

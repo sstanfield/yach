@@ -21,7 +21,7 @@ use self::encode::Shown;
 use crate::backend::harness::mcp;
 use crate::backend::{Backend, BackendError, EventSink, Tap, Way};
 use crate::model::{
-    AgentEvent, CloseReason, Command, PermissionAnswer, PermissionAsk, PermissionId, Role,
+    AgentEvent, CloseReason, Command, PermissionAnswer, PermissionAsk, PermissionId, Place, Role,
     SessionId, SessionOption, SessionSummary, StopReason, ToolId, ToolPatch, ToolStatus, TurnState,
 };
 use crate::rpc::{self, LineEnd, METHOD_NOT_FOUND, Message, RpcError};
@@ -1045,6 +1045,10 @@ impl<W: Write> Server<W> {
                 };
                 let message = message.as_ref().map(|message| message.0.as_str());
                 self.update(key, encode::chunk(kind, message, &text));
+            }
+            AgentEvent::Places { places, .. } => {
+                let text = Place::list(&places);
+                self.update(key, encode::chunk("agent_message", None, &text));
             }
             AgentEvent::Tool { id, patch, .. } => self.tool(key, &id, patch),
             AgentEvent::Helper { tool, event, .. } => {

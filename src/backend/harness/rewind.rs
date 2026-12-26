@@ -7,14 +7,15 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::compact::{add_jobs, project_text};
+use super::client::Failure;
+use super::compact::{add_jobs, project_text, room};
 use super::context::{self, Context};
 use super::copy::some;
 use super::session::{Entry, title};
-use super::tools::{Known, Place, Tools, agent, files, handover, plan};
+use super::tools::{Cancel, Known, Place, Tools, agent, files, handover, plan};
 use super::turn::{self, Turns};
 use super::writer::{CHANGED, CHANGED_END};
-use crate::model::{AgentEvent, PlanEntry, StopReason};
+use crate::model::{self, AgentEvent, PlanEntry, StopReason, Tokens};
 
 /// The most of the last answer that a note has.
 const MAX_ANSWER: usize = 1024;
@@ -27,6 +28,12 @@ const FORGOTTEN: &str = "[yach: the user has taken a part of the conversation ou
                          it any more. It is done, so do not go on with it.";
 const ELSEWHERE: &str = "[yach: the user went on from here in another way, and has now come back \
                          here. You do not see what was said meanwhile.";
+
+const ASK_NOTE: &str = "[yach: the user takes the last part of this conversation out of the context, and \
+                        you will not see it any more. Write a note now that takes its place, for \
+                        yourself: what was found, decided and done, as far as it matters for the rest. \
+                        At most ten lines. Which files have changed is added to it. Do not go on with \
+                        the work and call no tool.]";
 
 /// All that was said, also what is not in the context any more. The number of an entry is its line
 /// in the file of the session.
@@ -169,6 +176,7 @@ impl History {
                 None => return Err(self.no_mark(name)),
             },
         };
+        // `/rewind` can go there: with a note about what was before that would make no sense.
         match self.path(to).last() {
             Some(last) if now.binary_search(last).is_err() => {
                 Err("this mark is in a part of the conversation that was taken out".into())
@@ -183,12 +191,17 @@ impl History {
         now.binary_search(&at).is_ok().then_some(to)
     }
 
-    fn no_mark(&self, name: &str) -> String {
+    /// Of all marks.
+    fn names(&self) -> BTreeSet<&str> {
         let names = self.entries.iter().filter_map(|(entry, _)| match &**entry {
             Entry::Mark { name, .. } if !name.is_empty() => Some(name.as_str()),
             _ => None,
         });
-        let names: Vec<_> = names.collect::<BTreeSet<_>>().into_iter().collect();
+        names.collect()
+    }
+
+    fn no_mark(&self, name: &str) -> String {
+        let names: Vec<_> = self.names().into_iter().collect();
         match names.is_empty() {
             true => format!("there is no mark {name}, /mark {name} sets it"),
             false => format!("there is no mark {name}, only {}", names.join(", ")),
@@ -411,29 +424,63 @@ impl Turns {
         })
     }
 
-    /// `/forget [NAME or NUMBER]`
-    pub fn forget_part(&mut self, rest: &str) -> String {
-        self.take_out(rest)
-            .unwrap_or_else(|why| format!("Nothing was changed: {why}."))
+    /// `/forget [NAME or NUMBER] [: WHAT MATTERS]`
+    pub fn forget_part(
+        &mut self,
+        rest: &str,
+        cancel: &Cancel,
+        tokens: &mut Tokens,
+    ) -> (String, StopReason) {
+        let (target, focus) = rest.split_once(':').unwrap_or((rest, ""));
+        let (target, focus) = (target.trim(), focus.trim());
+        let to = Target::new(target).and_then(|target| self.history.find(target));
+        let to = to.and_then(|to| self.gone(to).map(|_| to));
+        let done = match to {
+            Ok(to) if !focus.is_empty() => match self.ask_for_note(to, focus, cancel, tokens) {
+                Ok(Some(note)) => self.take_out_from(to, Some(&note)),
+                Ok(None) => Err("the model did not write a note".into()),
+                Err(why) => return (String::new(), why.into()),
+            },
+            Ok(to) => self.take_out_from(to, None),
+            Err(why) => Err(why),
+        };
+        let said = done.unwrap_or_else(|why| format!("Nothing was changed: {why}."));
+        (said, StopReason::Done)
     }
 
-    fn take_out(&mut self, rest: &str) -> Result<String, String> {
-        let to = self.history.find(Target::new(rest)?)?;
-        self.take_out_from(to)
+    /// The words of the model for what goes. It still has all of it, so its server does too.
+    fn ask_for_note(
+        &mut self,
+        to: usize,
+        focus: &str,
+        cancel: &Cancel,
+        tokens: &mut Tokens,
+    ) -> Result<Option<String>, Failure> {
+        let model = self.model(cancel)?;
+        let first = self.history.first_prompt(to).map(title).unwrap_or_default();
+        let question = format!("{ASK_NOTE}\nThe part starts with: {first}\nWhat matters: {focus}");
+        let id = self.aside("Writes a note about what is taken out");
+        self.client.aside = Some(id.clone());
+        let note = self.ask_aside(&model, room(&model), &question, cancel, tokens);
+        self.client.aside = None;
+        let is_there = matches!(note, Ok(Some(_)));
+        self.ended(&id, String::new(), !is_there);
+        note
     }
 
     /// The turn of `/once` is over, which began after so many entries.
     pub fn end_once(&mut self, start: usize, reason: &StopReason) {
         if *reason == StopReason::Done {
             // It says what it did in a line of its own.
-            let _ = self.take_out_from(start);
+            let _ = self.take_out_from(start, None);
         } else {
             let text = "it was not done, so it stays in the context. /forget takes it out";
             self.send(AgentEvent::Warning(text.into()));
         }
     }
 
-    fn take_out_from(&mut self, to: usize) -> Result<String, String> {
+    /// What goes when only these entries stay.
+    fn gone(&self, to: usize) -> Result<Vec<usize>, String> {
         let (now, stays) = (self.history.now(), self.history.path(to));
         let gone: Vec<_> = now.get(stays.len()..).unwrap_or_default().to_vec();
         let is_of_yach = |at: &usize| match self.history.get(*at) {
@@ -445,6 +492,12 @@ impl Turns {
         if gone.iter().all(is_of_yach) {
             return Err("nothing was said since then".into());
         }
+        Ok(gone)
+    }
+
+    /// The note is that of the model, or else the last answer.
+    fn take_out_from(&mut self, to: usize, by_model: Option<&str>) -> Result<String, String> {
+        let gone = self.gone(to)?;
         let count = self.history.prompts(&gone).len();
         let mut note = String::from(FORGOTTEN);
         let asked: Vec<_> = gone
@@ -471,7 +524,9 @@ impl Turns {
                 Some(Entry::Answer { text, calls, .. }) if calls.is_empty() => Some(text),
                 _ => None,
             });
-        if let Some(answer) = answer.filter(|text| !text.trim().is_empty()) {
+        if let Some(text) = by_model {
+            note.push_str(&format!("\nYour note about it: {text}"));
+        } else if let Some(answer) = answer.filter(|text| !text.trim().is_empty()) {
             note.push_str(&format!(
                 "\nYour last answer in it: {}",
                 short(answer, MAX_ANSWER)
@@ -498,6 +553,87 @@ impl Turns {
         let Some(to) = self.history.before_back() else {
             return "Nothing was changed: nothing was taken out of this conversation.".into();
         };
+        let title = self.travel(to, "Back where it was");
+        format!("{title} /back changes to the other one again.")
+    }
+
+    /// `/rewind [NAME or NUMBER]`
+    pub fn rewind(&mut self, rest: &str) -> String {
+        self.rewind_to(rest)
+            .unwrap_or_else(|why| format!("Nothing was changed: {why}."))
+    }
+
+    fn rewind_to(&mut self, rest: &str) -> Result<String, String> {
+        let (to, place) = match Target::new(rest)? {
+            Target::Usual => {
+                let places = self.places()?;
+                self.send(AgentEvent::Places {
+                    session: self.id.clone(),
+                    places,
+                });
+                return Ok(String::new());
+            }
+            Target::Prompt(number) => {
+                let to = self.history.before(number)?;
+                let prompt = self.history.first_prompt(to).map(title);
+                (to, format!("before »{}«", prompt.unwrap_or_default()))
+            }
+            Target::Mark(name) => match self.history.mark(name) {
+                Some((_, to)) => (to, format!("at the mark {name}")),
+                None => return Err(self.history.no_mark(name)),
+            },
+        };
+        let is_here = |to| {
+            self.history
+                .path(to)
+                .last()
+                .is_none_or(|last| self.history.now().binary_search(last).is_ok())
+        };
+        if is_here(to) {
+            self.gone(to)?;
+        }
+        let title = self.travel(to, &format!("The conversation is {place}"));
+        Ok(format!("{title} /back undoes it."))
+    }
+
+    /// The marks, and the prompts from the last one on.
+    fn places(&self) -> Result<Vec<model::Place>, String> {
+        let now = self.history.now();
+        let prompts = self.history.prompts(&now);
+        let count = prompts.len();
+        let mut places = Vec::new();
+        for name in self.history.names() {
+            let Some((_, to)) = self.history.mark(name) else {
+                continue;
+            };
+            let next = self.history.first_prompt(to).map(title);
+            places.push(model::Place {
+                command: format!("/{} {name}", super::REWIND),
+                name: format!("mark {name}"),
+                detail: next.map_or("the end".into(), |next| format!("before: {next}")),
+                prompt: None,
+            });
+        }
+        for (at, prompt) in prompts.iter().enumerate().rev() {
+            if let Some(Entry::Prompt(text)) = now.get(*prompt).and_then(|at| self.history.get(*at))
+            {
+                let (number, from_end) = (at + 1, count - at);
+                places.push(model::Place {
+                    command: format!("/{} {number}", super::REWIND),
+                    name: format!("{:>4} {number:>4}", format!("-{from_end}")),
+                    detail: title(text),
+                    prompt: Some(text.clone()),
+                });
+            }
+        }
+        match places.is_empty() {
+            true => Err("there is no prompt in the conversation".into()),
+            false => Ok(places),
+        }
+    }
+
+    /// Go to a place that can be in another part of the session.
+    fn travel(&mut self, to: usize, place: &str) -> String {
         let (now, then) = (self.history.now(), self.history.path(to));
         let without = |one: &[usize], other: &[usize]| {
             let one: Vec<_> = one
@@ -513,12 +649,15 @@ impl Turns {
             true => String::new(),
             false => format!("{ELSEWHERE}{done}]"),
         };
-        let mut title = format!("Back where it was, with {} again", prompts(again));
-        if out > 0 {
-            title.push_str(&format!(" and {} taken out", prompts(out)));
-        }
+        let again = (again > 0).then(|| format!("{} again", prompts(again)));
+        let out = (out > 0).then(|| format!("{} taken out", prompts(out)));
+        let changes: Vec<_> = again.into_iter().chain(out).collect();
+        let title = match changes.is_empty() {
+            true => place.to_string(),
+            false => format!("{place}, with {}", changes.join(" and ")),
+        };
         let freed = self.go_back(to, title.clone(), note);
-        format!("{title}. {freed} /back changes to the other one again.")
+        format!("{title}. {freed}")
     }
 
     /// Everything since then, also in parts that were taken out: files stay as they are.

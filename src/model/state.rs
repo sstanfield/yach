@@ -894,6 +894,7 @@ impl State {
             AgentEvent::Turn { .. }
             | AgentEvent::Sessions(_)
             | AgentEvent::Deleted(_)
+            | AgentEvent::Places { .. }
             | AgentEvent::Log(_) => {}
             AgentEvent::Text {
                 role,
