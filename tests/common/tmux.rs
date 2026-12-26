@@ -114,11 +114,25 @@ impl Tmux {
         loop {
             let screen = self.screen();
             if is_it(&screen) {
-                return screen;
+                return self.whole(screen, is_it);
             }
             assert!(start.elapsed() < LIMIT, "no {what:?} in:\n{screen}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// On a busy machine a drawing can be seen when only the half of it is there. So look until
+    /// two are the same, but not for long: something may move, or be there only for a moment.
+    fn whole(&self, mut screen: String, is_it: impl Fn(&str) -> bool) -> String {
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(10));
+            let next = self.screen();
+            if next == screen || !is_it(&next) {
+                break;
+            }
+            screen = next;
+        }
+        screen
     }
 
     /// Wait until nothing changes any more.

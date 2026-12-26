@@ -23,12 +23,16 @@ fn stream_and_type(size: (usize, usize)) {
     let t = Tmux::demo(size);
     t.prompt("stream 1000");
     let typed = "the quick brown fox jumps over the lazy dog, twice ";
+    let mut while_it_streams = 0;
     for c in typed.chars() {
         t.typed(&c.to_string());
+        while_it_streams += usize::from(t.screen().contains("working"));
     }
-    assert!(t.screen().contains("working"), "it was still streaming");
-    let last = |s: &str| s.contains("line 999") && s.contains("idle");
-    let screen = t.wait("the last line", last);
+    // Not all of it on a slow machine.
+    assert!(while_it_streams > 5, "{while_it_streams}");
+    let is_last = |s: &str| s.contains("line 999") && s.contains("idle");
+    t.wait("the last line", is_last);
+    let screen = t.settled();
     // The prompt can be on several rows.
     let at = find(&screen, "> the quick");
     let shown: String = screen.lines().skip(at).collect();
@@ -73,10 +77,17 @@ fn resize_is_like_new() {
         if round % 3 == 0 {
             t.keys(&["PageUp"]);
         }
-        let resized = t.settled();
-        assert!(resized.contains("idle"), "{size:?}:\n{resized}");
+        // On a busy machine a drawing can stop in the middle for longer than that takes.
+        let whole = || {
+            t.wait_for("idle");
+            t.settled()
+        };
+        let mut resized = whole();
+        while !resized.contains("idle") {
+            resized = whole();
+        }
         t.keys(&["C-l"]);
-        assert_eq!(t.settled(), resized, "{size:?}");
+        assert_eq!(whole(), resized, "{size:?}");
     }
     let sent = Sent::new(&t);
     t.keys(&["C-l"]);

@@ -639,16 +639,21 @@ mod tests {
         let started = session.lock().unwrap().clone();
         let started: Vec<_> = started.split_whitespace().collect();
         assert_eq!(started.len(), 2, "{started:?}");
-        let ps = std::process::Command::new("ps")
-            .args(["-axo", "pid=,ppid="])
-            .output()
-            .unwrap();
-        let ps = String::from_utf8(ps.stdout).unwrap();
-        let left = ps
-            .lines()
-            .filter(|l| l.split_whitespace().any(|pid| started.contains(&pid)))
-            .count();
-        assert_eq!(left, 0, "{started:?}");
+        let left = || {
+            let ps = std::process::Command::new("ps")
+                .args(["-axo", "pid=,ppid="])
+                .output()
+                .unwrap();
+            let ps = String::from_utf8(ps.stdout).unwrap();
+            ps.lines()
+                .filter(|l| l.split_whitespace().any(|pid| started.contains(&pid)))
+                .count()
+        };
+        // They are dead, but on a busy machine the system still lists them for a moment.
+        while left() > 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "{started:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
 
         let start = Instant::now();
         let args = json!({"command": "echo a; sleep 60", "timeout": 1});

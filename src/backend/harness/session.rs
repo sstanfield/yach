@@ -835,7 +835,14 @@ mod tests {
             .unwrap();
         let _journal = Journal::load(&p.base, &open, || false).unwrap();
         assert_eq!(delete_older(&p.base, Duration::MAX), 0);
-        assert_eq!(delete_older(&p.base, DAY * 30), 1);
+        // A program that another test starts right now has the lock too, for a moment. In use the
+        // file would go the next time.
+        let start = std::time::Instant::now();
+        let mut count = 0;
+        while count == 0 && start.elapsed() < Duration::from_secs(5) {
+            count = delete_older(&p.base, DAY * 30);
+        }
+        assert_eq!(count, 1);
         let left: Vec<_> = list(&p.base, None).into_iter().map(|one| one.id).collect();
         assert_eq!(left, [new, kept, open]);
         assert!(other.exists());

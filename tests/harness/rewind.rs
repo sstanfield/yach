@@ -578,11 +578,9 @@ fn rewinds_in_a_terminal() {
         t.wait_for("idle");
     }
     t.prompt("/rewind");
-    let screen = t.wait_for("Go back to before");
-    assert!(
-        screen.contains("-1    3") && screen.contains("-3    1"),
-        "{screen}"
-    );
+    t.wait("both numbers", |screen| {
+        screen.contains("-1    3") && screen.contains("-3    1")
+    });
     t.keys(&["Down", "Enter"]);
     let screen = t.wait_for("undoes it");
     assert!(screen.contains("before »second question«"), "{screen}");
