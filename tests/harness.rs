@@ -6298,3 +6298,6 @@ fn to_quit_while_a_session_is_loaded() {
 
 #[path = "harness/writers.rs"]
 mod writers;
+
+#[path = "harness/rewind.rs"]
+mod rewind;

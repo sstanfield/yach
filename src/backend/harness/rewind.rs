@@ -1,0 +1,648 @@
+//! Going back in the conversation: marks, `/forget` and `/back` (docs/REWIND.md).
+//!
+//! The context is a function of the entries of the session, and those only get more. To go back is
+//! one more entry: it says after which of them the conversation goes on.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use super::compact::{add_jobs, project_text};
+use super::context;
+use super::copy::some;
+use super::session::{Entry, title};
+use super::tools::{Known, Place, Tools, agent, files, handover, plan};
+use super::turn::{self, Turns};
+use super::writer::{CHANGED, CHANGED_END};
+use crate::model::PlanEntry;
+
+/// The most of the last answer that a note has.
+const MAX_ANSWER: usize = 1024;
+
+/// The most of each prompt, and how many there are at most.
+const MAX_PROMPT: usize = 300;
+const MAX_PROMPTS: usize = 12;
+
+const FORGOTTEN: &str = "[yach: the user has taken a part of the conversation out, you do not see \
+                         it any more. It is done, so do not go on with it.";
+const ELSEWHERE: &str = "[yach: the user went on from here in another way, and has now come back \
+                         here. You do not see what was said meanwhile.";
+
+/// All that was said, also what is not in the context any more. The number of an entry is its line
+/// in the file of the session.
+#[derive(Default)]
+pub struct History {
+    /// And whether its thoughts were kept.
+    entries: Vec<(Arc<Entry>, bool)>,
+}
+
+/// Where to go back to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target<'a> {
+    /// That of a side quest, or before the last prompt.
+    Usual,
+    Mark(&'a str),
+    /// Before this prompt: from the start, the first is 1, or from the end, the last is -1.
+    Prompt(i64),
+}
+
+impl<'a> Target<'a> {
+    fn new(text: &'a str) -> Result<Self, String> {
+        if let Ok(number) = text.parse() {
+            return Ok(Self::Prompt(number));
+        }
+        match text {
+            "" => Ok(Self::Usual),
+            _ if text.contains([' ', ':', '\n']) => {
+                Err(format!("{text:?} is no name of a mark, and no number"))
+            }
+            _ => Ok(Self::Mark(text)),
+        }
+    }
+}
+
+impl History {
+    pub fn add(&mut self, entry: Arc<Entry>, keep_thoughts: bool) {
+        self.entries.push((entry, keep_thoughts));
+    }
+
+    pub fn has_prompt(&self) -> bool {
+        let mut entries = self.entries.iter();
+        entries.any(|(entry, _)| matches!(**entry, Entry::Prompt(_)))
+    }
+
+    fn get(&self, at: usize) -> Option<&Entry> {
+        self.entries.get(at).map(|(entry, _)| &**entry)
+    }
+
+    /// The entries that the context has when there are only the first ones.
+    fn path(&self, count: usize) -> Vec<usize> {
+        let mut path = Vec::new();
+        let mut left = count.min(self.entries.len());
+        while left > 0 {
+            left -= 1;
+            path.push(left);
+            if let Some(Entry::Back { to, .. }) = self.get(left) {
+                // Never forward, whatever the file says.
+                left = left.min(*to);
+            }
+        }
+        path.reverse();
+        path
+    }
+
+    /// The conversation as it is now.
+    fn now(&self) -> Vec<usize> {
+        self.path(self.entries.len())
+    }
+
+    fn prompts(&self, path: &[usize]) -> Vec<usize> {
+        let is_prompt = |at: &usize| matches!(self.get(path[*at]), Some(Entry::Prompt(_)));
+        (0..path.len()).filter(is_prompt).collect()
+    }
+
+    /// How many entries are before this prompt. What came with it goes too: the output of a command
+    /// of the user, or a project.
+    fn before(&self, number: i64) -> Result<usize, String> {
+        let path = self.now();
+        let prompts = self.prompts(&path);
+        let count = prompts.len();
+        let index = usize::try_from(number.unsigned_abs()).unwrap_or(usize::MAX);
+        let index = match number {
+            1.. => index.checked_sub(1),
+            _ => count.checked_sub(index),
+        };
+        let at = index.and_then(|index| prompts.get(index));
+        let at = *at.ok_or_else(|| match count {
+            0 => "there is no prompt in the conversation".to_string(),
+            1 => "there is only one prompt, 1 or -1".into(),
+            _ => format!(
+                "there are {count} prompts, from the start 1 to {count}, from the end -1 to -{count}"
+            ),
+        })?;
+        let comes_with = |at: &usize| {
+            matches!(
+                self.get(path[*at]),
+                Some(
+                    Entry::Ran { .. }
+                        | Entry::Note(_)
+                        | Entry::Project { .. }
+                        | Entry::Mark { .. }
+                        | Entry::Lost
+                )
+            )
+        };
+        let more = (0..at).rev().take_while(comes_with).count();
+        let before = (at - more).checked_sub(1).map(|at| path[at]);
+        Ok(match before.map(|at| (at, self.get(at))) {
+            None => 0,
+            // Nobody answered that, so the notes are its own.
+            Some((_, Some(Entry::Prompt(_)))) => path[at - 1] + 1,
+            Some((last, _)) => last + 1,
+        })
+    }
+
+    /// The last mark with this name.
+    fn mark(&self, wanted: &str) -> Option<(usize, usize)> {
+        let mut entries = self.entries.iter().enumerate().rev();
+        entries.find_map(|(at, (entry, _))| match &**entry {
+            Entry::Mark { name, to } if name == wanted => Some((at, (*to).min(at))),
+            _ => None,
+        })
+    }
+
+    /// How many of the first entries stay.
+    fn find(&self, target: Target<'_>) -> Result<usize, String> {
+        let now = self.now();
+        let to = match target {
+            Target::Prompt(number) => return self.before(number),
+            // It is gone with the part that it began.
+            Target::Usual => match self
+                .mark("")
+                .filter(|(at, _)| now.binary_search(at).is_ok())
+            {
+                Some((_, to)) => to,
+                None => return self.before(-1),
+            },
+            Target::Mark(name) => match self.mark(name) {
+                Some((_, to)) => to,
+                None => return Err(self.no_mark(name)),
+            },
+        };
+        match self.path(to).last() {
+            Some(last) if now.binary_search(last).is_err() => {
+                Err("this mark is in a part of the conversation that was taken out".into())
+            }
+            _ => Ok(to),
+        }
+    }
+
+    fn no_mark(&self, name: &str) -> String {
+        let names = self.entries.iter().filter_map(|(entry, _)| match &**entry {
+            Entry::Mark { name, .. } if !name.is_empty() => Some(name.as_str()),
+            _ => None,
+        });
+        let names: Vec<_> = names.collect::<BTreeSet<_>>().into_iter().collect();
+        match names.is_empty() {
+            true => format!("there is no mark {name}, /mark {name} sets it"),
+            false => format!("there is no mark {name}, only {}", names.join(", ")),
+        }
+    }
+
+    /// The first one after these entries, whether it is in the context or not.
+    fn first_prompt(&self, to: usize) -> Option<&str> {
+        let entries = self.entries.get(to..)?.iter();
+        entries
+            .map(|(entry, _)| &**entry)
+            .find_map(|entry| match entry {
+                Entry::Prompt(text) => Some(text.as_str()),
+                _ => None,
+            })
+    }
+
+    /// Before the last time that it went back.
+    fn before_back(&self) -> Option<usize> {
+        let mut entries = self.entries.iter();
+        entries.rposition(|(entry, _)| matches!(**entry, Entry::Back { .. }))
+    }
+}
+
+/// The calls that have no result yet.
+#[derive(Default)]
+struct Calls(HashMap<String, Option<Known>>);
+
+impl Calls {
+    /// The call that ends with this entry, if the model could make it.
+    fn end(&mut self, entry: &Entry, tools: &Tools) -> Option<Known> {
+        match entry {
+            Entry::Answer { calls, .. } => {
+                for call in calls {
+                    let known = tools.known(&call.name, &call.arguments).ok();
+                    self.0.insert(call.id.clone(), known);
+                }
+                None
+            }
+            Entry::Result { id, .. } => self.0.remove(id)?,
+            _ => None,
+        }
+    }
+}
+
+/// What the model knows after these entries.
+#[derive(Default)]
+pub struct Told {
+    pub to_plan: bool,
+    pub has_no_shell: bool,
+    pub handed: Option<String>,
+    pub plan: Vec<PlanEntry>,
+    projects: Vec<PathBuf>,
+    calls: Calls,
+}
+
+impl Told {
+    pub fn add(&mut self, entry: &Entry, tools: &Tools) {
+        let ended = self.calls.end(entry, tools);
+        match entry {
+            Entry::Note(text) => match text.as_str() {
+                turn::PLAN | turn::PLAN_FOR_OTHERS => {
+                    self.to_plan = true;
+                    self.handed = None;
+                }
+                turn::PLAN_ENDS => self.to_plan = false,
+                turn::NO_SHELL => self.has_no_shell = true,
+                turn::SHELL_AGAIN => self.has_no_shell = false,
+                _ => {}
+            },
+            Entry::Project { dir, added } => {
+                self.projects.retain(|known| known != dir);
+                if *added {
+                    self.projects.push(dir.clone());
+                }
+            }
+            Entry::Result { text, failed, .. } => {
+                let Some((tool, args)) = ended else {
+                    return;
+                };
+                match tool.spec().name.as_str() {
+                    plan::NAME if !failed => self.plan = plan::entries(&args),
+                    handover::NAME if text.starts_with(handover::AGREED) => {
+                        self.handed = handover::plan_in(handover::NAME, &args.to_string());
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What a part of the session has done outside of the conversation.
+#[derive(Default)]
+struct Done {
+    files: BTreeSet<String>,
+    /// What helpers brought into the project, in the words of their reports.
+    by_helpers: Vec<String>,
+    commands: usize,
+}
+
+impl Done {
+    fn new<'a>(entries: impl Iterator<Item = &'a Entry>, tools: &Tools, place: &Place) -> Self {
+        let mut done = Self::default();
+        let mut calls = Calls::default();
+        for entry in entries {
+            let ended = calls.end(entry, tools);
+            match entry {
+                Entry::Ran { .. } => done.commands += 1,
+                Entry::Helper { text, .. } => done.by_helpers.extend(brought(text)),
+                Entry::Result { text, failed, .. } => {
+                    let Some((tool, args)) = ended else {
+                        continue;
+                    };
+                    match tool.spec().name.as_str() {
+                        "write" | "edit" if !failed => {
+                            let path = args["path"].as_str().unwrap_or_default();
+                            done.files.insert(files::as_given(path, place));
+                        }
+                        "shell" => done.commands += 1,
+                        agent::NAME => done.by_helpers.extend(brought(text)),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        done
+    }
+
+    /// Without a word if there is nothing to say.
+    fn text(&self) -> String {
+        let mut text = String::new();
+        let files: Vec<_> = self.files.iter().cloned().collect();
+        let files = (!files.is_empty()).then(|| some(&files));
+        let files: Vec<_> = files.into_iter().chain(self.by_helpers.clone()).collect();
+        if !files.is_empty() {
+            text.push_str(&format!(
+                " Files changed in it, and they stay so: {}. Read them again before you rely on \
+                 what you know of them.",
+                files.join(", ")
+            ));
+        }
+        match self.commands {
+            0 => {}
+            1 => text.push_str(" One command ran, it may have changed more."),
+            count => text.push_str(&format!(
+                " {count} commands ran, they may have changed more."
+            )),
+        }
+        text
+    }
+}
+
+/// The files in the report of a helper that wrote.
+fn brought(report: &str) -> Option<String> {
+    let (_, rest) = report.rsplit_once(CHANGED)?;
+    Some(rest.split_once(CHANGED_END)?.0.into())
+}
+
+/// In one line, and not too long.
+fn short(text: &str, most: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let end = text.floor_char_boundary(most);
+    let more = if end < text.len() { "…" } else { "" };
+    format!("{}{more}", &text[..end])
+}
+
+fn prompts(count: usize) -> String {
+    match count {
+        1 => "1 prompt".into(),
+        _ => format!("{count} prompts"),
+    }
+}
+
+impl Turns {
+    /// `/mark [NAME] [NUMBER]`
+    pub fn mark(&mut self, rest: &str) -> String {
+        self.set_mark(rest)
+            .unwrap_or_else(|why| format!("Nothing was changed: {why}."))
+    }
+
+    fn set_mark(&mut self, rest: &str) -> Result<String, String> {
+        let words: Vec<_> = rest.split_whitespace().collect();
+        let (name, number) = match words[..] {
+            [] => ("", None),
+            [one] => match Target::new(one)? {
+                Target::Prompt(number) => ("", Some(number)),
+                _ => (one, None),
+            },
+            [name, number] => match (Target::new(name)?, Target::new(number)?) {
+                (Target::Mark(name), Target::Prompt(number)) => (name, Some(number)),
+                _ => return Err("use /mark, /mark NAME, /mark -2 or /mark NAME -2".into()),
+            },
+            _ => return Err("a name of a mark is one word".into()),
+        };
+        let to = match number {
+            Some(number) => self.history.before(number)?,
+            None => self.history.entries.len(),
+        };
+        self.record(
+            &Entry::Mark {
+                name: name.into(),
+                to,
+            },
+            true,
+        );
+        let place = match number.and_then(|_| self.history.first_prompt(to)) {
+            Some(prompt) => format!("before »{}«", title(prompt)),
+            None => "here".into(),
+        };
+        Ok(match name {
+            "" => format!("Marked, {place}. /forget takes out what comes after it."),
+            _ => {
+                format!("Marked as {name}, {place}. /forget {name} takes out what comes after it.")
+            }
+        })
+    }
+
+    /// `/forget [NAME or NUMBER]`
+    pub fn forget_part(&mut self, rest: &str) -> String {
+        self.take_out(rest)
+            .unwrap_or_else(|why| format!("Nothing was changed: {why}."))
+    }
+
+    fn take_out(&mut self, rest: &str) -> Result<String, String> {
+        let to = self.history.find(Target::new(rest)?)?;
+        let (now, stays) = (self.history.now(), self.history.path(to));
+        let gone: Vec<_> = now.get(stays.len()..).unwrap_or_default().to_vec();
+        let is_of_yach = |at: &usize| {
+            matches!(
+                self.history.get(*at),
+                Some(Entry::Mark { .. } | Entry::Note(_) | Entry::Back { .. } | Entry::Lost)
+            )
+        };
+        if gone.iter().all(is_of_yach) {
+            return Err("nothing was said since then".into());
+        }
+        let count = self.history.prompts(&gone).len();
+        let mut note = String::from(FORGOTTEN);
+        let asked: Vec<_> = gone
+            .iter()
+            .filter_map(|at| match self.history.get(*at) {
+                Some(Entry::Prompt(text)) => Some(format!("\n- {}", short(text, MAX_PROMPT))),
+                _ => None,
+            })
+            .collect();
+        if !asked.is_empty() {
+            note.push_str(" The user asked in it:");
+            let left_out = asked.len().saturating_sub(MAX_PROMPTS);
+            if left_out > 0 {
+                note.push_str(&format!("\n- ({} before these)", prompts(left_out)));
+            }
+            note.extend(asked.into_iter().skip(left_out));
+            note.push('\n');
+        }
+        note.push_str(&self.done_since(to).text());
+        let answer = gone
+            .iter()
+            .rev()
+            .find_map(|at| match self.history.get(*at) {
+                Some(Entry::Answer { text, calls, .. }) if calls.is_empty() => Some(text),
+                _ => None,
+            });
+        if let Some(answer) = answer.filter(|text| !text.trim().is_empty()) {
+            note.push_str(&format!(
+                "\nYour last answer in it: {}",
+                short(answer, MAX_ANSWER)
+            ));
+        }
+        note.push(']');
+        let first = self.history.first_prompt(to).map(title);
+        let title = match count {
+            0 => "Took the output of commands out of the context".into(),
+            _ => format!("Took {} out of the context", prompts(count)),
+        };
+        let freed = self.go_back(to, title, note);
+        Ok(match first {
+            Some(first) if count > 0 => format!(
+                "Took out {} from »{first}« on. {freed} /back undoes it.",
+                prompts(count)
+            ),
+            _ => format!("{freed} /back undoes it."),
+        })
+    }
+
+    /// `/back`
+    pub fn undo_back(&mut self) -> String {
+        let Some(to) = self.history.before_back() else {
+            return "Nothing was changed: nothing was taken out of this conversation.".into();
+        };
+        let (now, then) = (self.history.now(), self.history.path(to));
+        let without = |one: &[usize], other: &[usize]| {
+            let one: Vec<_> = one
+                .iter()
+                .filter(|at| other.binary_search(at).is_err())
+                .copied()
+                .collect();
+            self.history.prompts(&one).len()
+        };
+        let (again, out) = (without(&then, &now), without(&now, &then));
+        let done = self.done_since(to).text();
+        let note = match done.is_empty() {
+            true => String::new(),
+            false => format!("{ELSEWHERE}{done}]"),
+        };
+        let mut title = format!("Back where it was, with {} again", prompts(again));
+        if out > 0 {
+            title.push_str(&format!(" and {} taken out", prompts(out)));
+        }
+        let freed = self.go_back(to, title.clone(), note);
+        format!("{title}. {freed} /back changes to the other one again.")
+    }
+
+    /// Everything since then, also in parts that were taken out: files stay as they are.
+    fn done_since(&self, to: usize) -> Done {
+        let since = self.history.entries.get(to..).unwrap_or_default().iter();
+        let entries = since.map(|(entry, _)| &**entry);
+        Done::new(entries, &self.tools.everything(), &self.place)
+    }
+
+    /// Go on from these entries. What it says is about the size.
+    fn go_back(&mut self, to: usize, title: String, mut note: String) -> String {
+        let before = self.context.size();
+        let told = self.go_to(to);
+        // Settings of the user stay as they are now, and the model has to know them.
+        let (others, configured) = (&self.place.others, &self.place.configured);
+        for dir in others.iter().filter(|dir| !told.projects.contains(dir)) {
+            if !configured.contains(dir) {
+                let (texts, _) = context::of_project(dir, &self.place);
+                note.push_str(&format!("\n\n{}\n{texts}", project_text(dir)));
+            }
+        }
+        for dir in told.projects.iter().filter(|dir| !others.contains(dir)) {
+            let dir = dir.display();
+            note.push_str(&format!(
+                "\n\n[yach: {dir} is no project any more. Its files need a yes of the user.]"
+            ));
+        }
+        add_jobs(&mut note, &self.place.jobs);
+        let note = note.trim().to_string();
+        let id = self.aside(&title);
+        self.record(
+            &Entry::Back {
+                to,
+                title,
+                note: note.clone(),
+            },
+            true,
+        );
+        self.ended(&id, note, false);
+        // Now, since a session that is opened again takes it from there whether it is off.
+        self.tell_shell();
+        // Nothing of it was read any more.
+        self.place.seen.forget();
+        let now = self.context.size();
+        let model = self.common.models.get(self.session.settings().model);
+        self.usage(Some(now), model.and_then(|model| model.context));
+        self.freed(before)
+    }
+
+    /// Make the context as it was after these entries.
+    pub fn go_to(&mut self, to: usize) -> Told {
+        let tools = self.tools.everything();
+        let mut told = Told::default();
+        let mut context = self.context.empty();
+        for at in self.history.path(to) {
+            if let Some((entry, keep_thoughts)) = self.history.entries.get(at) {
+                context.add(entry, *keep_thoughts);
+                told.add(entry, &tools);
+            }
+        }
+        self.context = context;
+        self.now_told(&told);
+        told
+    }
+
+    /// What changed since is said before the next prompt.
+    pub fn now_told(&mut self, told: &Told) {
+        self.told_to_plan = told.to_plan;
+        self.knows_shell = !told.has_no_shell;
+        self.handed = told.handed.clone().filter(|_| !told.to_plan);
+        if self.plan != told.plan {
+            self.set_plan(told.plan.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn history(entries: Vec<Entry>) -> History {
+        let mut history = History::default();
+        for entry in entries {
+            history.add(Arc::new(entry), true);
+        }
+        history
+    }
+
+    fn prompt() -> Entry {
+        Entry::Prompt("a".into())
+    }
+
+    fn answer() -> Entry {
+        Entry::Answer {
+            text: "b".into(),
+            thoughts: String::new(),
+            field: None,
+            calls: Vec::new(),
+            model: String::new(),
+            used: None,
+            extra: None,
+        }
+    }
+
+    fn back(to: usize) -> Entry {
+        Entry::Back {
+            to,
+            title: String::new(),
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn paths() {
+        let mut all = vec![prompt(), answer(), prompt(), answer(), back(2), prompt()];
+        let path = |all: &[Entry]| history(all.to_vec()).now();
+        assert_eq!(path(&all), [0, 1, 4, 5]);
+        // To before it went back, and then to the start.
+        all.push(back(4));
+        assert_eq!(path(&all), [0, 1, 2, 3, 6]);
+        all.push(back(0));
+        assert_eq!(path(&all), [7]);
+        // To a place that comes after another one.
+        all.push(back(6));
+        assert_eq!(path(&all), [0, 1, 4, 5, 8]);
+        // A file that somebody has changed.
+        all.extend([back(usize::MAX), back(10)]);
+        assert_eq!(path(&all), [0, 1, 4, 5, 8, 9, 10]);
+    }
+
+    #[test]
+    fn what_comes_with_a_prompt() {
+        let ran = || Entry::Ran {
+            command: "c".into(),
+            text: "t".into(),
+            failed: false,
+        };
+        let note = || Entry::Note("n".into());
+        let before = |entries: Vec<Entry>| history(entries).before(-1).unwrap();
+        assert_eq!(before(vec![ran(), note(), prompt()]), 0);
+        assert_eq!(before(vec![prompt(), answer(), note(), ran(), prompt()]), 2);
+        // Nobody has answered the first one, so it is not clear whose they are.
+        assert_eq!(before(vec![prompt(), note(), ran(), prompt()]), 3);
+        // The note about what is gone stays.
+        assert_eq!(
+            before(vec![prompt(), answer(), back(0), ran(), prompt()]),
+            3
+        );
+    }
+}

@@ -627,3 +627,31 @@ fn a_cancel_while_it_merges() {
     let after = fs::read_to_string(project.cwd().join("a.txt")).unwrap();
     assert_eq!(before, after, "changed after the cancel");
 }
+
+/// What a helper brought into the project is in the note about a part that was taken out.
+#[test]
+fn forgotten_work_of_a_helper() {
+    let project = repository();
+    let (server, settings) = start(&project, |task, step, _| match (task, step) {
+        (None, 0) => vec![build("work")],
+        (Some(_), 0) => vec![read("a.txt")],
+        (Some(_), 1) => vec![edit("a.txt", "two", "2")],
+        _ => vec![Say::Text("done")],
+    });
+    let mut agent = project.agent(settings);
+    // The model starts a helper with each prompt that has nothing before it.
+    for prompt in ["go", "/forget"] {
+        agent.prompt(prompt).unwrap();
+        agent.wait_for(is_idle);
+    }
+    agent.prompt("next").unwrap();
+    agent.wait_for(is_idle);
+    let is_main = |body: &String| body.contains("\\nnext") && !body.contains("tool_calls");
+    let body = server.bodies().into_iter().find(is_main).unwrap();
+    let all = messages(&body);
+    let last = all.last().unwrap()["content"].as_str().unwrap();
+    assert!(
+        last.contains("- go\n") && last.contains("stay so: a.txt."),
+        "{last}"
+    );
+}

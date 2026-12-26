@@ -589,7 +589,8 @@ with `i` or `n`, for insert and normal mode.
 | `/find text` | Go through the places with this text, from the last one up. Unfolds what it is in. Capitals count only if there are some. |
 
 **Commands of the agent** come from it, and `/help` and Tab show them too. Our own one has `/project`,
-`/compact`, `/shell`, `/jobs`, `/mcp`, `/skills` and `/skill` (HARNESS.md, SANDBOX.md). Their answers are in
+`/compact`, `/mark`, `/forget`, `/back`, `/shell`, `/jobs`, `/mcp`, `/skills` and `/skill` (HARNESS.md,
+REWIND.md, SANDBOX.md). Their answers are in
 the transcript. Only `/compact` asks the model, for the summary, and `/skill` is a prompt.
 
 **`!command`** runs a command of the user, if the agent has the feature `run`: our own has it. It is a

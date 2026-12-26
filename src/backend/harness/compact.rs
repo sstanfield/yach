@@ -2,6 +2,8 @@
 //! place of what is old. The file of the session keeps everything, and the user still sees
 //! it. Only the model forgets.
 
+use std::path::Path;
+
 use super::client::Failure;
 use super::context::{self, Context, Room};
 use super::model::Model;
@@ -135,7 +137,13 @@ fn with_prompts(start: &str, context: &Context, keep: usize, room: Room) -> Stri
     }
 }
 
-fn add_jobs(text: &mut String, jobs: &Jobs) {
+/// When the model does not know any more that it was added.
+pub fn project_text(dir: &Path) -> String {
+    let dir = dir.display();
+    format!("[yach: the user has added the project {dir}, you may work in it.]")
+}
+
+pub fn add_jobs(text: &mut String, jobs: &Jobs) {
     let jobs = jobs.list_running();
     if !jobs.is_empty() {
         text.push_str(&format!("\n\n[yach: these run in the background:]\n{jobs}"));
@@ -221,7 +229,7 @@ impl Turns {
         self.place.seen.forget();
     }
 
-    fn freed(&self, before: u64) -> String {
+    pub fn freed(&self, before: u64) -> String {
         let now = self.context.size();
         format!("About {before} tokens before, {now} now.")
     }
@@ -302,10 +310,7 @@ impl Turns {
         // The instructions have those of the configuration, and they stay.
         for dir in others.iter().filter(|dir| !configured.contains(dir)) {
             let (texts, _) = context::of_project(dir, &self.place);
-            let dir = dir.display();
-            text.push_str(&format!(
-                "\n\n[yach: the user has added the project {dir}, you may work in it.]\n{texts}"
-            ));
+            text.push_str(&format!("\n\n{}\n{texts}", project_text(dir)));
         }
         for dir in configured.iter().filter(|dir| !others.contains(dir)) {
             let dir = dir.display();

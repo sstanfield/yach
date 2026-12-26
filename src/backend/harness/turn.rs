@@ -23,6 +23,7 @@ use super::models;
 use super::permission::{self, Decision, Mode, Rules};
 use super::places;
 use super::repair;
+use super::rewind::{History, Told};
 use super::session::{self, Call, Entry, Extra, Journal};
 use super::skills;
 use super::tools::{
@@ -71,13 +72,13 @@ const LOOP: &str = "[yach: this call gave the same result several times. Do some
 pub const PLAN: &str = "[yach: the user wants a plan first. Look at what you need, change nothing, and \
                     end with the plan.]";
 /// The same if somebody else can build it.
-const PLAN_FOR_OTHERS: &str = "[yach: the user wants a plan first. Look at what you need and change \
+pub const PLAN_FOR_OTHERS: &str = "[yach: the user wants a plan first. Look at what you need and change \
                                nothing. When the plan is complete give it to the tool hand_over. If \
                                you need to know something from the user first, ask.]";
 /// Nobody is asked, so the work would end here if the model does not use the tool.
 const HAND_OVER: &str = "[yach: if the plan is complete, give it to the tool hand_over now. If \
                          not, just say what is missing.]";
-const PLAN_ENDS: &str = "[yach: files can be changed again.]";
+pub const PLAN_ENDS: &str = "[yach: files can be changed again.]";
 
 pub const NO_SHELL: &str = "[yach: the user has turned the tool shell off. Do what you can with \
                             the other tools, and say which commands the user should run.]";
@@ -88,7 +89,7 @@ const OPEN_STEPS: &str = "[yach: your plan still has open steps. Go on with them
 const QUESTION: &str = "[yach: the user is away and does not answer. If the work is done, say so and \
                         ask nothing. If not, decide yourself, note what you assumed, and go on.]";
 
-const SHELL_AGAIN: &str = "[yach: the tool shell is there again.]";
+pub const SHELL_AGAIN: &str = "[yach: the tool shell is there again.]";
 
 /// The first words of a conversation on the side. The question follows.
 pub const ASIDE: &str = "[yach: this is a side conversation now. The one before it goes on \
@@ -117,6 +118,7 @@ pub struct Turns {
     pub place: Place,
     pub context: Context,
     pub journal: Journal,
+    pub history: History,
     pub rules: Rules,
     pub next_tool: u64,
     /// The model knows that nothing may be changed.
@@ -158,6 +160,9 @@ pub type Listed = Result<Vec<mcp::Described>, mcp::Failure>;
 pub enum Own<'a> {
     Project(&'a str),
     Compact(&'a str),
+    Mark(&'a str),
+    Forget(&'a str),
+    Back,
     Shell(&'a str),
     Jobs(&'a str),
     Mcp,
@@ -179,6 +184,9 @@ pub fn own_command(prompt: &str) -> Option<Own<'_>> {
         _ if rest.contains('\n') => None,
         super::PROJECT => Some(Own::Project(rest)),
         super::COMPACT => Some(Own::Compact(rest)),
+        super::MARK => Some(Own::Mark(rest)),
+        super::FORGET => Some(Own::Forget(rest)),
+        super::BACK if rest.is_empty() => Some(Own::Back),
         super::SHELL => Some(Own::Shell(rest)),
         super::JOBS => Some(Own::Jobs(rest)),
         super::MCP if rest.is_empty() => Some(Own::Mcp),
@@ -195,6 +203,7 @@ impl Turns {
     /// The model gets this, and the session keeps it.
     pub fn record(&mut self, entry: &Entry, keep_thoughts: bool) {
         self.context.add(entry, keep_thoughts);
+        self.history.add(Arc::new(entry.clone()), keep_thoughts);
         if let Err(why) = self.journal.add(entry) {
             self.send(AgentEvent::Warning(why));
         }
@@ -215,13 +224,14 @@ impl Turns {
     }
 
     fn user(&mut self, text: String) {
-        if !self.context.has_prompt() {
+        // A session keeps its title when it goes back to the start.
+        if !self.context.has_prompt() && !self.history.has_prompt() {
             self.title(&text);
         }
         self.record(&Entry::Prompt(text), true);
     }
 
-    fn tell_shell(&mut self) {
+    pub fn tell_shell(&mut self) {
         let has_shell = self.tools.has_shell;
         if has_shell != self.knows_shell {
             self.knows_shell = has_shell;
@@ -285,44 +295,49 @@ impl Turns {
         // Also what is turned off now.
         let everything = self.tools.everything();
         let mut tools = HashMap::new();
-        let mut plans = HashMap::new();
         // Of jobs: the calls, the last number, and whether the model thinks they run.
         let (mut jobs, mut started, mut runs) = (HashSet::new(), 0, false);
         // Helpers in the background, by their call: the task, and where they are shown.
         let mut helpers: HashMap<String, (String, ToolId)> = HashMap::new();
         let mut tasks = HashMap::new();
-        let mut handed = HashMap::new();
+        let mut told = Told::default();
         let mut used = None;
-        for entry in entries {
-            match &entry {
-                Entry::Prompt(text) if !self.context.has_prompt() => self.title(text),
+        for entry in entries.into_iter().map(Arc::new) {
+            match &*entry {
+                Entry::Prompt(text) if !self.history.has_prompt() => self.title(text),
                 Entry::Ran { command, .. } if !self.has_title => {
                     self.title(&format!("!{command}"));
                 }
                 _ => {}
             }
             // As it was when the answer came.
-            let known = match &entry {
+            let known = match &*entry {
                 Entry::Answer { model, .. } => self.common.models.find(model),
                 _ => None,
             };
             let known = known.and_then(|at| self.common.models.get(at));
             let keeps = known.map_or(keep_thoughts, |model| model.thoughts);
+            if let Entry::Back { to, .. } = &*entry {
+                told = self.go_to(*to);
+            }
             self.context.add(&entry, keeps);
-            match entry {
+            self.history.add(Arc::clone(&entry), keeps);
+            told.add(&entry, &everything);
+            if self.plan != told.plan {
+                self.set_plan(told.plan.clone());
+            }
+            match Arc::unwrap_or_clone(entry) {
                 Entry::Prompt(text) => self.text(Role::User, text),
                 // The user has not seen it then either.
-                Entry::Note(text) if [PLAN, PLAN_FOR_OTHERS].contains(&text.as_str()) => {
-                    self.told_to_plan = true;
-                    self.handed = None;
-                }
-                Entry::Note(text) if text == PLAN_ENDS => self.told_to_plan = false,
-                Entry::Note(text) if text == NO_SHELL => self.knows_shell = false,
-                Entry::Note(text) if text == SHELL_AGAIN => self.knows_shell = true,
                 Entry::Note(text) if text == JOBS_GONE => runs = false,
                 Entry::Note(_) => {}
                 // The result of the call has its name.
-                Entry::Image(_) | Entry::Unseen => {}
+                Entry::Image(_) | Entry::Unseen | Entry::Mark { .. } | Entry::Lost => {}
+                Entry::Back { title, note, .. } => {
+                    used = Some(self.context.size());
+                    let id = self.aside(&title);
+                    self.ended(&id, note, false);
+                }
                 Entry::Cleared { .. } => {
                     used = Some(self.context.size());
                     let id = self.aside(compact::CLEARED);
@@ -364,9 +379,6 @@ impl Turns {
                     for call in calls {
                         let id = self.tool_id();
                         let known = everything.known(&call.name, &call.arguments);
-                        if let Some(plan) = plan_of(&known) {
-                            plans.insert(call.id.clone(), plan);
-                        }
                         if call.name == agent::NAME {
                             tasks.insert(call.id.clone(), agent::task_in(&call.arguments));
                         }
@@ -375,8 +387,7 @@ impl Turns {
                         }
                         self.tool_event(&id, self.announced(&call.name, &call.arguments, &known));
                         if let Some(plan) = handover::plan_in(&call.name, &call.arguments) {
-                            self.text(Role::Agent, plan.clone());
-                            handed.insert(call.id.clone(), plan);
+                            self.text(Role::Agent, plan);
                         }
                         tools.insert(call.id, id);
                     }
@@ -395,11 +406,6 @@ impl Turns {
                     }
                 }
                 Entry::Result { id, text, failed } => {
-                    let agreed = text.starts_with(handover::AGREED);
-                    if let Some(plan) = handed.remove(&id).filter(|_| agreed) {
-                        self.handed = Some(plan);
-                    }
-                    let plan = plans.remove(&id).filter(|_| !failed);
                     if jobs.remove(&id) && !failed {
                         started = agent::number_in(&text).unwrap_or(0).max(started + 1);
                         runs = true;
@@ -407,14 +413,10 @@ impl Turns {
                     if let Some(id) = tools.remove(&id) {
                         self.ended(&id, text, failed);
                     }
-                    plan.into_iter().for_each(|plan| self.set_plan(plan));
                 }
             }
         }
-        if self.told_to_plan {
-            // The user agreed, and stopped it before it was built.
-            self.handed = None;
-        }
+        self.now_told(&told);
         for (id, (task, tool)) in helpers {
             self.ended(&tool, agent::GONE.into(), true);
             self.pending.push(Entry::Helper {
@@ -505,11 +507,21 @@ impl Turns {
             if !is_run
                 && !matches!(
                     command,
-                    Some(Own::Project(_) | Own::Shell(_) | Own::Jobs(_) | Own::Skills)
+                    Some(
+                        Own::Project(_)
+                            | Own::Shell(_)
+                            | Own::Jobs(_)
+                            | Own::Skills
+                            | Own::Mark(_)
+                            | Own::Forget(_)
+                            | Own::Back
+                    )
                 )
             {
                 self.wait_for_servers(&cancel);
             }
+            // The prompts that wait for an answer can be gone, or are not the last ones.
+            let goes_back = matches!(command, Some(Own::Forget(_) | Own::Back));
             let done = if is_run {
                 Some(self.run_for_user(&text, &cancel))
             } else if let Some(command) = command.filter(|_| !matches!(skill, Some(Ok(_)))) {
@@ -524,6 +536,9 @@ impl Turns {
                     }
                     Own::Shell(what) => (self.shell(what), StopReason::Done),
                     Own::Jobs(what) => (self.jobs(what), StopReason::Done),
+                    Own::Mark(rest) => (self.mark(rest), StopReason::Done),
+                    Own::Forget(rest) => (self.forget_part(rest), StopReason::Done),
+                    Own::Back => (self.undo_back(), StopReason::Done),
                     Own::Compact(focus) => self.compact_now(focus, &cancel, &mut tokens),
                 };
                 self.text(Role::Agent, said);
@@ -542,7 +557,7 @@ impl Turns {
                 self.send(AgentEvent::Warning(why));
             }
             // A command needs no model, but prompts that were kept wait for an answer.
-            let is_all = !has_kept || cancel.is_cancelled();
+            let is_all = !has_kept || goes_back || cancel.is_cancelled();
             let reason =
                 if let Some(reason) = done.filter(|reason| is_all || *reason != StopReason::Done) {
                     self.session.end_turn(false);
@@ -1247,7 +1262,7 @@ impl Turns {
         }
     }
 
-    fn set_plan(&mut self, plan: Vec<PlanEntry>) {
+    pub fn set_plan(&mut self, plan: Vec<PlanEntry>) {
         self.plan = plan;
         self.has_planned = true;
         self.send(AgentEvent::Plan {

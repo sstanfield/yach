@@ -172,6 +172,11 @@ impl Context {
         }
     }
 
+    /// The same instructions and tools, and nothing said.
+    pub fn empty(&self) -> Self {
+        Self::new(self.system.clone(), self.tools.clone())
+    }
+
     /// Other tools from now on. The server has to read everything again.
     pub fn set_tools(&mut self, tools: Value) {
         self.fixed = self.system.len() + tools.to_string().len();
@@ -190,7 +195,14 @@ impl Context {
                 self.close();
                 self.user(text);
             }
-            Entry::Project { .. } => {}
+            Entry::Project { .. } | Entry::Mark { .. } | Entry::Lost => {}
+            // What is before it was taken out already, only the note is new.
+            Entry::Back { note, .. } => {
+                self.close();
+                if !note.is_empty() {
+                    self.user(note);
+                }
+            }
             Entry::Ran { command, text, .. } => {
                 self.close();
                 self.user(&format!(

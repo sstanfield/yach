@@ -516,6 +516,7 @@ text of a command or a path is never changed.**
   long as an answer still fits. What was before them goes first. Not after the server has refused them, or with
   `/compact`.
 - `/compact [what matters most]` makes a summary at any time.
+- `/forget`, `/mark` and `/back` take a part out and bring it back: [REWIND.md](REWIND.md).
 - **The user sees everything,** also what the model has forgotten, and a line where room was made
   with the summary in it. The session file has all of it too, with `cleared` and `summary` as
   entries that say how many of the last messages stay. So a session that is opened again goes on
@@ -616,7 +617,7 @@ of the model.
 
 One file for each session with one JSON object on a line, only ever appended to: `meta`,
 `prompt`, `note` (what yach told the model), `answer` with its calls, `result`, `project`,
-`cleared` and `summary` (4.4), `image` and `unseen` (one that the server did not take), `helper`, the
+`cleared` and `summary` (4.4), `mark` and `back` (REWIND.md), `image` and `unseen` (one that the server did not take), `helper`, the
 answer of one in the background, and `ran`, a command of the user. An answer is written before its calls run. A line that is cut off by a crash is
 ignored, and a call without a result gets one that says that nobody knows whether it ran.
 Loading sends the usual events, so `/sessions` and `--resume` work as they are. Mode 0600, as
@@ -762,6 +763,7 @@ backend/
     turn.rs       the loop
     context.rs    messages, their size, what is left out, prompt
     compact.rs    when room is made, and the summary. summary.md is the question for it
+    rewind.rs     marks, /forget and /back, and the note about what was taken out
     agent.rs      helpers: threads, limits and their loop. agent.md are their instructions
     writer.rs     a helper that writes: instructions (writer.md), and what it brings back
     copy.rs       its copy of the project: a worktree or a plain one, merge, clean up

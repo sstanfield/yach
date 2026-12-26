@@ -169,9 +169,8 @@ impl Writer {
         let mut text = match merge.changes.as_slice() {
             [] => "[yach: nothing new came into the project from it.".to_string(),
             changes => format!(
-                "[yach: its changes are in the project now, not committed: {}. You have not seen \
-                 them: read a file before you change it. Other work can have changed what they \
-                 rely on, so build and test it all.",
+                "[yach: {CHANGED}{}{CHANGED_END}: read a file before you change it. Other work can \
+                 have changed what they rely on, so build and test it all.",
                 self.list(changes)
             ),
         };
@@ -192,6 +191,10 @@ impl Writer {
         text
     }
 }
+
+/// Around the list of files in a report.
+pub const CHANGED: &str = "its changes are in the project now, not committed: ";
+pub const CHANGED_END: &str = ". You have not seen them";
 
 const AGAIN: &str = "Your changes are not in the project yet: others have changed the same places \
                      there since you started. Your copy has the new state of all other files now. \

@@ -19,6 +19,7 @@ pub mod models;
 mod permission;
 mod places;
 mod repair;
+mod rewind;
 pub mod sandbox;
 mod session;
 mod skills;
@@ -718,6 +719,7 @@ impl HarnessBackend {
                 starting: Vec::new(),
                 servers: Vec::new(),
                 pending: Vec::new(),
+                history: rewind::History::default(),
                 is_side: false,
                 id: id.clone(),
                 session: Arc::clone(&session),
@@ -758,6 +760,24 @@ impl HarnessBackend {
                         name: COMPACT.into(),
                         description: "replace the older conversation with a summary".into(),
                         hint: Some("[what matters most]".into()),
+                    },
+                    AgentCommand {
+                        name: MARK.into(),
+                        description: "remember this place in the conversation, or an earlier one"
+                            .into(),
+                        hint: Some("[NAME] [-2]".into()),
+                    },
+                    AgentCommand {
+                        name: FORGET.into(),
+                        description: "take the last prompt out of the context, or all since a \
+                                      mark; files stay as they are"
+                            .into(),
+                        hint: Some("[NAME or -2]".into()),
+                    },
+                    AgentCommand {
+                        name: BACK.into(),
+                        description: "undo the last /forget, and the other way round".into(),
+                        hint: None,
                     },
                     AgentCommand {
                         name: SHELL.into(),
@@ -844,6 +864,7 @@ impl HarnessBackend {
                 starting: Vec::new(),
                 servers: Vec::new(),
                 pending: Vec::new(),
+                history: rewind::History::default(),
                 is_side: true,
                 client: client::Client {
                     id: id.clone(),
@@ -900,6 +921,9 @@ const STOPPED_BY_USER: &str = "The user has stopped it before it was done. Do no
 /// The commands that a session does itself.
 const PROJECT: &str = "project";
 const COMPACT: &str = "compact";
+const MARK: &str = "mark";
+const FORGET: &str = "forget";
+const BACK: &str = "back";
 const SHELL: &str = "shell";
 const MCP: &str = "mcp";
 const JOBS: &str = "jobs";

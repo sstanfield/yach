@@ -96,6 +96,19 @@ pub enum Entry {
     Cleared { keep: usize },
     /// This took the place of everything before the last `keep` messages.
     Summary { text: String, keep: usize },
+    /// The user wants to find the place after the first `to` entries again. Without a name it is
+    /// the start of something that will be taken out.
+    Mark { name: String, to: usize },
+    /// The conversation goes on after the first `to` entries, with this note.
+    Back {
+        to: usize,
+        /// For the user.
+        title: String,
+        /// Empty if there is nothing to say.
+        note: String,
+    },
+    /// A line that cannot be read, or that a newer yach wrote. It keeps the numbers right.
+    Lost,
 }
 
 impl Entry {
@@ -143,6 +156,11 @@ impl Entry {
             Self::Summary { text, keep } => {
                 json!({"type": "summary", "text": text, "keep": keep})
             }
+            Self::Mark { name, to } => json!({"type": "mark", "text": name, "to": to}),
+            Self::Back { to, title, note } => {
+                json!({"type": "back", "text": note, "to": to, "title": title})
+            }
+            Self::Lost => json!({"type": "lost", "text": ""}),
             Self::Result { id, text, failed } => {
                 json!({"type": "result", "id": id, "text": text, "failed": failed})
             }
@@ -153,7 +171,8 @@ impl Entry {
     fn from_json(value: &Value) -> Option<Self> {
         let of = |value: &Value, name: &str| Some(value.get(name)?.as_str()?.to_string());
         let text = of(value, "text")?;
-        let keep = || usize::try_from(value.get("keep")?.as_u64()?).ok();
+        let number = |name: &str| usize::try_from(value.get(name)?.as_u64()?).ok();
+        let keep = || number("keep");
         Some(match value.get("type")?.as_str()? {
             "prompt" => Self::Prompt(text),
             "note" => Self::Note(text),
@@ -178,6 +197,15 @@ impl Entry {
             "summary" => Self::Summary {
                 text,
                 keep: keep()?,
+            },
+            "mark" => Self::Mark {
+                name: text,
+                to: number("to")?,
+            },
+            "back" => Self::Back {
+                to: number("to")?,
+                title: of(value, "title")?,
+                note: text,
             },
             "project" => Self::Project {
                 dir: text.into(),
@@ -358,7 +386,9 @@ impl Journal {
         }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(failed)?;
-        let mut lines = bytes.split(|b| *b == b'\n');
+        // The number of an entry is its line, so each one counts.
+        let all = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        let mut lines = all.split(|b| *b == b'\n');
         let meta = lines.next().and_then(parse);
         let version = meta.as_ref().and_then(|meta| meta.get("version")?.as_u64());
         if version.is_some_and(|version| version > VERSION) {
@@ -375,7 +405,8 @@ impl Journal {
             // A line that cannot be read is left out: results without a call are not used,
             // and a call without a result gets one.
             entries: lines
-                .filter_map(|line| Entry::from_json(&parse(line)?))
+                .map(|line| parse(line).as_ref().and_then(Entry::from_json))
+                .map(|entry| entry.unwrap_or(Entry::Lost))
                 .collect(),
             journal: Self {
                 dir: Some(dir.into()),
@@ -670,7 +701,9 @@ mod tests {
                 mut journal,
                 entries: found,
             } = loaded.unwrap();
-            assert!(entries().starts_with(&found), "{end}: {found:?}");
+            // The line that was cut keeps its number.
+            let good = found.strip_suffix(&[Entry::Lost]).unwrap_or(&found);
+            assert!(entries().starts_with(good), "{end}: {found:?}");
             // Every line that is whole counts.
             let lines = whole[..end].iter().filter(|b| **b == b'\n').count();
             assert!(found.len() + 1 >= lines, "{end}");
