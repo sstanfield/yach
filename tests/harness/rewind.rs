@@ -305,13 +305,6 @@ fn what_belongs_to_a_prompt() {
     assert!(before.len() == 3 && !last.contains("LOUD") && last.contains("One command ran"));
 }
 
-fn marked(events: &[AgentEvent]) -> Option<Option<u64>> {
-    events.iter().rev().find_map(|event| match event {
-        AgentEvent::Usage { usage, .. } => Some(usage.mark),
-        _ => None,
-    })
-}
-
 /// `/once` leaves only a note when it is done, also with a skill. If it was stopped it stays.
 #[test]
 fn only_once() {
@@ -382,26 +375,45 @@ fn only_once() {
 #[test]
 fn the_size_of_a_side_quest() {
     let project = Project::new();
-    let (_server, settings) = start(&project);
+    let server = steps(vec![vec![Say::Text("a"), Say::Count(3_000)]; 9]);
+    let settings = || {
+        let mut settings = server.settings();
+        settings.sessions = Some(project.0.join("sessions"));
+        settings
+    };
+    let sizes = |events: &[AgentEvent]| {
+        let usage = events.iter().rev().find_map(|event| match event {
+            AgentEvent::Usage { usage, .. } => Some(usage.clone()),
+            _ => None,
+        });
+        let usage = usage.unwrap();
+        (usage.used.unwrap(), usage.mark)
+    };
     let mut agent = project.agent(settings());
     let said = |agent: &mut Agent, text: &str| {
         agent.prompt(text).unwrap();
-        marked(&agent.turn().0)
+        sizes(&agent.turn().0)
     };
     say(&mut agent, "one");
-    let mark = said(&mut agent, "/mark").unwrap();
-    assert!(mark.is_some());
-    assert_eq!(said(&mut agent, "two"), Some(mark));
+    let (used, mark) = said(&mut agent, "/mark");
+    assert_eq!(mark, Some(used), "nothing came since");
+    let (used, mark) = said(&mut agent, &"word ".repeat(2_000));
+    let live = mark.unwrap();
+    assert!(
+        used == 3_010 && (500..2_000).contains(&live),
+        "{used} {live}"
+    );
     let id = agent.session.clone();
     drop(agent);
     let mut agent = project.agent(settings());
-    let mut events = load(&mut agent, &id, project.cwd());
-    events.retain(|event| matches!(event, AgentEvent::Usage { .. }));
+    let (used, mark) = sizes(&load(&mut agent, &id, project.cwd()));
     agent.session = id;
-    assert_eq!(said(&mut agent, "three"), Some(mark));
-    assert_eq!(marked(&events), Some(mark));
-    assert_eq!(said(&mut agent, "/forget"), Some(None));
-    assert_eq!(said(&mut agent, "/back"), Some(mark));
+    assert!(
+        used == 3_010 && mark.unwrap().abs_diff(live) < 20,
+        "{used} {mark:?} {live}"
+    );
+    assert_eq!(said(&mut agent, "/forget").1, None);
+    assert!(said(&mut agent, "/back").1.is_some());
 }
 
 /// The mark in the status line. A click only types the command.
@@ -577,6 +589,68 @@ fn rewinds_in_a_terminal() {
     t.wait_for("> second question");
 }
 
+/// The list comes when the agent has time for it, and then it may not take what the user types.
+#[test]
+fn the_list_does_not_disturb() {
+    skip_without_tmux!();
+    let project = Project::new();
+    let (server, _) = start(&project);
+    let t = Tmux::new((100, 30), &in_shell(&project, &server));
+    t.wait_for("idle");
+    t.prompt("first question");
+    t.wait_for("an answer");
+    t.prompt("!sleep 1.5");
+    t.wait_for("sleep 1.5");
+    t.prompt("/rewind");
+    t.typed("I write");
+    let screen = t.wait_for("The list of /rewind is not shown now");
+    assert!(!screen.contains("Go back to before"), "{screen}");
+    t.typed(" on");
+    t.wait_for("> I write on");
+}
+
+/// Its numbers are not right any more when something else was done after it.
+#[test]
+fn the_list_closes() {
+    skip_without_tmux!();
+    let project = Project::new();
+    let (server, _) = start(&project);
+    let t = Tmux::new((100, 30), &in_shell(&project, &server));
+    t.wait_for("idle");
+    t.prompt("first question");
+    t.wait_for("an answer");
+    t.prompt("!sleep 1.5");
+    t.wait_for("sleep 1.5");
+    t.prompt("/rewind");
+    t.prompt("second question");
+    t.wait_for("❯ second question");
+    let screen = t.wait_for("idle");
+    assert!(!screen.contains("Go back to before"), "{screen}");
+    t.typed("free");
+    t.wait_for("> free");
+}
+
+/// The server counts less than yach guesses. The mark is in the same measure as the rest.
+#[test]
+fn the_mark_has_the_right_size() {
+    let project = Project::new();
+    let server = steps(vec![vec![Say::Text("a"), Say::Count(3_000)]; 9]);
+    let mut agent = project.agent(server.settings());
+    say(&mut agent, "/mark");
+    agent.prompt(&"word ".repeat(2_000)).unwrap();
+    let events = agent.wait_for(is_idle);
+    let usage = events.iter().rev().find_map(|event| match event {
+        AgentEvent::Usage { usage, .. } => Some(usage.clone()),
+        _ => None,
+    });
+    let usage = usage.unwrap();
+    let (used, mark) = (usage.used.unwrap(), usage.mark.unwrap());
+    assert!(
+        used == 3_010 && (500..1_500).contains(&mark),
+        "{used} {mark}"
+    );
+}
+
 /// A prompt that came while the model worked has a place of its own.
 #[test]
 fn a_prompt_in_between() {
@@ -623,7 +697,7 @@ fn a_command_in_the_background() {
 /// its result.
 #[test]
 fn any_order() {
-    const DO: [&str; 22] = [
+    const DO: [&str; 26] = [
         "a question",
         "another\none",
         "write a.txt A",
@@ -646,12 +720,17 @@ fn any_order() {
         "/compact",
         "/shell off",
         "/shell on",
+        "/project add ../other",
+        "/project remove ../other",
+        "/mark -1",
+        "/back",
     ];
     let count: u64 = std::env::var("COUNT").map_or(12, |count| count.parse().unwrap());
     let first: u64 = std::env::var("SEED").map_or(1, |seed| seed.parse().unwrap());
     for seed in first..first + count {
         let project = Project::new();
         let (server, settings) = start(&project);
+        fs::create_dir(project.0.join("other")).unwrap();
         let mut agent = project.agent(settings());
         let mut random = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut next = |most: usize| {
@@ -685,4 +764,302 @@ fn any_order() {
             );
         }
     }
+}
+
+fn all(agent: &mut Agent, prompts: &[&str]) {
+    for prompt in prompts {
+        say(agent, prompt);
+    }
+}
+
+fn opened(project: &Project, settings: Settings, agent: Agent) -> Agent {
+    let id = agent.session.clone();
+    drop(agent);
+    let mut agent = project.agent(settings);
+    load(&mut agent, &id, project.cwd());
+    agent.session = id;
+    agent
+}
+
+/// The second job at a mark is not called by the name of the first, and what the user wanted to
+/// keep of that is still there.
+#[test]
+fn a_mark_is_used_again() {
+    let project = Project::new();
+    let (server, settings) = start(&project);
+    let mut agent = project.agent(settings());
+    all(&mut agent, &["first", "/mark base", "old job"]);
+    say(&mut agent, "/forget base: what we decided");
+    say(&mut agent, "new job");
+    let said = say(&mut agent, "/forget base: all");
+    assert!(said.contains("1 prompt from »new job«"), "{said}");
+    let asked = server.bodies().last().unwrap().clone();
+    assert!(asked.contains("The part starts with: new job"), "{asked}");
+    let mut agent = opened(&project, settings(), agent);
+    all(&mut agent, &["third job", "/forget base"]);
+    let (before, last) = before_and_last(&server, &mut agent, "next");
+    assert_eq!(before.len(), 3, "{before:?}");
+    assert_eq!(last.matches("THE NOTE").count(), 2, "{last}");
+}
+
+/// To say one prompt of a side quest in another way does not end it.
+#[test]
+fn the_mark_stays() {
+    let project = Project::new();
+    let (_server, settings) = start(&project);
+    for (first, then, count) in [
+        (&["/mark", "a"][..], &["/rewind -1", "b", "c"][..], 2),
+        (&["/mark -2", "a"], &["/forget -1"], 2),
+        // The mark goes with this one, but not its place.
+        (&["/mark -2"], &["/forget -1", "b"], 2),
+    ] {
+        let mut agent = project.agent(settings());
+        all(&mut agent, &["one", "two", "three"]);
+        all(&mut agent, first);
+        all(&mut agent, then);
+        let mut agent = opened(&project, settings(), agent);
+        let said = say(&mut agent, "/forget");
+        assert!(
+            said.contains(&format!("Took out {count} prompts")),
+            "{first:?}: {said}"
+        );
+        let said = say(&mut agent, "/forget");
+        assert!(said.contains("Took out 1 prompt"), "it is closed: {said}");
+    }
+}
+
+/// Text of the user may have lines, and a mistake is not sent to the model.
+#[test]
+fn lines_and_mistakes() {
+    let project = Project::new();
+    let (server, settings) = start(&project);
+    let mut agent = project.agent(settings());
+    all(&mut agent, &["one", "two", "three", "/mark x -1"]);
+    let count = server.bodies().len();
+    let said = say(&mut agent, "/back 2");
+    assert!(said.contains("Nothing was changed"), "{said}");
+    assert_eq!(server.bodies().len(), count);
+    let said = say(&mut agent, "/forget x: this\nand that");
+    assert!(said.contains("Took out 1 prompt"), "{said}");
+    let said = say(&mut agent, "/forget: this\nand that");
+    assert!(said.contains("Took out 1 prompt"), "{said}");
+}
+
+/// The user stopped it in the middle of a side quest, and that is not what should go.
+#[test]
+fn a_stopped_once_says_how_it_goes() {
+    let project = Project::new();
+    let (_server, settings) = start(&project);
+    let mut agent = project.agent(settings());
+    all(&mut agent, &["one", "/mark", "important"]);
+    agent.prompt("/once run sleep 20").unwrap();
+    agent.wait_for(|event| format!("{event:?}").contains("Running"));
+    agent.cancel();
+    let events = agent.wait_for(is_idle);
+    assert!(
+        format!("{events:?}").contains("/forget -1 takes it out"),
+        "{events:?}"
+    );
+}
+
+/// The model sees that it started, so it has to know that it is over.
+#[test]
+fn a_job_that_ended_meanwhile() {
+    let project = Project::new();
+    let (server, settings) = start(&project);
+    let mut agent = project.agent(settings());
+    all(
+        &mut agent,
+        &["one", "job", "/mark", "/jobs stop 1", "two", "/forget"],
+    );
+    let (_, last) = before_and_last(&server, &mut agent, "three");
+    assert_eq!(last.matches("job 1 (").count(), 1, "{last}");
+    assert!(last.contains("has ended: "), "{last}");
+    // Once is enough, it is before the place then.
+    all(&mut agent, &["/forget -1", "/once x", "four"]);
+    let body = server.bodies().last().unwrap().clone();
+    assert_eq!(body.matches("has ended: ").count(), 1, "{body}");
+
+    // The same when yach was started again meanwhile.
+    say(&mut agent, "job");
+    let mut agent = opened(&project, settings(), agent);
+    for prompts in [&["five"][..], &["/forget -1", "six"]] {
+        all(&mut agent, prompts);
+        let body = server.bodies().last().unwrap().clone();
+        assert_eq!(body.matches("are not known any more").count(), 1, "{body}");
+    }
+}
+
+/// The helper has started before the part that goes, and answered in it.
+#[test]
+fn the_answer_of_a_helper_stays() {
+    let project = Project::new();
+    let go = Arc::new(AtomicUsize::new(0));
+    let (may_go, next) = (Arc::clone(&go), AtomicUsize::new(0));
+    let server = ModelServer::start(move |request| {
+        if is_helper(&request.to_string()) {
+            while may_go.load(Ordering::Relaxed) == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return vec![Say::Text("FOUND")];
+        }
+        match next.fetch_add(1, Ordering::SeqCst) {
+            0 => vec![in_background("Look for it."), shell("sleep 0.5")],
+            1 => {
+                may_go.store(1, Ordering::Relaxed);
+                vec![Say::Text("I wait")]
+            }
+            _ => vec![Say::Text("end")],
+        }
+    });
+    let mut settings = server.settings();
+    settings.mode = Mode::Auto;
+    let mut agent = project.agent(settings);
+    agent.prompt("go").unwrap();
+    agent.wait_for(|event| format!("{event:?}").contains("sleep 0.5"));
+    let session = agent.session.clone();
+    agent.submit(Command::Steer {
+        session,
+        id: SteerId(1),
+        text: "and quick".into(),
+    });
+    agent.wait_for(is_idle);
+    say(&mut agent, "/forget -1");
+    say(&mut agent, "next");
+    let body = server.bodies().last().unwrap().clone();
+    check_history(&body);
+    assert!(!body.contains("I wait"), "{body}");
+    assert_eq!(body.matches("FOUND").count(), 1, "{body}");
+}
+
+/// yach does not know what a tool of the user does, or a write that it did not see end. What was
+/// refused did nothing.
+#[test]
+fn what_may_have_changed() {
+    let project = Project::new();
+    let server = ModelServer::start(|request| match last(request) {
+        ("user", text) if text.ends_with("format") => vec![Say::call("fmt", "{}")],
+        ("user", text) if text.ends_with("look") => vec![Say::call("look", "{}")],
+        ("user", text) if text.ends_with("touch") => vec![shell("touch x")],
+        ("user", text) if text.ends_with("write") => vec![write("a.txt", "A")],
+        _ => vec![Say::Text("an answer")],
+    });
+    let settings = || {
+        let mut settings = server.settings();
+        settings.sessions = Some(project.0.join("sessions"));
+        for name in ["fmt", "look"] {
+            let mut own = yach::backend::harness::ToolEntry::new(name, vec!["true".into()]);
+            (own.asks, own.in_sandbox) = (false, false);
+            if name == "look" {
+                own.kind = ToolKind::Read;
+            }
+            settings.tools.push(own);
+        }
+        settings
+    };
+    let mut agent = project.agent(settings());
+    all(&mut agent, &["one", "look"]);
+    say(&mut agent, "/rewind -1");
+    assert_eq!(before_and_last(&server, &mut agent, "two").1, "two");
+    all(&mut agent, &["format", "format", "/rewind -2"]);
+    let (_, text) = before_and_last(&server, &mut agent, "three");
+    assert!(
+        text.contains("may have changed more too: fmt (2 times)."),
+        "{text}"
+    );
+
+    set_mode(&mut agent, "ask");
+    agent.prompt("touch").unwrap();
+    let events = agent.wait_for(is_question);
+    let Some(AgentEvent::Permission { request, .. }) = events.last() else {
+        unreachable!()
+    };
+    agent.answer(*request, "no").unwrap();
+    agent.wait_for(is_idle);
+    say(&mut agent, "/forget");
+    let (_, text) = before_and_last(&server, &mut agent, "four");
+    assert!(!text.contains("command"), "{text}");
+
+    set_mode(&mut agent, "edit");
+    say(&mut agent, "write");
+    let id = agent.session.clone();
+    drop(agent);
+    let file = project.0.join("sessions").join(format!("{}.jsonl", id.0));
+    let text = fs::read_to_string(&file).unwrap();
+    let mut lines: Vec<_> = text.lines().collect();
+    let at = lines
+        .iter()
+        .rposition(|line| line.contains("\"type\":\"result\""))
+        .unwrap();
+    lines.truncate(at);
+    fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let mut agent = project.agent(settings());
+    load(&mut agent, &id, project.cwd());
+    agent.session = id;
+    say(&mut agent, "/forget");
+    let (_, text) = before_and_last(&server, &mut agent, "five");
+    assert!(text.contains("they stay so: a.txt."), "{text}");
+}
+
+/// Projects are said once, and also when one of the configuration is not one any more.
+#[test]
+fn projects_are_said_once() {
+    let project = Project::new();
+    let (server, settings) = start(&project);
+    for name in ["other", "third"] {
+        fs::create_dir(project.0.join(name)).unwrap();
+        fs::write(
+            project.0.join(name).join("AGENTS.md"),
+            format!("Rules of {name}."),
+        )
+        .unwrap();
+    }
+    let settings = || {
+        let mut settings = settings();
+        settings.write = vec![project.0.join("third").display().to_string()];
+        settings
+    };
+    let mut agent = project.agent(settings());
+    all(
+        &mut agent,
+        &["one", "/mark", "/project add ../other", "two", "/forget"],
+    );
+    all(&mut agent, &["/once x", "/once y", "three"]);
+    let body = server.bodies().last().unwrap().clone();
+    assert_eq!(body.matches("Rules of other.").count(), 1, "{body}");
+    let gone = "third is no project any more";
+    all(
+        &mut agent,
+        &["/project remove ../third", "four", "/forget", "/once z"],
+    );
+    let mut agent = opened(&project, settings(), agent);
+    say(&mut agent, "five");
+    let body = server.bodies().last().unwrap().clone();
+    assert_eq!(body.matches(gone).count(), 1, "{body}");
+}
+
+/// A line that nobody can read keeps its number, or all places after it would be other ones.
+#[test]
+fn a_damaged_line() {
+    let project = Project::new();
+    let (server, settings) = start(&project);
+    let mut agent = project.agent(settings());
+    all(&mut agent, &["one", "two", "three", "/forget -1"]);
+    let id = agent.session.clone();
+    drop(agent);
+    let file = project.0.join("sessions").join(format!("{}.jsonl", id.0));
+    let text = fs::read_to_string(&file).unwrap();
+    let mut lines: Vec<_> = text.lines().collect();
+    lines[2] = "{broken";
+    fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let mut agent = project.agent(settings());
+    load(&mut agent, &id, project.cwd());
+    agent.session = id;
+    let (before, last) = before_and_last(&server, &mut agent, "four");
+    let before = format!("{before:?}");
+    assert!(
+        before.contains("two") && !before.contains("three"),
+        "{before}"
+    );
+    assert!(last.contains("- three"), "{last}");
 }

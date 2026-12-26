@@ -224,8 +224,7 @@ impl Jobs {
         let id = one.id;
         if one.wait(FIRST_LOOK, |now| now.end.is_some()).end.is_none() {
             return Ok(format!(
-                "Started in the background as job {id}. The tool job reads its output, waits for \
-                 it and stops it."
+                "{STARTED} as job {id}. The tool job reads its output, waits for it and stops it."
             ));
         }
         let text = self.look(id, Duration::ZERO, &Cancel::default(), &|| false, place)?;
@@ -296,16 +295,22 @@ impl Jobs {
         self.all().into_iter().filter(runs).map(line).collect()
     }
 
+    /// What the model was told about the end of one. `None` if there is no such job, and nothing
+    /// in it if it still runs, or if that is still to be told.
+    pub fn told_end(&self, id: usize) -> Option<Option<String>> {
+        let one = self.find(id).ok()?;
+        let now = lock(&one.now);
+        let end = now.end.as_ref().filter(|_| now.is_told);
+        Some(end.map(|end| ended(id, &one.name(), end)))
+    }
+
     /// Notes about those that have ended, each one once.
     pub fn news(&self) -> Vec<String> {
         let news = |one: Arc<Background>| {
             let mut now = lock(&one.now);
             let end = now.end.clone().filter(|_| !now.is_told)?;
             now.is_told = true;
-            let (id, name) = (one.id, one.name());
-            Some(format!(
-                "[yach: job {id} ({name}) has ended: {end}. The tool job reads its last output.]"
-            ))
+            Some(ended(one.id, &one.name(), &end))
         };
         self.all().into_iter().filter_map(news).collect()
     }
@@ -340,6 +345,30 @@ impl Drop for Jobs {
             let _ = thread.join();
         }
     }
+}
+
+/// How the result of a call starts that goes on.
+pub const STARTED: &str = "Started in the background";
+
+/// Before the list of [`Jobs::list_running`].
+pub const LISTED: &str = "[yach: these run in the background:]";
+
+const JOB: &str = "[yach: job ";
+
+fn ended(id: usize, name: &str, end: &str) -> String {
+    format!("{JOB}{id} ({name}) has ended: {end}. The tool job reads its last output.]")
+}
+
+/// The number in such a note.
+pub fn ended_in(note: &str) -> Option<usize> {
+    note.strip_prefix(JOB)?.split_once(' ')?.0.parse().ok()
+}
+
+/// The numbers in a text that has the list.
+pub fn listed_in(text: &str) -> impl Iterator<Item = usize> {
+    let list = text.split_once(LISTED).map_or("", |(_, list)| list);
+    let lines = list.trim_start().lines();
+    lines.map_while(|line| line.strip_prefix("- job ")?.split_once(':')?.0.parse().ok())
 }
 
 pub struct JobTool(Spec);

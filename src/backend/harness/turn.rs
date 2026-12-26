@@ -107,7 +107,7 @@ const NOT_ONCE: &str = "Nothing was done: use /once PROMPT or /once /skill NAME.
                         context when it is done.";
 const NOT_ASIDE: &str = "Not here: this command is for the main conversation.";
 
-const JOBS_GONE: &str = "[yach: the program was started again. The jobs that ran in the background \
+pub const JOBS_GONE: &str = "[yach: the program was started again. The jobs that ran in the background \
                          are not known any more. They have ended, unless the program crashed: \
                          then some may still run.]";
 
@@ -121,8 +121,8 @@ pub struct Turns {
     pub context: Context,
     pub journal: Journal,
     pub history: History,
-    /// The tokens before the open mark.
-    pub marked: Option<u64>,
+    /// The bytes of a request before the open mark.
+    pub marked: Option<usize>,
     pub rules: Rules,
     pub next_tool: u64,
     /// The model knows that nothing may be changed.
@@ -168,7 +168,7 @@ pub enum Own<'a> {
     Forget(&'a str),
     Once(&'a str),
     Rewind(&'a str),
-    Back,
+    Back(&'a str),
     Shell(&'a str),
     Jobs(&'a str),
     Mcp,
@@ -189,12 +189,13 @@ pub fn own_command(prompt: &str) -> Option<Own<'_>> {
         super::ONCE => return Some(Own::Once(after)),
         _ => {}
     }
-    // The colon belongs to what follows.
+    // The colon belongs to what follows, and that may have several lines.
     if let Some(rest) = prompt.strip_prefix(super::FORGET)
-        && rest.starts_with(':')
-        && !rest.contains('\n')
+        && rest.starts_with([' ', ':'])
+        && let Some((target, _)) = rest.split_once(':')
+        && !target.contains('\n')
     {
-        return Some(Own::Forget(rest));
+        return Some(Own::Forget(rest.trim_start()));
     }
     match name {
         _ if rest.contains('\n') => None,
@@ -203,7 +204,7 @@ pub fn own_command(prompt: &str) -> Option<Own<'_>> {
         super::MARK => Some(Own::Mark(rest)),
         super::FORGET => Some(Own::Forget(rest)),
         super::REWIND => Some(Own::Rewind(rest)),
-        super::BACK if rest.is_empty() => Some(Own::Back),
+        super::BACK => Some(Own::Back(rest)),
         super::SHELL => Some(Own::Shell(rest)),
         super::JOBS => Some(Own::Jobs(rest)),
         super::MCP if rest.is_empty() => Some(Own::Mcp),
@@ -317,8 +318,12 @@ impl Turns {
         // Helpers in the background, by their call: the task, and where they are shown.
         let mut helpers: HashMap<String, (String, ToolId)> = HashMap::new();
         let mut tasks = HashMap::new();
-        let mut told = Told::default();
-        let mut used = None;
+        let mut told = Told::new(&self.place);
+        // After each entry. The context is made at the end: with many ways back it would be made
+        // again for each of them.
+        let mut plans: Vec<Arc<Vec<PlanEntry>>> = Vec::new();
+        // What the server has counted, and whether the context was changed after that.
+        let (mut used, mut is_changed) = (None, false);
         for entry in entries.into_iter().map(Arc::new) {
             match &*entry {
                 Entry::Prompt(text) if !self.history.has_prompt() => self.title(text),
@@ -335,14 +340,20 @@ impl Turns {
             let known = known.and_then(|at| self.common.models.get(at));
             let keeps = known.map_or(keep_thoughts, |model| model.thoughts);
             if let Entry::Back { to, .. } = &*entry {
-                told = self.go_to(*to);
+                let plan = to
+                    .checked_sub(1)
+                    .and_then(|at| plans.get(at.min(plans.len().checked_sub(1)?)));
+                told.plan = plan.map_or_else(Vec::new, |plan| plan.to_vec());
             }
-            self.context.add(&entry, keeps);
             self.history.add(Arc::clone(&entry), keeps);
             told.add(&entry, &everything);
             if self.plan != told.plan {
                 self.set_plan(told.plan.clone());
             }
+            plans.push(match plans.last() {
+                Some(last) if **last == told.plan => Arc::clone(last),
+                _ => Arc::new(told.plan.clone()),
+            });
             match Arc::unwrap_or_clone(entry) {
                 Entry::Prompt(text) => self.text(Role::User, text),
                 // The user has not seen it then either.
@@ -351,17 +362,17 @@ impl Turns {
                 // The result of the call has its name.
                 Entry::Image(_) | Entry::Unseen | Entry::Mark { .. } | Entry::Lost => {}
                 Entry::Back { title, note, .. } => {
-                    used = Some(self.context.size());
+                    (used, is_changed) = (None, true);
                     let id = self.aside(&title);
                     self.ended(&id, note, false);
                 }
                 Entry::Cleared { .. } => {
-                    used = Some(self.context.size());
+                    (used, is_changed) = (None, true);
                     let id = self.aside(compact::CLEARED);
                     self.ended(&id, String::new(), false);
                 }
                 Entry::Summary { text, .. } => {
-                    used = Some(self.context.size());
+                    (used, is_changed) = (None, true);
                     let id = self.aside(match text.starts_with(compact::HANDED) {
                         true => compact::ONLY_PLAN,
                         false => compact::SUMMARY,
@@ -433,7 +444,7 @@ impl Turns {
                 }
             }
         }
-        self.now_told(&told);
+        self.go_to(self.history.len());
         for (id, (task, tool)) in helpers {
             self.ended(&tool, agent::GONE.into(), true);
             self.pending.push(Entry::Helper {
@@ -467,6 +478,9 @@ impl Turns {
             self.ended(&id, LOST.into(), true);
         }
         let model = self.common.models.get(self.session.settings().model);
+        // Without a count there may still be a mark to show.
+        let used =
+            used.or_else(|| (is_changed || self.marked.is_some()).then(|| self.context.size()));
         self.usage(used, model.and_then(|model| model.context));
         for dir in std::mem::take(&mut self.place.others) {
             // As it is now: it may have become a link, or be gone.
@@ -543,14 +557,17 @@ impl Turns {
                             | Own::Skills
                             | Own::Mark(_)
                             | Own::Rewind(_)
-                            | Own::Back
+                            | Own::Back(_)
                     )
                 )
             {
                 self.wait_for_servers(&cancel);
             }
             // The prompts that wait for an answer can be gone, or are not the last ones.
-            let goes_back = matches!(command, Some(Own::Forget(_) | Own::Rewind(_) | Own::Back));
+            let goes_back = matches!(
+                command,
+                Some(Own::Forget(_) | Own::Rewind(_) | Own::Back(_))
+            );
             let done = if is_run {
                 Some(self.run_for_user(&text, &cancel))
             } else if let Some(command) = command.filter(|_| !matches!(skill, Some(Ok(_)))) {
@@ -568,7 +585,7 @@ impl Turns {
                     Own::Mark(rest) => (self.mark(rest), StopReason::Done),
                     Own::Rewind(rest) => (self.rewind(rest), StopReason::Done),
                     Own::Forget(rest) => self.forget_part(rest, &cancel, &mut tokens),
-                    Own::Back => (self.undo_back(), StopReason::Done),
+                    Own::Back(rest) => (self.undo_back(rest), StopReason::Done),
                     Own::Once(_) => (NOT_ONCE.into(), StopReason::Done),
                     Own::Compact(focus) => self.compact_now(focus, &cancel, &mut tokens),
                 };
@@ -1139,7 +1156,11 @@ impl Turns {
             if let Some(count) = reply.count {
                 tokens.total += count.read + count.written;
                 tokens.written += count.written;
-                self.usage(Some(count.read + count.written), model.context);
+                // The answer is not in the context yet.
+                let mark = self
+                    .marked
+                    .map(|bytes| self.context.part(count.read, bytes));
+                self.tell_usage(Some(count.read + count.written), model.context, mark);
             }
             if reply.calls.is_empty() {
                 self.record(&entry(&reply, Vec::new(), model), model.thoughts);
@@ -1307,13 +1328,19 @@ impl Turns {
     }
 
     pub fn usage(&self, used: Option<u64>, size: Option<u64>) {
+        let now = used.unwrap_or_else(|| self.context.size());
+        let mark = self.marked.map(|bytes| self.context.part(now, bytes));
+        self.tell_usage(used, size, mark);
+    }
+
+    fn tell_usage(&self, used: Option<u64>, size: Option<u64>, mark: Option<u64>) {
         self.send(AgentEvent::Usage {
             session: self.id.clone(),
             usage: Usage {
                 used,
                 size,
                 cost: None,
-                mark: self.marked,
+                mark,
             },
         });
     }
@@ -1770,6 +1797,14 @@ pub fn met(
 
 const STOPPED: &str = "Not run: the user stopped the turn.";
 
+const REFUSED: &str = "The user did not allow this. It did not run.";
+
+/// Whether the error of a call says that it did nothing. All of yach's own start like this.
+pub fn did_not_run(text: &str) -> bool {
+    let starts = ["Not run", "Not allowed", "Not done", "Not started", REFUSED];
+    starts.iter().any(|start| text.starts_with(start))
+}
+
 /// Ask the user whether this may run. The id of the answer, the error is for the model.
 pub fn permit(
     session: &Session,
@@ -1798,8 +1833,7 @@ pub fn permit(
         PermissionAnswer::Text(_) | PermissionAnswer::Cancelled => None,
     };
     if !rules.answer(answer.as_deref(), intent) {
-        let text = "The user did not allow this. It did not run.";
-        return Err(ToolError(text.into()));
+        return Err(ToolError(REFUSED.into()));
     }
     Ok(answer)
 }

@@ -350,6 +350,12 @@ impl Tools {
         }
     }
 
+    /// Whether this is one of yach.
+    pub fn is_built_in(&self, name: &str) -> bool {
+        let own = self.all.iter().take(self.built_in);
+        own.into_iter().any(|tool| tool.spec().name == name)
+    }
+
     /// Whether there are commands of the configuration, or tools of MCP servers.
     pub fn has_others(&self) -> bool {
         self.all.len() > self.built_in

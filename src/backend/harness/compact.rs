@@ -9,7 +9,7 @@ use super::context::{self, Context, Room};
 use super::model::Model;
 use super::model::chat::Reply;
 use super::session::Entry;
-use super::tools::{Cancel, Jobs, plan};
+use super::tools::{Cancel, Jobs, background, plan};
 use super::turn::{ASIDE, NO_SHELL, Turns};
 use crate::model::{AgentEvent, Tokens, ToolContent, ToolId, ToolKind, ToolPatch, ToolStatus};
 
@@ -146,7 +146,7 @@ pub fn project_text(dir: &Path) -> String {
 pub fn add_jobs(text: &mut String, jobs: &Jobs) {
     let jobs = jobs.list_running();
     if !jobs.is_empty() {
-        text.push_str(&format!("\n\n[yach: these run in the background:]\n{jobs}"));
+        text.push_str(&format!("\n\n{}\n{jobs}", background::LISTED));
     }
 }
 

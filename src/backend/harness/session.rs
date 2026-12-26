@@ -106,6 +106,8 @@ pub enum Entry {
         title: String,
         /// Empty if there is nothing to say.
         note: String,
+        /// What the model has written of it, for the next note if this one is taken out too.
+        kept: String,
     },
     /// A line that cannot be read, or that a newer yach wrote. It keeps the numbers right.
     Lost,
@@ -157,9 +159,12 @@ impl Entry {
                 json!({"type": "summary", "text": text, "keep": keep})
             }
             Self::Mark { name, to } => json!({"type": "mark", "text": name, "to": to}),
-            Self::Back { to, title, note } => {
-                json!({"type": "back", "text": note, "to": to, "title": title})
-            }
+            Self::Back {
+                to,
+                title,
+                note,
+                kept,
+            } => json!({"type": "back", "text": note, "to": to, "title": title, "kept": kept}),
             Self::Lost => json!({"type": "lost", "text": ""}),
             Self::Result { id, text, failed } => {
                 json!({"type": "result", "id": id, "text": text, "failed": failed})
@@ -206,6 +211,7 @@ impl Entry {
                 to: number("to")?,
                 title: of(value, "title")?,
                 note: text,
+                kept: of(value, "kept").unwrap_or_default(),
             },
             "project" => Self::Project {
                 dir: text.into(),

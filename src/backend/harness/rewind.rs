@@ -3,19 +3,19 @@
 //! The context is a function of the entries of the session, and those only get more. To go back is
 //! one more entry: it says after which of them the conversation goes on.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::client::Failure;
 use super::compact::{add_jobs, project_text, room};
-use super::context::{self, Context};
+use super::context::{self, Context, LOST};
 use super::copy::some;
 use super::session::{Entry, title};
-use super::tools::{Cancel, Known, Place, Tools, agent, files, handover, plan};
+use super::tools::{Cancel, Known, Place, Tools, agent, background, files, handover, plan};
 use super::turn::{self, Turns};
 use super::writer::{CHANGED, CHANGED_END};
-use crate::model::{self, AgentEvent, PlanEntry, StopReason, Tokens};
+use crate::model::{self, AgentEvent, PlanEntry, StopReason, Tokens, ToolKind};
 
 /// The most of the last answer that a note has.
 const MAX_ANSWER: usize = 1024;
@@ -23,6 +23,9 @@ const MAX_ANSWER: usize = 1024;
 /// The most of each prompt, and how many there are at most.
 const MAX_PROMPT: usize = 300;
 const MAX_PROMPTS: usize = 12;
+
+/// The most of all notes of the model that go on from one note to the next.
+const MAX_KEPT: usize = 4096;
 
 const FORGOTTEN: &str = "[yach: the user has taken a part of the conversation out, you do not see \
                          it any more. It is done, so do not go on with it.";
@@ -134,13 +137,7 @@ impl History {
         let comes_with = |at: &usize| {
             matches!(
                 self.get(path[*at]),
-                Some(
-                    Entry::Ran { .. }
-                        | Entry::Note(_)
-                        | Entry::Project { .. }
-                        | Entry::Mark { .. }
-                        | Entry::Lost
-                )
+                Some(Entry::Ran { .. } | Entry::Note(_) | Entry::Project { .. } | Entry::Lost)
             )
         };
         let more = (0..at).rev().take_while(comes_with).count();
@@ -177,12 +174,16 @@ impl History {
             },
         };
         // `/rewind` can go there: with a note about what was before that would make no sense.
-        match self.path(to).last() {
-            Some(last) if now.binary_search(last).is_err() => {
-                Err("this mark is in a part of the conversation that was taken out".into())
-            }
-            _ => Ok(to),
+        match self.is_here(to) {
+            true => Ok(to),
+            false => Err("this mark is in a part of the conversation that was taken out".into()),
         }
+    }
+
+    /// Whether the context has what is there after so many entries.
+    fn is_here(&self, to: usize) -> bool {
+        let last = self.path(to).last().copied();
+        last.is_none_or(|last| self.now().binary_search(&last).is_ok())
     }
 
     /// The place of the side quest. The mark is gone with the part that it began.
@@ -208,15 +209,17 @@ impl History {
         }
     }
 
-    /// The first one after these entries, whether it is in the context or not.
-    fn first_prompt(&self, to: usize) -> Option<&str> {
-        let entries = self.entries.get(to..)?.iter();
-        entries
-            .map(|(entry, _)| &**entry)
-            .find_map(|entry| match entry {
-                Entry::Prompt(text) => Some(text.as_str()),
-                _ => None,
-            })
+    /// The first one after this place: in the conversation as it is now, or if the place is not in
+    /// it, in the part that was taken out.
+    fn next_prompt(&self, to: usize) -> Option<&str> {
+        let after = match self.is_here(to) {
+            true => self.now().split_off(self.path(to).len()),
+            false => (to..self.len()).collect(),
+        };
+        after.into_iter().find_map(|at| match self.get(at) {
+            Some(Entry::Prompt(text)) => Some(text.as_str()),
+            _ => None,
+        })
     }
 
     /// Before the last time that it went back.
@@ -226,22 +229,22 @@ impl History {
     }
 }
 
-/// The calls that have no result yet.
+/// The calls that have no result yet, with the names that the model used.
 #[derive(Default)]
-struct Calls(HashMap<String, Option<Known>>);
+struct Calls(HashMap<String, (String, Option<Known>)>);
 
 impl Calls {
-    /// The call that ends with this entry, if the model could make it.
-    fn end(&mut self, entry: &Entry, tools: &Tools) -> Option<Known> {
+    /// The call that ends with this entry, and the tool if there is one now.
+    fn end(&mut self, entry: &Entry, tools: &Tools) -> Option<(String, Option<Known>)> {
         match entry {
             Entry::Answer { calls, .. } => {
                 for call in calls {
                     let known = tools.known(&call.name, &call.arguments).ok();
-                    self.0.insert(call.id.clone(), known);
+                    self.0.insert(call.id.clone(), (call.name.clone(), known));
                 }
                 None
             }
-            Entry::Result { id, .. } => self.0.remove(id)?,
+            Entry::Result { id, .. } => self.0.remove(id),
             _ => None,
         }
     }
@@ -259,6 +262,14 @@ pub struct Told {
 }
 
 impl Told {
+    /// The instructions have the projects of the configuration.
+    pub fn new(place: &Place) -> Self {
+        Self {
+            projects: place.configured.clone(),
+            ..Self::default()
+        }
+    }
+
     pub fn add(&mut self, entry: &Entry, tools: &Tools) {
         let ended = self.calls.end(entry, tools);
         match entry {
@@ -279,7 +290,7 @@ impl Told {
                 }
             }
             Entry::Result { text, failed, .. } => {
-                let Some((tool, args)) = ended else {
+                let Some((_, Some((tool, args)))) = ended else {
                     return;
                 };
                 match tool.spec().name.as_str() {
@@ -300,8 +311,10 @@ impl Told {
 struct Done {
     files: BTreeSet<String>,
     /// What helpers brought into the project, in the words of their reports.
-    by_helpers: Vec<String>,
+    by_helpers: BTreeSet<String>,
     commands: usize,
+    /// Tools of the user and of MCP servers. yach does not know what they do.
+    others: BTreeMap<String, usize>,
 }
 
 impl Done {
@@ -314,17 +327,41 @@ impl Done {
                 Entry::Ran { .. } => done.commands += 1,
                 Entry::Helper { text, .. } => done.by_helpers.extend(brought(text)),
                 Entry::Result { text, failed, .. } => {
-                    let Some((tool, args)) = ended else {
+                    let Some((name, known)) = ended else {
                         continue;
                     };
-                    match tool.spec().name.as_str() {
-                        "write" | "edit" if !failed => {
+                    if *failed && turn::did_not_run(text) {
+                        continue;
+                    }
+                    let Some((tool, args)) = known else {
+                        // It was there then, or the call has failed.
+                        if !failed {
+                            *done.others.entry(name).or_default() += 1;
+                        }
+                        continue;
+                    };
+                    let spec = tool.spec();
+                    match spec.name.as_str() {
+                        // Nobody knows whether a call without a result has done it.
+                        "write" | "edit" if !failed || text == LOST => {
                             let path = args["path"].as_str().unwrap_or_default();
                             done.files.insert(files::as_given(path, place));
                         }
                         "shell" => done.commands += 1,
                         agent::NAME => done.by_helpers.extend(brought(text)),
-                        _ => {}
+                        name if tools.is_built_in(name) => {}
+                        name => {
+                            let only_looks = matches!(
+                                spec.kind,
+                                ToolKind::Read
+                                    | ToolKind::Search
+                                    | ToolKind::Fetch
+                                    | ToolKind::Think
+                            );
+                            if !only_looks {
+                                *done.others.entry(name.into()).or_default() += 1;
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -352,6 +389,17 @@ impl Done {
             count => text.push_str(&format!(
                 " {count} commands ran, they may have changed more."
             )),
+        }
+        if !self.others.is_empty() {
+            let others = self.others.iter().map(|(name, count)| match count {
+                1 => name.clone(),
+                _ => format!("{name} ({count} times)"),
+            });
+            let others: Vec<_> = others.collect();
+            text.push_str(&format!(
+                " These tools ran, and may have changed more too: {}.",
+                others.join(", ")
+            ));
         }
         text
     }
@@ -412,7 +460,7 @@ impl Turns {
         );
         self.find_marked();
         self.show_usage();
-        let place = match number.and_then(|_| self.history.first_prompt(to)) {
+        let place = match number.and_then(|_| self.history.next_prompt(to)) {
             Some(prompt) => format!("before »{}«", title(prompt)),
             None => "here".into(),
         };
@@ -457,7 +505,7 @@ impl Turns {
         tokens: &mut Tokens,
     ) -> Result<Option<String>, Failure> {
         let model = self.model(cancel)?;
-        let first = self.history.first_prompt(to).map(title).unwrap_or_default();
+        let first = self.history.next_prompt(to).map(title).unwrap_or_default();
         let question = format!("{ASK_NOTE}\nThe part starts with: {first}\nWhat matters: {focus}");
         let id = self.aside("Writes a note about what is taken out");
         self.client.aside = Some(id.clone());
@@ -474,8 +522,12 @@ impl Turns {
             // It says what it did in a line of its own.
             let _ = self.take_out_from(start, None);
         } else {
-            let text = "it was not done, so it stays in the context. /forget takes it out";
-            self.send(AgentEvent::Warning(text.into()));
+            // Others came while it worked, and /forget alone would go to an open mark.
+            let since = self.history.now().split_off(self.history.path(start).len());
+            let count = self.history.prompts(&since).len();
+            self.send(AgentEvent::Warning(format!(
+                "it was not done, so it stays in the context. /forget -{count} takes it out"
+            )));
         }
     }
 
@@ -485,6 +537,8 @@ impl Turns {
         let gone: Vec<_> = now.get(stays.len()..).unwrap_or_default().to_vec();
         let is_of_yach = |at: &usize| match self.history.get(*at) {
             Some(Entry::Mark { .. } | Entry::Note(_) | Entry::Lost) => true,
+            // They would be said again.
+            Some(Entry::Project { .. } | Entry::Helper { .. }) => true,
             // It says what was taken out from here before.
             Some(Entry::Back { to: other, .. }) => *other == to,
             _ => false,
@@ -524,8 +578,26 @@ impl Turns {
                 Some(Entry::Answer { text, calls, .. }) if calls.is_empty() => Some(text),
                 _ => None,
             });
+        // What the user wanted to keep is not lost when the same mark is used again.
+        let older = gone.iter().filter_map(|at| match self.history.get(*at) {
+            Some(Entry::Back { kept, .. }) if !kept.is_empty() => Some(kept.as_str()),
+            _ => None,
+        });
+        let older = older.collect::<Vec<_>>().join("\n");
+        if !older.is_empty() {
+            note.push_str(&format!(
+                "\nYour notes about what was taken out before that: {older}"
+            ));
+        }
+        let mut kept = older;
         if let Some(text) = by_model {
             note.push_str(&format!("\nYour note about it: {text}"));
+            if !kept.is_empty() {
+                kept.push('\n');
+            }
+            kept.push_str(text);
+            let start = kept.ceil_char_boundary(kept.len().saturating_sub(MAX_KEPT));
+            kept.drain(..start);
         } else if let Some(answer) = answer.filter(|text| !text.trim().is_empty()) {
             note.push_str(&format!(
                 "\nYour last answer in it: {}",
@@ -533,12 +605,14 @@ impl Turns {
             ));
         }
         note.push(']');
-        let first = self.history.first_prompt(to).map(title);
+        let first = self.history.next_prompt(to).map(title);
         let title = match count {
             0 => "Took what came since then out of the context".into(),
             _ => format!("Took {} out of the context", prompts(count)),
         };
-        let freed = self.go_back(to, title, note);
+        let mark = self.mark_before(to);
+        let freed = self.go_back(to, title, note, kept);
+        self.mark_again(mark);
         Ok(match first {
             Some(first) if count > 0 => format!(
                 "Took out {} from »{first}« on. {freed} /back undoes it.",
@@ -548,8 +622,30 @@ impl Turns {
         })
     }
 
+    /// The place of the side quest, if only a part of it goes, but that has the mark.
+    fn mark_before(&self, to: usize) -> Option<usize> {
+        let (at, place) = self.history.mark("")?;
+        let is_open = self.history.now().binary_search(&at).is_ok();
+        let goes = self.history.path(to).binary_search(&at).is_err();
+        (is_open && goes && place < to && self.history.is_here(to)).then_some(place)
+    }
+
+    fn mark_again(&mut self, place: Option<usize>) {
+        if let Some(to) = place {
+            let name = String::new();
+            self.record(&Entry::Mark { name, to }, true);
+            self.find_marked();
+            self.show_usage();
+        }
+    }
+
     /// `/back`
-    pub fn undo_back(&mut self) -> String {
+    pub fn undo_back(&mut self, rest: &str) -> String {
+        if !rest.is_empty() {
+            return "Nothing was changed: /back takes nothing after it. /rewind goes to a mark or \
+                    before a prompt."
+                .into();
+        }
         let Some(to) = self.history.before_back() else {
             return "Nothing was changed: nothing was taken out of this conversation.".into();
         };
@@ -575,7 +671,7 @@ impl Turns {
             }
             Target::Prompt(number) => {
                 let to = self.history.before(number)?;
-                let prompt = self.history.first_prompt(to).map(title);
+                let prompt = self.history.next_prompt(to).map(title);
                 (to, format!("before »{}«", prompt.unwrap_or_default()))
             }
             Target::Mark(name) => match self.history.mark(name) {
@@ -583,16 +679,12 @@ impl Turns {
                 None => return Err(self.history.no_mark(name)),
             },
         };
-        let is_here = |to| {
-            self.history
-                .path(to)
-                .last()
-                .is_none_or(|last| self.history.now().binary_search(last).is_ok())
-        };
-        if is_here(to) {
+        if self.history.is_here(to) {
             self.gone(to)?;
         }
+        let mark = self.mark_before(to);
         let title = self.travel(to, &format!("The conversation is {place}"));
+        self.mark_again(mark);
         Ok(format!("{title} /back undoes it."))
     }
 
@@ -606,7 +698,7 @@ impl Turns {
             let Some((_, to)) = self.history.mark(name) else {
                 continue;
             };
-            let next = self.history.first_prompt(to).map(title);
+            let next = self.history.next_prompt(to).map(title);
             places.push(model::Place {
                 command: format!("/{} {name}", super::REWIND),
                 name: format!("mark {name}"),
@@ -656,7 +748,7 @@ impl Turns {
             true => place.to_string(),
             false => format!("{place}, with {}", changes.join(" and ")),
         };
-        let freed = self.go_back(to, title.clone(), note);
+        let freed = self.go_back(to, title.clone(), note, String::new());
         format!("{title}. {freed}")
     }
 
@@ -668,35 +760,25 @@ impl Turns {
     }
 
     /// Go on from these entries. What it says is about the size.
-    fn go_back(&mut self, to: usize, title: String, mut note: String) -> String {
+    fn go_back(&mut self, to: usize, title: String, mut note: String, kept: String) -> String {
         let before = self.context.size();
+        // It is not about the place where the conversation is now.
+        let ended = self.ended_since(to);
         let told = self.go_to(to);
-        // Settings of the user stay as they are now, and the model has to know them.
-        let (others, configured) = (&self.place.others, &self.place.configured);
-        for dir in others.iter().filter(|dir| !told.projects.contains(dir)) {
-            if !configured.contains(dir) {
-                let (texts, _) = context::of_project(dir, &self.place);
-                note.push_str(&format!("\n\n{}\n{texts}", project_text(dir)));
-            }
-        }
-        for dir in told.projects.iter().filter(|dir| !others.contains(dir)) {
-            let dir = dir.display();
-            note.push_str(&format!(
-                "\n\n[yach: {dir} is no project any more. Its files need a yes of the user.]"
-            ));
-        }
         add_jobs(&mut note, &self.place.jobs);
         let note = note.trim().to_string();
         let id = self.aside(&title);
-        self.record(
-            &Entry::Back {
-                to,
-                title,
-                note: note.clone(),
-            },
-            true,
-        );
+        let entry = Entry::Back {
+            to,
+            title,
+            note: note.clone(),
+            kept,
+        };
+        self.record(&entry, true);
         self.ended(&id, note, false);
+        for entry in ended.into_iter().chain(self.other_projects(&told)) {
+            self.record(&entry, true);
+        }
         // Now, since a session that is opened again takes it from there whether it is off.
         self.tell_shell();
         // Nothing of it was read any more.
@@ -706,6 +788,83 @@ impl Turns {
         self.freed(before)
     }
 
+    /// Settings of the user stay as they are now, and the model has to know them. In entries of
+    /// their own, so that it is not told again the next time.
+    fn other_projects(&self, told: &Told) -> Vec<Entry> {
+        let others = &self.place.others;
+        let mut entries = Vec::new();
+        for dir in others.iter().filter(|dir| !told.projects.contains(dir)) {
+            let (texts, _) = context::of_project(dir, &self.place);
+            let text = format!("{}\n{texts}", project_text(dir));
+            let dir = dir.clone();
+            entries.push(Entry::Project { dir, added: true });
+            entries.push(Entry::Note(text.trim_end().into()));
+        }
+        for dir in told.projects.iter().filter(|dir| !others.contains(dir)) {
+            let text = format!(
+                "[yach: {} is no project any more. Its files need a yes of the user.]",
+                dir.display()
+            );
+            let dir = dir.clone();
+            entries.push(Entry::Project { dir, added: false });
+            entries.push(Entry::Note(text));
+        }
+        entries
+    }
+
+    /// The model knows there that jobs and helpers work, and would wait for them: what it was told
+    /// about their end after that place, and does not come by itself any more.
+    fn ended_since(&self, to: usize) -> Vec<Entry> {
+        let mut jobs = BTreeSet::new();
+        let mut helpers = BTreeMap::new();
+        for at in self.history.path(to) {
+            match self.history.get(at) {
+                Some(Entry::Result { id, text, .. }) if text.starts_with(agent::STARTED) => {
+                    helpers.insert(id.as_str(), at);
+                }
+                Some(Entry::Result { text, .. }) if text.starts_with(background::STARTED) => {
+                    jobs.extend(agent::number_in(text));
+                }
+                Some(Entry::Helper { id, .. }) => {
+                    helpers.remove(id.as_str());
+                }
+                Some(Entry::Note(text)) if text == turn::JOBS_GONE => jobs.clear(),
+                Some(Entry::Note(text)) => {
+                    if let Some(id) = background::ended_in(text) {
+                        jobs.remove(&id);
+                    }
+                }
+                Some(Entry::Back { note: text, .. } | Entry::Summary { text, .. }) => {
+                    jobs.extend(background::listed_in(text));
+                }
+                _ => {}
+            }
+        }
+        let mut entries = Vec::new();
+        for (id, at) in helpers {
+            let after = self.history.entries.get(at..).unwrap_or_default().iter();
+            let answer = after
+                .map(|(entry, _)| &**entry)
+                .find(|entry| matches!(entry, Entry::Helper { id: of, .. } if of == id));
+            entries.extend(answer.cloned());
+        }
+        let is_gone = |entry: &Entry| matches!(entry, Entry::Note(text) if text == turn::JOBS_GONE);
+        let mut comes = self.pending.iter().any(is_gone);
+        for id in jobs {
+            match self.place.jobs.told_end(id) {
+                Some(end) => entries.extend(end.map(Entry::Note)),
+                // Of a yach that has ended.
+                None if !comes => {
+                    comes = true;
+                    entries.push(Entry::Note(turn::JOBS_GONE.into()));
+                }
+                None => {}
+            }
+        }
+        entries
+    }
+
+    /// How large the context is now, as far as it is known without the server.
     fn show_usage(&self) {
         let model = self.common.models.get(self.session.settings().model);
         let size = model.and_then(|model| model.context);
@@ -715,12 +874,13 @@ impl Turns {
     /// How much there was before the open mark, for the status line.
     pub fn find_marked(&mut self) {
         let mark = self.history.open_mark(&self.history.now());
-        self.marked = mark.map(|to| self.until(to).0.size());
+        self.marked = mark.map(|to| self.until(to).0.bytes());
     }
 
     /// Make the context as it was after these entries.
     pub fn go_to(&mut self, to: usize) -> Told {
-        let (context, told) = self.until(to);
+        let (mut context, told) = self.until(to);
+        context.count_like(&self.context);
         self.context = context;
         self.now_told(&told);
         told
@@ -729,7 +889,7 @@ impl Turns {
     /// The context after these entries.
     fn until(&self, to: usize) -> (Context, Told) {
         let tools = self.tools.everything();
-        let mut told = Told::default();
+        let mut told = Told::new(&self.place);
         let mut context = self.context.empty();
         for at in self.history.path(to) {
             if let Some((entry, keep_thoughts)) = self.history.entries.get(at) {
@@ -784,6 +944,7 @@ mod tests {
             to,
             title: String::new(),
             note: String::new(),
+            kept: String::new(),
         }
     }
 

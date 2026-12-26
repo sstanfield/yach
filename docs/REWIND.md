@@ -66,6 +66,8 @@ of the user there and its questions back, and two would work in the same files. 
 - A number that is not there, or `0`, changes nothing and says how many there are. A mark cannot have a number as its name.
 - **`/back` goes from one to the other and back.** It undoes the last `/forget`, `/once` or `/rewind`, not one after the
   other: for places before that there are marks. What was said after it is taken out, and there again with the next `/back`.
+- **An open mark of a side quest stays when only a part of it goes,** with `/forget -1` or `/rewind -1` to say a prompt in another way.
+  Only going back to the mark itself, or to before it, closes it.
 - `/forget` needs a place in the conversation as it is now. For a mark in a part that was taken out there is `/rewind`.
 
 A side quest:
@@ -91,7 +93,10 @@ add the operator "**"            (work, more prompts)
   the session and are there after it was opened again.
 - While the agent works these commands wait as a prompt does.
 - `/once /skill NAME` works too. A prompt that comes while it works belongs to it, and goes with it.
-- **If `/once` fails or is stopped it is not forgotten.** The user may want to go on with it, or `/forget` it.
+- **If `/once` fails or is stopped it is not forgotten.** The user may want to go on with it, or take it out: yach says with
+  which number, since `/forget` alone would go to an open mark.
+- The list of `/rewind` is not shown when the user types something or is in a `/btw` by then, and it closes when the agent
+  goes on to work: its numbers would not be right any more.
 - In the editor over ACP (`yach --acp`) they are commands of the agent, as `/compact` is. `/rewind` without a name
   lists the places there. An agent that yach only drives does not have them.
 
@@ -112,13 +117,17 @@ Your last answer in it: The test compared paths with ... It passes now.]
 - The answer is cut to about 1 KiB. It mostly is a good summary already, and it costs nothing.
 - **`/forget NAME: WHAT MATTERS`**, also with a number or only the colon, asks the model for the note, before the part goes. That is one short answer: the
   server knows all of what it is about. The list of files stays the one of yach. If it fails, nothing goes.
+- When the same mark is used again, the note of the time before goes with that part. What the model wrote with `/forget NAME: WHAT MATTERS` is
+  taken over into the new note, up to 4 KiB of it. After `/rewind` it is not.
 - After `/rewind` and `/back` there is no answer and no prompt in it, only files and commands. If nothing has
   changed, there is no note.
-- It also has added projects and what still runs in the background. That the shell is off or that a plan is wanted is said
+- It also has what still runs in the background. A job or a helper that was started before the place and has ended since is said
+  after it, with the answer of the helper: the model would wait for it. Added projects are said there too. That the shell is off or that a plan is wanted is said
   again if the model does not know it there.
 - At most the last 12 prompts are in it, each with at most 300 bytes.
 - Files that a helper brought in count, and those that `write` and `edit` changed. For `!command` and the shell yach
-  can only say that they ran. Where git is there, a look at `git status` before and after can name more: later, if it is missed.
+  can only say that they ran, and the same for tools of the configuration and of MCP servers, with their names. Only those
+  with a `kind` that reads (`read`, `search`, `fetch`) are left out, and what the user did not allow. Where git is there, a look at `git status` before and after can name more: later, if it is missed.
 
 ## How it is built
 

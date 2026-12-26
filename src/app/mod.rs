@@ -129,6 +129,7 @@ pub fn run(start: Start, options: Options) -> Result<(), String> {
         give_back: false,
         back: Vec::new(),
         type_in: None,
+        places: None,
         recalled: None,
         quit: false,
         saved: None,
@@ -340,6 +341,8 @@ struct App {
     back: Vec<String>,
     /// Text for the editor if it is empty.
     type_in: Option<String>,
+    /// Where to go back to, to choose from.
+    places: Option<Vec<crate::model::Place>>,
     /// A prompt that was taken out of the queue to edit it, and its place.
     recalled: Option<(usize, String)>,
     quit: bool,
@@ -464,6 +467,9 @@ impl App {
                 if let Some(text) = self.type_in.take().filter(|_| editor.is_empty()) {
                     editor.paste(&text)?;
                 }
+                if let Some(places) = self.places.take() {
+                    self.show_places(places, editor.is_empty());
+                }
                 next = if begin.elapsed() < WORK {
                     let early = self.early.pop_front();
                     early.or_else(|| self.events.try_recv().ok())
@@ -504,16 +510,21 @@ impl App {
                 self.show_sessions(sessions.clone(), 0, &typed);
             }
             AgentEvent::Deleted(id) => self.is_deleted(id, now),
-            AgentEvent::Places { places, .. } => {
-                let items = places.iter().map(|place| item(&place.name, &place.detail));
-                let first = places.iter().position(|place| place.prompt.is_some());
-                let list = List::Places(places.clone());
-                self.show(
-                    "Go back to before",
-                    items.collect(),
-                    first.unwrap_or(0),
-                    list,
-                );
+            AgentEvent::Places { session, places }
+                if self.state.session.as_ref() == Some(session) =>
+            {
+                self.places = Some(places.clone());
+            }
+            AgentEvent::Turn {
+                session,
+                state: crate::model::TurnState::Running,
+            } if self.state.session.as_ref() == Some(session) => {
+                self.places = None;
+                // The numbers in it may not be right any more.
+                if self.ui.is_picking() && matches!(self.list, Some(List::Places(_))) {
+                    self.ui.stop_picking();
+                    self.list = None;
+                }
             }
             _ => {}
         }
@@ -849,6 +860,22 @@ impl App {
     fn show(&mut self, title: &str, items: Vec<Item>, chosen: usize, list: List) {
         self.ui.pick(Picker::new(title, items, chosen));
         self.list = Some(list);
+    }
+
+    /// The answer to `/rewind` can come much later, when the agent was working.
+    fn show_places(&mut self, places: Vec<crate::model::Place>, is_free: bool) {
+        if !is_free || self.state.side.is_some() || self.ui.is_picking() || self.ui.has_answer() {
+            // It would take the keys that are meant for something else.
+            let text = "The list of /rewind is not shown now, since you do something else. \
+                        /rewind shows it again.";
+            self.state.notice(Level::Info, text);
+            return;
+        }
+        let items = places.iter().map(|place| item(&place.name, &place.detail));
+        let items = items.collect();
+        let first = places.iter().position(|place| place.prompt.is_some());
+        let first = first.unwrap_or(0);
+        self.show("Go back to before", items, first, List::Places(places));
     }
 
     fn show_choices(&mut self, option: SessionOption) {

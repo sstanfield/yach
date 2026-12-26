@@ -315,10 +315,26 @@ impl Context {
         counted + tokens(bytes)
     }
 
+    /// Of a whole request.
+    pub fn bytes(&self) -> usize {
+        self.fixed + self.bytes
+    }
+
+    /// Nothing in it was counted, but the server has counted the other one, which has more.
+    pub fn count_like(&mut self, other: &Self) {
+        if self.counted.is_none() && other.counted.is_some() {
+            self.counted = Some((other.share(self.bytes()), self.bytes));
+        }
+    }
+
     /// Tokens of a part of it, in the proportion that the server has counted.
     fn share(&self, bytes: usize) -> u64 {
-        let all = (self.fixed + self.bytes).max(1) as u64;
-        self.size().saturating_mul(bytes as u64) / all
+        self.part(self.size(), bytes)
+    }
+
+    /// The same when all of it has so many tokens.
+    pub fn part(&self, tokens: u64, bytes: usize) -> u64 {
+        tokens.saturating_mul(bytes as u64) / self.bytes().max(1) as u64
     }
 
     /// Where the last messages start that are together at most so large. Never between a
