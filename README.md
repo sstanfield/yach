@@ -142,6 +142,8 @@ helpers, tools of your own, MCP servers and skills, and
 | `!command` | Run a command yourself, without a question or a sandbox. The agent reads its output with your next prompt. |
 | `/agents` | Watch a subagent |
 | `/stop` | Stop only one subagent |
+| `/forget`, `/once PROMPT` | Keep the context small: [how](docs/CONTEXT.md) |
+| `/rewind` | Go back to an earlier prompt, and say it in another way |
 | `/sessions` | Go back to an old session, or delete one with Ctrl-D |
 
 A prompt that you send while the agent works is read at its next step. The fields of the status
@@ -162,11 +164,13 @@ terminal selects by itself.
   `~/.claude/skills`. `/skill NAME` uses one.
 - **Instructions:** `AGENTS.md` of the project and of its directories, and `~/.agents/AGENTS.md` for
   all projects.
-- **Keep the context small:** `/forget` takes the last prompt and all that came of it out of the context,
-  `/forget -3` the last three. `/mark` before a side job lets `/forget` take out all of it, and `/once PROMPT`
-  does that by itself. The model keeps a short note, and your files stay as they are. `/rewind` goes back to any
-  prompt or mark, and `/back` undoes either. [More about it](docs/REWIND.md).
-- **More:** `/project add DIR` to work in a second directory, `/compact`, `/jobs`, `/mcp`, `/shell`.
+- **Context:** a long conversation makes a model slow and worse. `/forget` takes your last prompt and all that came of
+  it out of what the model reads, `/once PROMPT` does it by itself when the work is done, and `/mark` before a job on the side lets
+  `/forget` take out all of it. `/rewind` goes back to any prompt, and `/back` undoes each of these. Your files stay
+  as they are. When it gets full yach makes room by itself, or with `/compact`.
+  **[docs/CONTEXT.md](docs/CONTEXT.md) shows how to use them.**
+- **More:** `/project add DIR` to work in a second directory, `/jobs`, `/mcp`, `/shell`. `/version` shows which yach
+  this is.
 
 ## In an editor
 
@@ -193,7 +197,7 @@ models, tools, permissions and skills, so `/btw`, `!command`, `/sandbox` and the
 ## Development
 
 `cargo run --example demo` shows the interface with a scripted agent. [docs/DESIGN.md](docs/DESIGN.md)
-is the design, [docs/HARNESS.md](docs/HARNESS.md) that of the agent. `yach --version` names the
+is the design, [docs/HARNESS.md](docs/HARNESS.md) that of the agent. `yach --version`, or `/version`, names the
 commit it was built from, please add it to an issue.
 
 For `https` yach has `rustls`. Built with `--no-default-features` it is smaller and runs `curl`

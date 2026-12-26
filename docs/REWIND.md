@@ -1,4 +1,6 @@
-# Going back in the conversation
+# Going back in the conversation: the design
+
+**How to use it: [CONTEXT.md](CONTEXT.md).** This is how it is built, and why so.
 
 Status, 2026-12-25: **all of it is built.** Tried with scripted servers and shortly with Qwen4, not in Zed.
 
@@ -95,7 +97,7 @@ add the operator "**"            (work, more prompts)
 - `/once /skill NAME` works too. A prompt that comes while it works belongs to it, and goes with it.
 - **If `/once` fails or is stopped it is not forgotten.** The user may want to go on with it, or take it out: yach says with
   which number, since `/forget` alone would go to an open mark.
-- The list of `/rewind` is not shown when the user types something or is in a `/btw` by then, and it closes when the agent
+- The list of `/rewind` is not shown when the user types something, moves in the transcript or is in a `/btw` by then, and it closes when the agent
   goes on to work: its numbers would not be right any more.
 - In the editor over ACP (`yach --acp`) they are commands of the agent, as `/compact` is. `/rewind` without a name
   lists the places there. An agent that yach only drives does not have them.

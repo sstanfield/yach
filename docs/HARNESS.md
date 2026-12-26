@@ -516,7 +516,7 @@ text of a command or a path is never changed.**
   long as an answer still fits. What was before them goes first. Not after the server has refused them, or with
   `/compact`.
 - `/compact [what matters most]` makes a summary at any time.
-- `/forget`, `/once`, `/mark`, `/rewind` and `/back` take a part out and bring it back: [REWIND.md](REWIND.md).
+- `/forget`, `/once`, `/mark`, `/rewind` and `/back` take a part out and bring it back: [CONTEXT.md](CONTEXT.md) for users, [REWIND.md](REWIND.md) for the design.
 - **The user sees everything,** also what the model has forgotten, and a line where room was made
   with the summary in it. The session file has all of it too, with `cleared` and `summary` as
   entries that say how many of the last messages stay. So a session that is opened again goes on

@@ -5,7 +5,7 @@ with any model. That is the main feature. It can also drive other agents such as
 over ACP. Read `docs/DESIGN.md` before
 changing structure or behavior; it has the requirements and their ids.
 `docs/HARNESS.md`, `docs/SANDBOX.md`, `docs/WRITERS.md` and `docs/REWIND.md` are about the harness, `docs/CONFIG.md`,
-`docs/config.yaml` and `docs/TOOLS.md` are for users, and `docs/ACP.md` is about `yach --acp`, for both.
+`docs/config.yaml`, `docs/TOOLS.md` and `docs/CONTEXT.md` are for users, and `docs/ACP.md` is about `yach --acp`, for both.
 
 ## Preferences
 

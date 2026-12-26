@@ -214,7 +214,7 @@ the entry names a `model`.
 `max_model_len` or `context_length` of their list, and then you do not need it. If yours does not,
 write it down. Ollama cuts off the start of a conversation without an error. You can also write down less
 than there is: then room is made earlier. A local server reads each new conversation once more after that,
-at most some hundred tokens in a second.
+at most some hundred tokens in a second. [CONTEXT.md](CONTEXT.md) says how you keep a conversation small yourself.
 
 **The key in the file** is fine for a server on your own machine. Otherwise use `key_env`: yach
 hides that variable from the commands of the agent. If it is not set, yach does not start with a model or a
