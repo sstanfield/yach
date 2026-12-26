@@ -105,6 +105,8 @@ const ONLY_LOOKS: &str = "Not run: in this side conversation only read, grep and
 pub const FILES: [&str; 3] = ["read", "write", "edit"];
 const NOT_ONCE: &str = "Nothing was done: use /once PROMPT or /once /skill NAME. It is taken out of the \
                         context when it is done.";
+/// What `yach --version` prints. An editor has no other way to show it.
+const BUILD: &str = concat!("yach ", env!("YACH_VERSION_LONG"));
 const NOT_ASIDE: &str = "Not here: this command is for the main conversation.";
 
 pub const JOBS_GONE: &str = "[yach: the program was started again. The jobs that ran in the background \
@@ -174,6 +176,7 @@ pub enum Own<'a> {
     Mcp,
     Skills,
     Skill(&'a str),
+    Version,
 }
 
 /// The command in a prompt, if it is one. In the transcript it is the user's.
@@ -209,6 +212,7 @@ pub fn own_command(prompt: &str) -> Option<Own<'_>> {
         super::JOBS => Some(Own::Jobs(rest)),
         super::MCP if rest.is_empty() => Some(Own::Mcp),
         super::SKILLS if rest.is_empty() => Some(Own::Skills),
+        super::VERSION if rest.is_empty() => Some(Own::Version),
         _ => None,
     }
 }
@@ -555,6 +559,7 @@ impl Turns {
                             | Own::Shell(_)
                             | Own::Jobs(_)
                             | Own::Skills
+                            | Own::Version
                             | Own::Mark(_)
                             | Own::Rewind(_)
                             | Own::Back(_)
@@ -576,6 +581,7 @@ impl Turns {
                     Own::Project(rest) => (self.project(rest), StopReason::Done),
                     Own::Mcp => (self.about_servers(), StopReason::Done),
                     Own::Skills => (self.about_skills(), StopReason::Done),
+                    Own::Version => (BUILD.into(), StopReason::Done),
                     Own::Skill(_) => {
                         let why = skill.and_then(Result::err).unwrap_or_default();
                         (format!("Nothing was done: {why}."), StopReason::Done)

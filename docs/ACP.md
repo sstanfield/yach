@@ -41,7 +41,8 @@ What works:
 - Mode, model, effort and sandbox are in the menus of the thread. They start as the configuration
   says.
 - The commands `/compact`, `/mark`, `/forget`, `/once`, `/rewind`, `/back`, `/project`, `/shell`, `/jobs`, `/mcp`,
-  `/skills` and `/skill`. `/rewind` alone answers with the places as text, to type one of them ([CONTEXT.md](CONTEXT.md)). What it takes out of
+  `/skills`, `/skill` and `/version`, which shows which yach the editor runs. After an update, a thread can
+  still have the old one until the editor is started again. `/rewind` alone answers with the places as text, to type one of them ([CONTEXT.md](CONTEXT.md)). What it takes out of
   the context stays in the thread of the editor.
 - `@` to name files, directories, symbols, selections and other context. A file of more than 32 KiB is only
   named, and the model reads what it needs of it.

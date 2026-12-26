@@ -820,6 +820,11 @@ impl HarnessBackend {
                         description: "work as this skill says".into(),
                         hint: Some("NAME [what to do]".into()),
                     },
+                    AgentCommand {
+                        name: VERSION.into(),
+                        description: "show which yach this is, and how it was built".into(),
+                        hint: None,
+                    },
                 ],
             });
             warnings
@@ -948,6 +953,7 @@ const MCP: &str = "mcp";
 const JOBS: &str = "jobs";
 const SKILLS: &str = "skills";
 const SKILL: &str = "skill";
+const VERSION: &str = "version";
 
 /// The other projects and what may be read: from the configuration, and what yach knows.
 fn open_directories(

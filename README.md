@@ -170,7 +170,7 @@ terminal selects by itself.
   as they are. When it gets full yach makes room by itself, or with `/compact`.
   **[docs/CONTEXT.md](docs/CONTEXT.md) shows how to use them.**
 - **More:** `/project add DIR` to work in a second directory, `/jobs`, `/mcp`, `/shell`. `/version` shows which yach
-  this is.
+  this is, also in an editor.
 
 ## In an editor
 

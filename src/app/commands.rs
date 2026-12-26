@@ -194,7 +194,11 @@ pub fn help(state: &State) -> Vec<(Item, Option<String>)> {
         };
         (item(name, what), Some(text))
     });
-    let theirs = state.commands.iter().map(|command| {
+    // One that both have is ours: what is typed goes to us.
+    let own = names();
+    let theirs = state.commands.iter();
+    let theirs = theirs.filter(|command| !own.contains(&format!("/{}", command.name).as_str()));
+    let theirs = theirs.map(|command| {
         let hint = command.hint.as_deref().unwrap_or_default();
         let name = format!("/{} {hint}", command.name);
         let what = format!("(agent) {}", command.description);
@@ -210,6 +214,7 @@ pub fn help(state: &State) -> Vec<(Item, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::AgentCommand;
 
     #[test]
     fn ours_and_theirs() {
@@ -246,6 +251,23 @@ mod tests {
         ] {
             assert_eq!(parse(theirs), None, "{theirs}");
         }
+    }
+
+    /// Such as /version, which our own agent has for editors.
+    #[test]
+    fn what_both_have_is_listed_once() {
+        let mut state = State::new("/".into());
+        state.commands = ["version", "skills"]
+            .map(|name| AgentCommand {
+                name: name.into(),
+                description: String::new(),
+                hint: None,
+            })
+            .into();
+        let items = help(&state).into_iter().map(|(item, _)| item.name);
+        let names: Vec<String> = items.map(|name| name.trim().into()).collect();
+        let count = |name: &str| names.iter().filter(|n| *n == name).count();
+        assert_eq!((count("/version"), count("/skills")), (1, 1));
     }
 
     #[test]

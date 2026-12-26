@@ -584,12 +584,12 @@ with `i` or `n`, for insert and normal mode.
 | `/copy [code]` | Copy the last answer, or the last code block |
 | `/save [file]` | Write the whole transcript as Markdown, unfolded, with mode 0600. Asks before it overwrites a file. |
 | `/restart` | Stop the agent, start another one and load the session |
-| `/version` | What `yach --version` prints, as a line in the transcript |
+| `/version` | What `yach --version` prints, as a line in the transcript. Our own agent has it too, for an editor. |
 | `/quit` | Leave |
 | `/find text` | Go through the places with this text, from the last one up. Unfolds what it is in. Capitals count only if there are some. |
 
 **Commands of the agent** come from it, and `/help` and Tab show them too. Our own one has `/project`,
-`/compact`, `/mark`, `/forget`, `/once`, `/rewind`, `/back`, `/shell`, `/jobs`, `/mcp`, `/skills` and `/skill` (HARNESS.md,
+`/compact`, `/mark`, `/forget`, `/once`, `/rewind`, `/back`, `/shell`, `/jobs`, `/mcp`, `/skills`, `/skill` and `/version` (HARNESS.md,
 REWIND.md, SANDBOX.md). Their answers are in
 the transcript. `/compact` and `/forget: WHAT MATTERS` ask the model, `/skill` and `/once` are
 prompts, and the others need no model. `/rewind` alone sends the event `Places`, and yach shows a list of them.

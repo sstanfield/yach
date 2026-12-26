@@ -751,7 +751,7 @@ fn commands() {
     let known = client
         .wait(|m| m["params"]["update"]["sessionUpdate"] == "available_commands_update")
         .to_string();
-    for name in ["mark", "forget", "once", "rewind", "back"] {
+    for name in ["mark", "forget", "once", "rewind", "back", "version"] {
         assert!(known.contains(&format!("\"{name}\"")), "{name}: {known}");
     }
     for prompt in ["one", "two", "/rewind"] {
@@ -763,6 +763,20 @@ fn commands() {
         client.text("agent_message_chunk"),
         "- `/rewind 2` (-1    2): two\n- `/rewind 1` (-2    1): one\n"
     );
+}
+
+/// An editor can show which yach it runs. No model is asked.
+#[test]
+fn the_version() {
+    let place = Place::new();
+    let server = steps(vec![]);
+    let (mut client, session) = Client::with_session(&place, &server, json!({}));
+    client.seen.clear();
+    let id = client.prompt(&session, "/version");
+    assert_eq!(client.result(id).unwrap()["stopReason"], "end_turn");
+    let version = format!("yach {}", yach::cli::VERSION_LONG);
+    assert_eq!(client.text("agent_message_chunk"), version);
+    assert!(server.bodies().is_empty());
 }
 
 /// The output of a command is there while it runs.

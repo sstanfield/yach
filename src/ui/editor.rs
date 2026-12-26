@@ -75,6 +75,8 @@ impl Completer for Complete<'_> {
         if self.is_first && start.starts_with('/') {
             let agent = self.from.agent.iter().map(|c| format!("/{}", c.name));
             let own = self.from.own.iter().map(|c| c.to_string());
+            // One that both have is ours, and once in the list.
+            let agent = agent.filter(|c| !self.from.own.contains(&c.as_str()));
             found.extend(own.chain(agent).filter(|c| c.starts_with(start)));
         }
         if found.is_empty() {
@@ -348,4 +350,28 @@ impl<'a> EditorBox<'a> {
 /// but here it would turn the mouse off.
 fn without_mode_changes(text: &str) -> String {
     text.replace("\x1b[?1000l", "").replace("\x1b[?1l", "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_both_have_is_offered_once() {
+        let agent = ["version", "vermin"].map(|name| AgentCommand {
+            name: name.into(),
+            description: String::new(),
+            hint: None,
+        });
+        let from = Completions {
+            own: &["/version", "/quit"],
+            agent: &agent,
+            cwd: Path::new("/"),
+        };
+        let mut complete = Complete {
+            from,
+            is_first: true,
+        };
+        assert_eq!(complete.completions("/ver"), ["/version", "/vermin"]);
+    }
 }
