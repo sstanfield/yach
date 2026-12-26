@@ -491,6 +491,9 @@ fn click_moves_the_cursor() {
 fn mouse_events_in_pieces() {
     skip_without_tmux!();
     let t = Tmux::demo(SIZE);
+    // The answer of a terminal with the kitty protocol: then yach waits longer for the rest of a
+    // sequence. Each piece is a program that has to start, and a busy machine takes its time.
+    t.bytes(b"\x1b[?0u");
     t.prompt("count 60");
     t.wait_for("line 59");
     let mut all = Vec::new();
