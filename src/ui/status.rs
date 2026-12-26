@@ -15,6 +15,8 @@ use crate::model::state::{Activity, State, Tool, ToolState};
 pub enum Field {
     /// Numbers for the context, or only how full it is.
     Context,
+    /// What came since the place that the user has marked.
+    Mark,
     /// An option of the agent with this category.
     Setting(&'static str),
     /// The agents that work for this one.
@@ -129,6 +131,9 @@ fn fields(state: &State, message: Option<&str>, numbers: bool) -> Vec<(String, O
         }
         fields.push((text, Some(Field::Context)));
     }
+    if let Some(text) = since_mark(state) {
+        fields.push((format!("mark {text}"), Some(Field::Mark)));
+    }
     if let Some(cost) = &state.usage.cost {
         fields.push((format!("{:.2} {}", cost.amount, cost.currency), None));
     }
@@ -168,6 +173,10 @@ pub fn list(state: &State) -> Vec<(Field, &'static str, String)> {
         }
         list.push((Field::Context, "Context", text));
     }
+    if let Some(text) = since_mark(state) {
+        let text = format!("{text} since then, /forget takes it out");
+        list.push((Field::Mark, "Mark", text));
+    }
     for (category, name) in SETTINGS {
         let value = state.option(category);
         list.extend(value.map(|value| (Field::Setting(category), name, value.into())));
@@ -192,6 +201,13 @@ pub fn list(state: &State) -> Vec<(Field, &'static str, String)> {
     let cwd = state.cwd.display().to_string();
     list.push((Field::Directory, "Directory", cwd));
     list
+}
+
+/// The tokens that `/forget` would take out.
+fn since_mark(state: &State) -> Option<String> {
+    let (mark, used) = (state.usage.mark?, state.usage.used?);
+    // Less if a summary has made room.
+    Some(format!("+{}", short(used.saturating_sub(mark))))
 }
 
 fn directory(cwd: &Path, home: Option<&Path>) -> String {
@@ -243,6 +259,7 @@ mod tests {
                         amount: 1.5,
                         currency: "USD\x1b[2J".into(),
                     }),
+                    mark: None,
                 },
             },
         ] {
@@ -265,6 +282,24 @@ mod tests {
         // The agent has not said yet that it stopped.
         assert!(state.cancel(now).is_some());
         assert!(show(&state, 100).contains("cancelling 0s"));
+    }
+
+    #[test]
+    fn a_mark() {
+        let mut state = State::new("/x".into());
+        let fields = |state: &State| {
+            let all = fields(state, None, false).into_iter();
+            let mut marks = all.filter(|(_, field)| *field == Some(Field::Mark));
+            marks.next().map(|(text, _)| text)
+        };
+        state.usage.used = Some(20_000);
+        assert_eq!(fields(&state), None);
+        state.usage.mark = Some(2_000);
+        assert_eq!(fields(&state).unwrap(), "mark +18k");
+        let listed = list(&state).into_iter().find(|one| one.0 == Field::Mark);
+        assert!(listed.unwrap().2.starts_with("+18k since then"));
+        state.usage.used = Some(1_000);
+        assert_eq!(fields(&state).unwrap(), "mark +0");
     }
 
     #[test]

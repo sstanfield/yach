@@ -1,6 +1,6 @@
 # Going back in the conversation
 
-Status, 2026-12-25: **step 1 is built:** `/mark`, `/forget` and `/back`, with names and numbers. `/once`, `/rewind` and
+Status, 2026-12-25: **steps 1 and 2 are built:** `/mark`, `/forget`, `/back` and `/once`. `/rewind` and
 the note by the model are still a plan. The decisions are at the end.
 
 All that is said stays in the context until yach makes room. Much of it is of no use later: a small job
@@ -91,6 +91,7 @@ add the operator "**"            (work, more prompts)
 - A mark with a name can also be set again somewhere else, and stays after `/forget` and `/rewind`, so it can be used again and again. Marks belong to
   the session and are there after it was opened again.
 - While the agent works these commands wait as a prompt does.
+- `/once /skill NAME` works too. A prompt that comes while it works belongs to it, and goes with it.
 - **If `/once` fails or is stopped it is not forgotten.** The user may want to go on with it, or `/forget` it.
 - In the editor over ACP (`yach --acp`) they are commands of the agent, as `/compact` is. `/rewind` without a name
   lists the places there. An agent that yach only drives does not have them.
@@ -133,7 +134,7 @@ Your last answer in it: The test compared paths with ... It passes now.]
 - An older yach does not know the entry and leaves it out. It would show the model all of it: no harm, only longer.
 - **The transcript** gets a line that says what was taken out, with the note in it, as for a summary. The part itself
   stays as it was. To fold it, or to draw it in grey, would need a way to say so to the interface: only if it is missed.
-- **The status line** shows an open mark and what has come since, `mark +18k`. A click offers `/forget`. Otherwise it is
+- **The status line** shows an open mark and what has come since, `mark +18k`. A click types `/forget`. Otherwise it is
   forgotten that a side quest is open.
 
 ## What it costs
@@ -156,7 +157,7 @@ Measured on 2026-12-25 with oMLX and Qwen4, one run with small sizes:
 
 1. **`/mark`, `/forget` and `/back`**, with names and numbers, the note of yach, the two entries, opening again. **Done**, also
    tried with Qwen4: it knew from the note what was done, and looked at the file again.
-2. **`/once`**, and the mark in the status line.
+2. **`/once`**, and the mark in the status line. **Done.**
 3. **`/rewind`** with the list.
 4. **The note by the model**, `/forget NAME: WHAT MATTERS`.
 

@@ -1709,6 +1709,7 @@ mod tests {
             used: Some(used),
             size: Some(1000),
             cost,
+            mark: None,
         };
         state.apply(AgentEvent::Usage { session, usage }, now);
     }

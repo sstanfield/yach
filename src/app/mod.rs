@@ -586,6 +586,7 @@ impl App {
                 let texts = side.map(|side| side.give_back());
                 self.back.extend(texts.unwrap_or_default());
             }
+            Action::Type(text) => self.type_in = Some(text.into()),
             Action::Choose(category) => self.option(category, None, now),
             Action::Restart => self.restart(now),
             Action::Copy(text) => self.copy(text, now)?,
@@ -1493,6 +1494,7 @@ mod tests {
                         amount: 1.0,
                         currency: "USD\x07".into(),
                     }),
+                    mark: None,
                 },
             },
         ] {

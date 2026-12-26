@@ -492,6 +492,7 @@ pub fn update(session: SessionId, update: &Value) -> Update {
                     used: number(update, "used"),
                     size: number(update, "size"),
                     cost,
+                    mark: None,
                 },
             })
         }

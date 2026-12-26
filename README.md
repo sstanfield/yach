@@ -163,7 +163,7 @@ terminal selects by itself.
 - **Instructions:** `AGENTS.md` of the project and of its directories, and `~/.agents/AGENTS.md` for
   all projects.
 - **Keep the context small:** `/forget` takes the last prompt and all that came of it out of the context, `/forget -3`
-  the last three, and `/mark` before a side job lets `/forget` take out all of that. The model keeps a short note, your
+  the last three, and `/mark` before a side job lets `/forget` take out all of that. `/once PROMPT` does it by itself when it is done. The model keeps a short note, your
   files stay as they are, and `/back` undoes it. [More about it](docs/REWIND.md).
 - **More:** `/project add DIR` to work in a second directory, `/compact`, `/jobs`, `/mcp`, `/shell`.
 

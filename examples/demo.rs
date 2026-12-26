@@ -229,6 +229,7 @@ fn script(prompt: &str) -> Vec<Step> {
                         amount: 0.42,
                         currency: "USD".into(),
                     }),
+                    mark: None,
                 },
             }),
             Step::Event(AgentEvent::Options {
@@ -257,6 +258,7 @@ fn script(prompt: &str) -> Vec<Step> {
                             amount,
                             currency: "USD".into(),
                         }),
+                        mark: None,
                     },
                 })
             };

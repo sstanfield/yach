@@ -449,6 +449,8 @@ pub struct Usage {
     /// Tokens that fit in the context.
     pub size: Option<u64>,
     pub cost: Option<Cost>,
+    /// The tokens before the place that `/forget` goes back to, if the user has marked one.
+    pub mark: Option<u64>,
 }
 
 /// The tokens of all requests to the model in a turn.

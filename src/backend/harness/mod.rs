@@ -720,6 +720,7 @@ impl HarnessBackend {
                 servers: Vec::new(),
                 pending: Vec::new(),
                 history: rewind::History::default(),
+                marked: None,
                 is_side: false,
                 id: id.clone(),
                 session: Arc::clone(&session),
@@ -773,6 +774,12 @@ impl HarnessBackend {
                                       mark; files stay as they are"
                             .into(),
                         hint: Some("[NAME or -2]".into()),
+                    },
+                    AgentCommand {
+                        name: ONCE.into(),
+                        description: "do this, and take it out of the context when it is done"
+                            .into(),
+                        hint: Some("PROMPT".into()),
                     },
                     AgentCommand {
                         name: BACK.into(),
@@ -865,6 +872,7 @@ impl HarnessBackend {
                 servers: Vec::new(),
                 pending: Vec::new(),
                 history: rewind::History::default(),
+                marked: None,
                 is_side: true,
                 client: client::Client {
                     id: id.clone(),
@@ -923,6 +931,7 @@ const PROJECT: &str = "project";
 const COMPACT: &str = "compact";
 const MARK: &str = "mark";
 const FORGET: &str = "forget";
+const ONCE: &str = "once";
 const BACK: &str = "back";
 const SHELL: &str = "shell";
 const MCP: &str = "mcp";

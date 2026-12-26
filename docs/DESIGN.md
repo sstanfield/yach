@@ -589,7 +589,7 @@ with `i` or `n`, for insert and normal mode.
 | `/find text` | Go through the places with this text, from the last one up. Unfolds what it is in. Capitals count only if there are some. |
 
 **Commands of the agent** come from it, and `/help` and Tab show them too. Our own one has `/project`,
-`/compact`, `/mark`, `/forget`, `/back`, `/shell`, `/jobs`, `/mcp`, `/skills` and `/skill` (HARNESS.md,
+`/compact`, `/mark`, `/forget`, `/once`, `/back`, `/shell`, `/jobs`, `/mcp`, `/skills` and `/skill` (HARNESS.md,
 REWIND.md, SANDBOX.md). Their answers are in
 the transcript. Only `/compact` asks the model, for the summary, and `/skill` is a prompt.
 
@@ -680,6 +680,7 @@ the state directory and its path is printed. Nothing is printed if nothing was s
 | queued | prompts that the agent has not read | |
 | plan | finished/total steps, when the agent sends a plan | goes to it |
 | ctx | how full the context is, from the agent's usage updates | shows or hides the numbers |
+| mark | what came since the place that `/mark` remembers, in tokens | types `/forget` |
 | cost | of the session, from the same updates | |
 | mode, sandbox, model, effort | current values, as far as the agent has them; effort only if there is a choice | lists the choices |
 | directory | session directory | copies the whole path |

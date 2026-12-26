@@ -90,6 +90,8 @@ pub enum Action {
     Copy(String),
     /// Let the user change the option of the agent with this category.
     Choose(&'static str),
+    /// Put this into the editor if it is empty.
+    Type(&'static str),
     /// Let the user choose an agent to watch, or a task.
     Agents,
     Tasks,
@@ -526,6 +528,8 @@ impl Ui {
                     self.view.reveal(state, block);
                 }
             }
+            // Only typed: what is taken out is up to a second look.
+            Field::Mark => return Some(Action::Type("/forget")),
             Field::Agents => return Some(Action::Agents),
             Field::Tasks => return Some(Action::Tasks),
         }

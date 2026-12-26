@@ -292,3 +292,132 @@ fn what_belongs_to_a_prompt() {
     let (before, last) = before_and_last(&server, &mut agent, "three");
     assert!(before.len() == 3 && !last.contains("LOUD") && last.contains("One command ran"));
 }
+
+fn marked(events: &[AgentEvent]) -> Option<Option<u64>> {
+    events.iter().rev().find_map(|event| match event {
+        AgentEvent::Usage { usage, .. } => Some(usage.mark),
+        _ => None,
+    })
+}
+
+/// `/once` leaves only a note when it is done, also with a skill. If it was stopped it stays.
+#[test]
+fn only_once() {
+    let project = Project::new();
+    let skill = project.cwd().join(".agents/skills/neat");
+    fs::create_dir_all(&skill).unwrap();
+    let text = "---\nname: neat\ndescription: d\n---\nBE NEAT\nwrite n.txt N";
+    fs::write(skill.join("SKILL.md"), text).unwrap();
+    let (server, settings) = start(&project);
+    let mut agent = project.agent(settings());
+    say(&mut agent, "one");
+    for wrong in [
+        "/once",
+        "/once /compact",
+        "/once /once x",
+        "/once /skill nope",
+    ] {
+        assert!(
+            say(&mut agent, wrong).starts_with("Nothing was done"),
+            "{wrong}"
+        );
+    }
+    // It may have several lines.
+    agent.prompt("/once please\nwrite a.txt A").unwrap();
+    let (events, reason) = agent.turn();
+    assert_eq!(reason, StopReason::Done);
+    assert!(format!("{events:?}").contains("Took 1 prompt out of the context"));
+    let (before, last) = before_and_last(&server, &mut agent, "two");
+    assert_eq!(before.len(), 3);
+    assert!(
+        last.contains("- please write a.txt A\n") && last.contains("stay so: a.txt."),
+        "{last}"
+    );
+    say(&mut agent, "/once /skill neat");
+    assert!(server.bodies().last().unwrap().contains("BE NEAT"));
+    let (before, last) = before_and_last(&server, &mut agent, "three");
+    assert_eq!(before.len(), 5);
+    assert!(
+        last.contains("- /skill neat") && !last.contains("BE NEAT"),
+        "{last}"
+    );
+    // Inside of a side quest the mark stays open.
+    say(&mut agent, "/mark");
+    say(&mut agent, "/once x");
+    say(&mut agent, "/forget");
+    let said = say(&mut agent, "/forget");
+    assert!(said.contains("Took out 1 prompt from »three« on"), "{said}");
+    say(&mut agent, "/back");
+
+    agent.prompt("/once run sleep 20").unwrap();
+    agent.wait_for(|event| format!("{event:?}").contains("Running"));
+    std::thread::sleep(Duration::from_millis(50));
+    agent.cancel();
+    let events = agent.wait_for(is_idle);
+    assert!(
+        format!("{events:?}").contains("stays in the context"),
+        "{events:?}"
+    );
+    let (before, _) = before_and_last(&server, &mut agent, "four");
+    assert!(
+        before
+            .iter()
+            .any(|m| m.to_string().contains("run sleep 20"))
+    );
+}
+
+/// The interface knows how much came since the mark, also when the session is opened again.
+#[test]
+fn the_size_of_a_side_quest() {
+    let project = Project::new();
+    let (_server, settings) = start(&project);
+    let mut agent = project.agent(settings());
+    let said = |agent: &mut Agent, text: &str| {
+        agent.prompt(text).unwrap();
+        marked(&agent.turn().0)
+    };
+    say(&mut agent, "one");
+    let mark = said(&mut agent, "/mark").unwrap();
+    assert!(mark.is_some());
+    assert_eq!(said(&mut agent, "two"), Some(mark));
+    let id = agent.session.clone();
+    drop(agent);
+    let mut agent = project.agent(settings());
+    let mut events = load(&mut agent, &id, project.cwd());
+    events.retain(|event| matches!(event, AgentEvent::Usage { .. }));
+    agent.session = id;
+    assert_eq!(said(&mut agent, "three"), Some(mark));
+    assert_eq!(marked(&events), Some(mark));
+    assert_eq!(said(&mut agent, "/forget"), Some(None));
+    assert_eq!(said(&mut agent, "/back"), Some(mark));
+}
+
+/// The mark in the status line. A click only types the command.
+#[test]
+fn a_side_quest_in_a_terminal() {
+    skip_without_tmux!();
+    let project = Project::new();
+    let (server, _) = start(&project);
+    let t = Tmux::new((90, 20), &in_shell(&project, &server));
+    t.wait_for("idle");
+    t.prompt("one");
+    t.wait_for("an answer");
+    t.prompt("/mark");
+    let screen = t.wait_for("mark +0");
+    let last = screen.lines().last().unwrap();
+    let column = last[..last.find("mark +0").unwrap()].chars().count();
+    t.prompt("two");
+    t.wait_for("❯ two");
+    t.wait_for("idle");
+    t.click((column, 19));
+    t.wait_for("> /forget");
+    t.keys(&["Enter"]);
+    let screen = t.wait_for("undoes it");
+    assert!(
+        screen.contains("Took out 1 prompt from »two« on"),
+        "{screen}"
+    );
+    t.wait("no mark", |screen| {
+        !screen.lines().last().unwrap().contains("mark")
+    });
+}

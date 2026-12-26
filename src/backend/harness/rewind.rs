@@ -8,13 +8,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::compact::{add_jobs, project_text};
-use super::context;
+use super::context::{self, Context};
 use super::copy::some;
 use super::session::{Entry, title};
 use super::tools::{Known, Place, Tools, agent, files, handover, plan};
 use super::turn::{self, Turns};
 use super::writer::{CHANGED, CHANGED_END};
-use crate::model::PlanEntry;
+use crate::model::{AgentEvent, PlanEntry, StopReason};
 
 /// The most of the last answer that a note has.
 const MAX_ANSWER: usize = 1024;
@@ -64,6 +64,10 @@ impl<'a> Target<'a> {
 impl History {
     pub fn add(&mut self, entry: Arc<Entry>, keep_thoughts: bool) {
         self.entries.push((entry, keep_thoughts));
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 
     pub fn has_prompt(&self) -> bool {
@@ -156,12 +160,8 @@ impl History {
         let now = self.now();
         let to = match target {
             Target::Prompt(number) => return self.before(number),
-            // It is gone with the part that it began.
-            Target::Usual => match self
-                .mark("")
-                .filter(|(at, _)| now.binary_search(at).is_ok())
-            {
-                Some((_, to)) => to,
+            Target::Usual => match self.open_mark(&now) {
+                Some(to) => to,
                 None => return self.before(-1),
             },
             Target::Mark(name) => match self.mark(name) {
@@ -175,6 +175,12 @@ impl History {
             }
             _ => Ok(to),
         }
+    }
+
+    /// The place of the side quest. The mark is gone with the part that it began.
+    fn open_mark(&self, now: &[usize]) -> Option<usize> {
+        let (at, to) = self.mark("")?;
+        now.binary_search(&at).is_ok().then_some(to)
     }
 
     fn no_mark(&self, name: &str) -> String {
@@ -391,6 +397,8 @@ impl Turns {
             },
             true,
         );
+        self.find_marked();
+        self.show_usage();
         let place = match number.and_then(|_| self.history.first_prompt(to)) {
             Some(prompt) => format!("before »{}«", title(prompt)),
             None => "here".into(),
@@ -411,13 +419,28 @@ impl Turns {
 
     fn take_out(&mut self, rest: &str) -> Result<String, String> {
         let to = self.history.find(Target::new(rest)?)?;
+        self.take_out_from(to)
+    }
+
+    /// The turn of `/once` is over, which began after so many entries.
+    pub fn end_once(&mut self, start: usize, reason: &StopReason) {
+        if *reason == StopReason::Done {
+            // It says what it did in a line of its own.
+            let _ = self.take_out_from(start);
+        } else {
+            let text = "it was not done, so it stays in the context. /forget takes it out";
+            self.send(AgentEvent::Warning(text.into()));
+        }
+    }
+
+    fn take_out_from(&mut self, to: usize) -> Result<String, String> {
         let (now, stays) = (self.history.now(), self.history.path(to));
         let gone: Vec<_> = now.get(stays.len()..).unwrap_or_default().to_vec();
-        let is_of_yach = |at: &usize| {
-            matches!(
-                self.history.get(*at),
-                Some(Entry::Mark { .. } | Entry::Note(_) | Entry::Back { .. } | Entry::Lost)
-            )
+        let is_of_yach = |at: &usize| match self.history.get(*at) {
+            Some(Entry::Mark { .. } | Entry::Note(_) | Entry::Lost) => true,
+            // It says what was taken out from here before.
+            Some(Entry::Back { to: other, .. }) => *other == to,
+            _ => false,
         };
         if gone.iter().all(is_of_yach) {
             return Err("nothing was said since then".into());
@@ -457,7 +480,7 @@ impl Turns {
         note.push(']');
         let first = self.history.first_prompt(to).map(title);
         let title = match count {
-            0 => "Took the output of commands out of the context".into(),
+            0 => "Took what came since then out of the context".into(),
             _ => format!("Took {} out of the context", prompts(count)),
         };
         let freed = self.go_back(to, title, note);
@@ -539,14 +562,33 @@ impl Turns {
         self.tell_shell();
         // Nothing of it was read any more.
         self.place.seen.forget();
-        let now = self.context.size();
-        let model = self.common.models.get(self.session.settings().model);
-        self.usage(Some(now), model.and_then(|model| model.context));
+        self.find_marked();
+        self.show_usage();
         self.freed(before)
+    }
+
+    fn show_usage(&self) {
+        let model = self.common.models.get(self.session.settings().model);
+        let size = model.and_then(|model| model.context);
+        self.usage(Some(self.context.size()), size);
+    }
+
+    /// How much there was before the open mark, for the status line.
+    pub fn find_marked(&mut self) {
+        let mark = self.history.open_mark(&self.history.now());
+        self.marked = mark.map(|to| self.until(to).0.size());
     }
 
     /// Make the context as it was after these entries.
     pub fn go_to(&mut self, to: usize) -> Told {
+        let (context, told) = self.until(to);
+        self.context = context;
+        self.now_told(&told);
+        told
+    }
+
+    /// The context after these entries.
+    fn until(&self, to: usize) -> (Context, Told) {
         let tools = self.tools.everything();
         let mut told = Told::default();
         let mut context = self.context.empty();
@@ -556,9 +598,7 @@ impl Turns {
                 told.add(entry, &tools);
             }
         }
-        self.context = context;
-        self.now_told(&told);
-        told
+        (context, told)
     }
 
     /// What changed since is said before the next prompt.

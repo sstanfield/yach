@@ -103,6 +103,8 @@ const ONLY_LOOKS: &str = "Not run: in this side conversation only read, grep and
                           is missing.";
 /// Who works with a file gets the instructions of its directories.
 pub const FILES: [&str; 3] = ["read", "write", "edit"];
+const NOT_ONCE: &str = "Nothing was done: use /once PROMPT or /once /skill NAME. It is taken out of the \
+                        context when it is done.";
 const NOT_ASIDE: &str = "Not here: this command is for the main conversation.";
 
 const JOBS_GONE: &str = "[yach: the program was started again. The jobs that ran in the background \
@@ -119,6 +121,8 @@ pub struct Turns {
     pub context: Context,
     pub journal: Journal,
     pub history: History,
+    /// The tokens before the open mark.
+    pub marked: Option<u64>,
     pub rules: Rules,
     pub next_tool: u64,
     /// The model knows that nothing may be changed.
@@ -162,6 +166,7 @@ pub enum Own<'a> {
     Compact(&'a str),
     Mark(&'a str),
     Forget(&'a str),
+    Once(&'a str),
     Back,
     Shell(&'a str),
     Jobs(&'a str),
@@ -176,9 +181,12 @@ pub fn own_command(prompt: &str) -> Option<Own<'_>> {
     let (name, rest) = prompt.split_once(' ').unwrap_or((prompt, ""));
     let rest = rest.trim();
     // What follows is a prompt, so it may have several lines.
-    if prompt.split_whitespace().next() == Some(super::SKILL) {
-        let rest = prompt.strip_prefix(super::SKILL).unwrap_or_default();
-        return Some(Own::Skill(rest.trim()));
+    let first = prompt.split_whitespace().next().unwrap_or_default();
+    let after = prompt.strip_prefix(first).unwrap_or_default().trim();
+    match first {
+        super::SKILL => return Some(Own::Skill(after)),
+        super::ONCE => return Some(Own::Once(after)),
+        _ => {}
     }
     match name {
         _ if rest.contains('\n') => None,
@@ -433,6 +441,7 @@ impl Turns {
         // What is turned off stays off. To turn it on is up to the user each time, as with
         // the mode.
         self.set_shell(self.tools.has_shell && self.knows_shell);
+        self.find_marked();
         for id in self.context.open().to_vec() {
             let entry = Entry::Result {
                 id: id.clone(),
@@ -498,7 +507,18 @@ impl Turns {
             let mut tokens = Tokens::default();
             let has_kept = !before.is_empty();
             self.take(before);
-            let command = own_command(&text).filter(|_| !is_run);
+            let mut command = own_command(&text).filter(|_| !is_run);
+            // What is left of it is a prompt or a skill, and it goes back to here in the end.
+            let mut once = None;
+            if let Some(Own::Once(rest)) = command
+                && !self.is_side
+            {
+                let inner = own_command(rest);
+                if !rest.is_empty() && matches!(inner, None | Some(Own::Skill(_))) {
+                    once = Some((rest, self.history.len()));
+                    command = inner;
+                }
+            }
             // A skill is a prompt with more behind it, unless there is no such skill.
             let skill = match command {
                 Some(Own::Skill(rest)) if !self.is_side => Some(self.skill(rest)),
@@ -539,12 +559,13 @@ impl Turns {
                     Own::Mark(rest) => (self.mark(rest), StopReason::Done),
                     Own::Forget(rest) => (self.forget_part(rest), StopReason::Done),
                     Own::Back => (self.undo_back(), StopReason::Done),
+                    Own::Once(_) => (NOT_ONCE.into(), StopReason::Done),
                     Own::Compact(focus) => self.compact_now(focus, &cancel, &mut tokens),
                 };
                 self.text(Role::Agent, said);
                 Some(reason)
             } else {
-                self.user(text);
+                self.user(once.map_or(text.as_str(), |(rest, _)| rest).into());
                 if let Some(Ok(skill)) = skill {
                     self.note(&skill);
                 }
@@ -556,6 +577,7 @@ impl Turns {
             {
                 self.send(AgentEvent::Warning(why));
             }
+            let is_command = done.is_some();
             // A command needs no model, but prompts that were kept wait for an answer.
             let is_all = !has_kept || goes_back || cancel.is_cancelled();
             let reason =
@@ -586,6 +608,9 @@ impl Turns {
                         self.flush();
                     }
                 };
+            if let Some((_, start)) = once.filter(|_| !is_command) {
+                self.end_once(start, &reason);
+            }
             self.publish();
             if reason != StopReason::Cancelled {
                 // Nothing goes on by itself: they are the next prompt.
@@ -1278,6 +1303,7 @@ impl Turns {
                 used,
                 size,
                 cost: None,
+                mark: self.marked,
             },
         });
     }
