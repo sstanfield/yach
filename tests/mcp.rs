@@ -549,3 +549,23 @@ fn a_name_is_there_once() {
     assert_eq!(names.len(), all);
     assert_eq!(results(&server), ["mine\n"], "the first one stays");
 }
+
+/// The tools of a server come after the mark, and are not a part of what came since.
+#[test]
+fn a_mark_before_the_tools() {
+    let project = Project::new();
+    let server = steps(vec![vec![Say::Text("a"), Say::Count(20_000)]; 5]);
+    let mut settings = server.settings();
+    settings.servers = vec![project.entry("good")];
+    let mut agent = project.agent(settings);
+    for text in ["/mark", "hi"] {
+        agent.prompt(text).unwrap();
+        let events = agent.wait_for(is_idle);
+        let usage = events.iter().rev().find_map(|event| match event {
+            AgentEvent::Usage { usage, .. } => Some((usage.used?, usage.mark?)),
+            _ => None,
+        });
+        let (used, mark) = usage.unwrap();
+        assert!(used.saturating_sub(mark) < 300, "{text}: {used} {mark}");
+    }
+}

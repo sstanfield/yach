@@ -607,6 +607,15 @@ fn the_list_does_not_disturb() {
     assert!(!screen.contains("Go back to before"), "{screen}");
     t.typed(" on");
     t.wait_for("> I write on");
+    // Nor the keys that move in the transcript.
+    t.keys(&["C-u"]);
+    t.prompt("!sleep 1.6");
+    t.wait_for("▾ sleep 1.6");
+    t.prompt("/rewind");
+    t.keys(&["C-o"]);
+    std::thread::sleep(Duration::from_millis(2_500));
+    let screen = t.wait_for("idle");
+    assert!(!screen.contains("Go back to before"), "{screen}");
 }
 
 /// Its numbers are not right any more when something else was done after it.
@@ -886,7 +895,7 @@ fn a_job_that_ended_meanwhile() {
     for prompts in [&["five"][..], &["/forget -1", "six"]] {
         all(&mut agent, prompts);
         let body = server.bodies().last().unwrap().clone();
-        assert_eq!(body.matches("are not known any more").count(), 1, "{body}");
+        assert_eq!(body.matches("not known any more").count(), 1, "{body}");
     }
 }
 
@@ -1062,4 +1071,83 @@ fn a_damaged_line() {
         "{before}"
     );
     assert!(last.contains("- three"), "{last}");
+}
+
+/// The note about jobs of a yach that was closed is not about one that runs now.
+#[test]
+fn only_the_old_jobs_are_gone() {
+    let project = Project::new();
+    let (server, settings) = start(&project);
+    let mut agent = project.agent(settings());
+    all(&mut agent, &["one", "job", "/mark"]);
+    let mut agent = opened(&project, settings(), agent);
+    all(&mut agent, &["two", "job", "/forget"]);
+    let (_, last) = before_and_last(&server, &mut agent, "three");
+    assert!(last.contains("- job 2: sleep 30"), "{last}");
+    assert!(last.contains("job 1 is not known any more"), "{last}");
+    assert!(!last.contains("The jobs"), "{last}");
+    // And the end of the new one is still said when that part goes.
+    all(&mut agent, &["/jobs stop 2", "four", "/forget -1"]);
+    let (_, last) = before_and_last(&server, &mut agent, "five");
+    assert!(last.contains("job 2 (sleep 30) has ended"), "{last}");
+}
+
+/// Undone is undone: the side quest is open again.
+#[test]
+fn the_mark_is_back() {
+    let project = Project::new();
+    let (_server, settings) = start(&project);
+    for prompts in [
+        &["/mark -2", "/forget -1", "/back"][..],
+        &["/mark -2", "/forget", "/back"],
+        &["/mark -2", "/forget -1", "/back", "/back", "/back"],
+    ] {
+        let mut agent = project.agent(settings());
+        all(&mut agent, &["one", "two", "three"]);
+        all(&mut agent, prompts);
+        let said = say(&mut agent, "/forget");
+        assert!(said.contains("Took out 2 prompts"), "{prompts:?}: {said}");
+    }
+}
+
+/// Notes of the model do not fill the context again.
+#[test]
+fn kept_notes_have_a_limit() {
+    let project = Project::new();
+    let server = ModelServer::start(|request| match last(request) {
+        (_, text) if text.contains("Write a note now") => {
+            vec![Say::Text(include_str!("../../LICENSE"))]
+        }
+        _ => vec![Say::Text("an answer")],
+    });
+    let mut settings = server.settings();
+    settings.models[0].context = Some(200_000);
+    let mut agent = project.agent(settings);
+    all(&mut agent, &["one", "/mark base"]);
+    for _ in 0..8 {
+        all(&mut agent, &["a", "b", "/forget -1: x"]);
+    }
+    say(&mut agent, "/forget base");
+    let (_, last) = before_and_last(&server, &mut agent, "next");
+    assert!((4_000..5_500).contains(&last.len()), "{}", last.len());
+}
+
+/// What a command writes is not what yach says of one that did not run.
+#[test]
+fn a_command_that_ran_too_long() {
+    let project = Project::new();
+    let server = ModelServer::start(|request| match last(request) {
+        ("user", text) if text.ends_with("fails") => {
+            let command = "echo Not done yet; touch x; sleep 9";
+            let args = json!({"command": command, "timeout": 1});
+            vec![Say::call("shell", &args.to_string())]
+        }
+        _ => vec![Say::Text("an answer")],
+    });
+    let mut settings = server.settings();
+    settings.mode = Mode::Auto;
+    let mut agent = project.agent(settings);
+    all(&mut agent, &["one", "fails", "/forget"]);
+    let (_, last) = before_and_last(&server, &mut agent, "next");
+    assert!(last.contains("One command ran"), "{last}");
 }

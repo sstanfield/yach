@@ -274,6 +274,11 @@ impl Ui {
         self.picker.is_some()
     }
 
+    /// Whether the keys move in the transcript.
+    pub fn is_browsing(&self) -> bool {
+        self.browse.is_some()
+    }
+
     /// The commands of yach, to complete them.
     pub fn set_commands(&mut self, names: Vec<&'static str>) {
         self.commands = names;

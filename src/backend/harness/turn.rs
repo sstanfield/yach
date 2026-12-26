@@ -121,7 +121,7 @@ pub struct Turns {
     pub context: Context,
     pub journal: Journal,
     pub history: History,
-    /// The bytes of a request before the open mark.
+    /// The bytes of the messages before the open mark.
     pub marked: Option<usize>,
     pub rules: Rules,
     pub next_tool: u64,
@@ -1159,7 +1159,7 @@ impl Turns {
                 // The answer is not in the context yet.
                 let mark = self
                     .marked
-                    .map(|bytes| self.context.part(count.read, bytes));
+                    .map(|bytes| self.context.start(count.read, bytes));
                 self.tell_usage(Some(count.read + count.written), model.context, mark);
             }
             if reply.calls.is_empty() {
@@ -1329,7 +1329,7 @@ impl Turns {
 
     pub fn usage(&self, used: Option<u64>, size: Option<u64>) {
         let now = used.unwrap_or_else(|| self.context.size());
-        let mark = self.marked.map(|bytes| self.context.part(now, bytes));
+        let mark = self.marked.map(|bytes| self.context.start(now, bytes));
         self.tell_usage(used, size, mark);
     }
 
@@ -1799,10 +1799,19 @@ const STOPPED: &str = "Not run: the user stopped the turn.";
 
 const REFUSED: &str = "The user did not allow this. It did not run.";
 
-/// Whether the error of a call says that it did nothing. All of yach's own start like this.
+const AWAY: &str = "Not allowed: this needs a yes, and the user is away. Go on without it, and say \
+                    at the end what is missing.";
+
+const NO_ANSWER: &str = "Not allowed: this needs a yes, and nobody answered in time. It did not run. \
+                         Go on without it, and say at the end what is missing.";
+
+/// Whether the error of a call says that it did nothing. The whole texts, since a command can
+/// begin its output with nearly the same. More can follow, when calls repeat.
 pub fn did_not_run(text: &str) -> bool {
-    let starts = ["Not run", "Not allowed", "Not done", "Not started", REFUSED];
-    starts.iter().any(|start| text.starts_with(start))
+    let all = [
+        STOPPED, REFUSED, AWAY, NO_ANSWER, CUT_CALL, NO_ROOM, ONLY_LOOKS,
+    ];
+    all.iter().any(|one| text.starts_with(one))
 }
 
 /// Ask the user whether this may run. The id of the answer, the error is for the model.
@@ -1815,18 +1824,14 @@ pub fn permit(
     cancel: &Cancel,
 ) -> Result<Option<String>, ToolError> {
     if session.is_nobody_there() {
-        let text = "Not allowed: this needs a yes, and the user is away. Go on without it, and say \
-                    at the end what is missing.";
-        return Err(ToolError(text.into()));
+        return Err(ToolError(AWAY.into()));
     }
     let answer = session.ask(client, ask, cancel);
     if cancel.is_cancelled() {
         return Err(ToolError(STOPPED.into()));
     }
     let Answered::By(answer) = answer else {
-        let text = "Not allowed: this needs a yes, and nobody answered in time. It did not run. Go \
-                    on without it, and say at the end what is missing.";
-        return Err(ToolError(text.into()));
+        return Err(ToolError(NO_ANSWER.into()));
     };
     let answer = match answer {
         PermissionAnswer::Option(option) => Some(option),

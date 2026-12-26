@@ -192,6 +192,19 @@ impl History {
         now.binary_search(&at).is_ok().then_some(to)
     }
 
+    /// The same when there were only the first entries.
+    fn open_mark_at(&self, count: usize) -> Option<usize> {
+        let entries = self.entries.get(..count)?.iter();
+        let (at, to) = entries
+            .enumerate()
+            .rev()
+            .find_map(|(at, (entry, _))| match &**entry {
+                Entry::Mark { name, to } if name.is_empty() => Some((at, (*to).min(at))),
+                _ => None,
+            })?;
+        self.path(count).binary_search(&at).is_ok().then_some(to)
+    }
+
     /// Of all marks.
     fn names(&self) -> BTreeSet<&str> {
         let names = self.entries.iter().filter_map(|(entry, _)| match &**entry {
@@ -419,6 +432,11 @@ fn short(text: &str, most: usize) -> String {
     format!("{}{more}", &text[..end])
 }
 
+/// As much of the notes as goes on, from the end.
+fn last_of(notes: &str) -> &str {
+    &notes[notes.ceil_char_boundary(notes.len().saturating_sub(MAX_KEPT))..]
+}
+
 fn prompts(count: usize) -> String {
     match count {
         1 => "1 prompt".into(),
@@ -583,7 +601,7 @@ impl Turns {
             Some(Entry::Back { kept, .. }) if !kept.is_empty() => Some(kept.as_str()),
             _ => None,
         });
-        let older = older.collect::<Vec<_>>().join("\n");
+        let older = last_of(&older.collect::<Vec<_>>().join("\n")).to_string();
         if !older.is_empty() {
             note.push_str(&format!(
                 "\nYour notes about what was taken out before that: {older}"
@@ -596,8 +614,7 @@ impl Turns {
                 kept.push('\n');
             }
             kept.push_str(text);
-            let start = kept.ceil_char_boundary(kept.len().saturating_sub(MAX_KEPT));
-            kept.drain(..start);
+            kept = last_of(&kept).into();
         } else if let Some(answer) = answer.filter(|text| !text.trim().is_empty()) {
             note.push_str(&format!(
                 "\nYour last answer in it: {}",
@@ -649,7 +666,12 @@ impl Turns {
         let Some(to) = self.history.before_back() else {
             return "Nothing was changed: nothing was taken out of this conversation.".into();
         };
+        let mark = self.history.open_mark_at(to);
         let title = self.travel(to, "Back where it was");
+        if mark != self.history.open_mark(&self.history.now()) {
+            // One that was set after that has taken its place.
+            self.mark_again(mark);
+        }
         format!("{title} /back changes to the other one again.")
     }
 
@@ -849,15 +871,13 @@ impl Turns {
             entries.extend(answer.cloned());
         }
         let is_gone = |entry: &Entry| matches!(entry, Entry::Note(text) if text == turn::JOBS_GONE);
-        let mut comes = self.pending.iter().any(is_gone);
+        let comes = self.pending.iter().any(is_gone);
         for id in jobs {
             match self.place.jobs.told_end(id) {
                 Some(end) => entries.extend(end.map(Entry::Note)),
                 // Of a yach that has ended.
-                None if !comes => {
-                    comes = true;
-                    entries.push(Entry::Note(turn::JOBS_GONE.into()));
-                }
+                // With its number, since others can run now.
+                None if !comes => entries.push(Entry::Note(background::gone(id))),
                 None => {}
             }
         }

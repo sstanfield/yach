@@ -316,14 +316,19 @@ impl Context {
     }
 
     /// Of a whole request.
-    pub fn bytes(&self) -> usize {
+    fn all(&self) -> usize {
         self.fixed + self.bytes
+    }
+
+    /// Of the messages. The tools can change after this was asked.
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     /// Nothing in it was counted, but the server has counted the other one, which has more.
     pub fn count_like(&mut self, other: &Self) {
         if self.counted.is_none() && other.counted.is_some() {
-            self.counted = Some((other.share(self.bytes()), self.bytes));
+            self.counted = Some((other.share(self.all()), self.bytes));
         }
     }
 
@@ -332,9 +337,14 @@ impl Context {
         self.part(self.size(), bytes)
     }
 
-    /// The same when all of it has so many tokens.
-    pub fn part(&self, tokens: u64, bytes: usize) -> u64 {
-        tokens.saturating_mul(bytes as u64) / self.bytes().max(1) as u64
+    /// Tokens of a request with only the first messages, of so many bytes, when this one has so
+    /// many tokens.
+    pub fn start(&self, tokens: u64, bytes: usize) -> u64 {
+        self.part(tokens, self.fixed + bytes)
+    }
+
+    fn part(&self, tokens: u64, bytes: usize) -> u64 {
+        tokens.saturating_mul(bytes as u64) / self.all().max(1) as u64
     }
 
     /// Where the last messages start that are together at most so large. Never between a

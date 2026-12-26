@@ -864,7 +864,12 @@ impl App {
 
     /// The answer to `/rewind` can come much later, when the agent was working.
     fn show_places(&mut self, places: Vec<crate::model::Place>, is_free: bool) {
-        if !is_free || self.state.side.is_some() || self.ui.is_picking() || self.ui.has_answer() {
+        if !is_free
+            || self.ui.is_browsing()
+            || self.state.side.is_some()
+            || self.ui.is_picking()
+            || self.ui.has_answer()
+        {
             // It would take the keys that are meant for something else.
             let text = "The list of /rewind is not shown now, since you do something else. \
                         /rewind shows it again.";

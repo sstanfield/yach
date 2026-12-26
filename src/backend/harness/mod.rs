@@ -790,8 +790,9 @@ impl HarnessBackend {
                     },
                     AgentCommand {
                         name: BACK.into(),
-                        description: "undo the last /forget or /rewind, and the other way round"
-                            .into(),
+                        description:
+                            "undo the last /forget, /once or /rewind; again: forward once more"
+                                .into(),
                         hint: None,
                     },
                     AgentCommand {

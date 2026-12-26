@@ -359,6 +359,14 @@ fn ended(id: usize, name: &str, end: &str) -> String {
     format!("{JOB}{id} ({name}) has ended: {end}. The tool job reads its last output.]")
 }
 
+/// The same for one of a yach that was closed.
+pub fn gone(id: usize) -> String {
+    format!(
+        "{JOB}{id} is not known any more, the program was started again. It has ended, unless the \
+         program crashed.]"
+    )
+}
+
 /// The number in such a note.
 pub fn ended_in(note: &str) -> Option<usize> {
     note.strip_prefix(JOB)?.split_once(' ')?.0.parse().ok()
